@@ -1,22 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Build, bundle, and ad-hoc sign GithubRunner.app locally.
+# No paid Apple Developer account, Developer ID certificate, Team ID,
+# Provisioning Profile, or entitlements are required.
+
 APP_NAME="GithubRunner"
+PRODUCT_NAME="GithubRunnerApp"
 BUNDLE_ID="com.amintacccp.github-runner"
 VERSION="${1:-1.0.0}"
-BUILD_DIR=".build/release"
 DIST_DIR="dist"
 APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 
-echo "Building ${APP_NAME} (release)..."
-swift build -c release --product GithubRunnerApp
+if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "Error: scripts/build-app.sh must be run on macOS." >&2
+    exit 1
+fi
 
-echo "Packaging ${APP_BUNDLE}..."
+echo "==> Building ${PRODUCT_NAME} (release)..."
+swift build -c release --product "${PRODUCT_NAME}"
+
+BIN_DIR="$(swift build -c release --show-bin-path)"
+EXECUTABLE_PATH="${BIN_DIR}/${PRODUCT_NAME}"
+
+if [[ ! -f "${EXECUTABLE_PATH}" ]]; then
+    echo "Error: built executable not found at ${EXECUTABLE_PATH}" >&2
+    exit 1
+fi
+
+echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS"
 mkdir -p "${APP_BUNDLE}/Contents/Resources"
 
-cp "${BUILD_DIR}/GithubRunnerApp" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+cp "${EXECUTABLE_PATH}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 
 cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
@@ -48,5 +65,11 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "Created ${APP_BUNDLE}"
-echo "Run with: open ${APP_BUNDLE}"
+echo "==> Applying ad-hoc signature (no Apple Developer certificate required)..."
+codesign --force --deep --sign - "${APP_BUNDLE}"
+codesign --verify --deep --strict "${APP_BUNDLE}"
+
+echo ""
+echo "Successfully built and ad-hoc signed: ${APP_BUNDLE}"
+echo "Launch with:  open ${APP_BUNDLE}"
+echo "Install with: cp -R ${APP_BUNDLE} /Applications/"

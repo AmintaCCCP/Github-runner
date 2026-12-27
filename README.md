@@ -38,31 +38,39 @@ When you take over a macOS workflow, the one-time PR inserts a lightweight `reso
 ## Requirements & Setup
 
 - macOS 14.0+ (Sonoma or later)
-- Swift 5.10+ / Xcode 15.3+
+- Swift 5.10+ / Xcode Command Line Tools (`xcode-select --install`) or Xcode 15.3+
+- **No paid Apple Developer account, Developer ID certificate, Team ID, or Provisioning Profile is required.** The project uses no paid capabilities or entitlements (no iCloud, App Groups, Keychain Access Groups, or Hardened Runtime notarization requirements) and runs cleanly with **Ad-hoc signing / Sign to Run Locally**.
 - GitHub Personal Access Token (classic) with scopes:
   - `repo` (to read repos, set Actions variables, create takeover PRs, and issue runner registration/remove tokens)
   - `workflow` (to update `.github/workflows/*.yml` in takeover PRs)
 - Optional: [GitHub CLI (`gh`)](https://cli.github.com/) authenticated via `gh auth login` for one-click credential import.
 
-## Building & Running
+## Zero-Certificate Local Build & Run
 
-### Run with SwiftPM
+### Option 1: Build & Package Runnable `.app` Bundle (Ad-hoc Signed, Recommended)
+Run the included local packaging script—it builds a release binary (`swift build -c release`), assembles `dist/GithubRunner.app` with `Info.plist`, and applies ad-hoc signing (`codesign --force --deep --sign -`):
+
+```bash
+./scripts/build-app.sh
+open dist/GithubRunner.app
+```
+
+*(You can also run `make app` or `make bundle`, and optionally copy `dist/GithubRunner.app` into `/Applications`.)*
+
+### Option 2: Run Directly with SwiftPM
 ```bash
 swift build
 swift test
 swift run GithubRunnerApp
 ```
 
-### Package as a macOS `.app` Bundle
-```bash
-make bundle
-open dist/GithubRunner.app
-```
-
-### Open in Xcode
+### Option 3: Open in Xcode (Sign to Run Locally)
 ```bash
 make open-xcode
 ```
+In Xcode, select the `GithubRunnerApp` scheme and press **Run (`⌘R`)**. Because this is a pure Swift Package with no Team ID or paid entitlements, Xcode runs it locally with **Sign to Run Locally** automatically.
+
+> **macOS Keychain Note (Ad-hoc Signing):** Your GitHub PAT is stored in the standard default macOS login Keychain (`kSecClassGenericPassword` with `kSecAttrService` / `kSecAttrAccount`, without `kSecAttrAccessGroup` or Data Protection Keychain entitlements). If you rebuild and re-sign the app locally, macOS may prompt once to allow the newly built binary to access the previously saved Keychain item—click **Always Allow**.
 
 ## Architecture
 

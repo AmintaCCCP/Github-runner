@@ -1,4 +1,4 @@
-.PHONY: build test run bundle open-xcode clean
+.PHONY: build test run app bundle open-xcode clean
 
 build:
 	swift build
@@ -9,9 +9,11 @@ test:
 run:
 	swift run GithubRunnerApp
 
+app: bundle
+
 bundle:
-	chmod +x scripts/bundle-app.sh
-	./scripts/bundle-app.sh
+	chmod +x scripts/build-app.sh
+	./scripts/build-app.sh
 
 open-xcode:
 	open Package.swift

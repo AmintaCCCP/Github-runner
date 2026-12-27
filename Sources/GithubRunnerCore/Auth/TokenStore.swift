@@ -53,6 +53,12 @@ public final class InMemoryTokenStore: TokenStore, @unchecked Sendable {
     }
 }
 
+/// Stores the GitHub PAT in the standard macOS default login Keychain using
+/// `kSecClassGenericPassword` with `kSecAttrService` and `kSecAttrAccount`.
+///
+/// Intentionally avoids `kSecAttrAccessGroup`, `kSecUseDataProtectionKeychain`,
+/// and `kSecAttrAccessible` flags so ad-hoc signed ("Sign to Run Locally")
+/// builds work cleanly without a paid Apple Developer account or entitlements.
 public final class KeychainTokenStore: TokenStore, Sendable {
     public let service: String
     public let account: String
@@ -82,7 +88,6 @@ public final class KeychainTokenStore: TokenStore, Sendable {
 
         var addQuery = baseQuery
         addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
 
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         guard status == errSecSuccess else {
