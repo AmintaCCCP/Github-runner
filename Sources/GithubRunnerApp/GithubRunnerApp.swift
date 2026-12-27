@@ -40,7 +40,7 @@ struct GithubRunnerApp: App {
             ContentView()
                 .environmentObject(appState)
                 .environmentObject(appState.logStore)
-                .frame(minWidth: 900, minHeight: 600)
+                .frame(minWidth: 860, minHeight: 580)
                 .onAppear {
                     appDelegate.appState = appState
                 }
@@ -48,6 +48,7 @@ struct GithubRunnerApp: App {
                     await appState.restoreSessionOnLaunch()
                 }
         }
+        .defaultSize(width: 1040, height: 700)
         .windowResizability(.contentMinSize)
 
         MenuBarExtra {

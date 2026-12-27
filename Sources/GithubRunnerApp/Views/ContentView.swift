@@ -28,21 +28,19 @@ struct ContentView: View {
             if appState.isAuthenticated {
                 NavigationSplitView {
                     List(SidebarItem.allCases, selection: $selectedSection) { item in
-                        Label {
-                            HStack {
-                                Text(item.rawValue)
-                                Spacer()
-                                badgeView(for: item)
-                            }
-                        } icon: {
-                            Image(systemName: item.systemImage)
+                        HStack(spacing: 8) {
+                            Label(item.rawValue, systemImage: item.systemImage)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 4)
+                            badgeView(for: item)
                         }
                         .tag(item)
                     }
                     .listStyle(.sidebar)
                     .transaction { $0.animation = nil }
-                    .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 260)
-                    .safeAreaInset(edge: .bottom) {
+                    .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 250)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
                         sidebarAccountFooter
                     }
                 } detail: {
@@ -73,18 +71,19 @@ struct ContentView: View {
         case .dashboard:
             Circle()
                 .fill(.green)
-                .frame(width: 8, height: 8)
+                .frame(width: 7, height: 7)
                 .opacity(appState.coordinatorSnapshot.isGlobalSwitchEnabled ? 1 : 0)
         case .repositories:
             let managedCount = appState.managedRepositories.count
             if managedCount > 0 {
                 Text("\(managedCount)")
-                    .font(.caption2.monospacedDigit())
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .fixedSize()
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(.secondary.opacity(0.2), in: Capsule())
+                    .background(.secondary.opacity(0.16), in: Capsule())
             }
         case .storage:
             if appState.storageBreakdown.reclaimableSandboxesBytes > 0 {
@@ -100,31 +99,50 @@ struct ContentView: View {
     }
 
     private var sidebarAccountFooter: some View {
-        VStack(spacing: 0) {
+        let isLocalActive = appState.coordinatorSnapshot.isGlobalSwitchEnabled
+        return VStack(spacing: 0) {
             Divider()
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Image(systemName: "person.crop.circle.fill")
-                    .font(.title3)
+                    .font(.system(size: 24))
                     .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(appState.currentUser?.login ?? "")
+                    .frame(width: 26, height: 26)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(appState.currentUser.map { "@\($0.login)" } ?? "")
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text(appState.coordinatorSnapshot.isGlobalSwitchEnabled ? "Local Runner ON" : "Cloud Fallback")
-                        .font(.caption2)
-                        .foregroundStyle(appState.coordinatorSnapshot.isGlobalSwitchEnabled ? .green : .secondary)
-                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(isLocalActive ? Color.green : Color.secondary.opacity(0.55))
+                            .frame(width: 6, height: 6)
+                        Text(isLocalActive ? "Local Runner ON" : "Cloud Fallback")
+                            .font(.caption2)
+                            .foregroundStyle(isLocalActive ? .green : .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
-                Spacer()
+                .layoutPriority(1)
+
+                Spacer(minLength: 4)
+
                 Button {
                     Task { await appState.signOut() }
                 } label: {
                     Image(systemName: "rectangle.portrait.and.arrow.right")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
                 .help("Sign Out")
             }
-            .padding(10)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(.bar)
         }
     }
 }

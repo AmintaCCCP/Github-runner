@@ -32,6 +32,13 @@ if [[ ! -f "${EXECUTABLE_PATH}" ]]; then
     exit 1
 fi
 
+APP_ICON_SOURCE="${ROOT_DIR}/Resources/AppIcon.icns"
+
+if [[ ! -f "${APP_ICON_SOURCE}" ]]; then
+    echo "Error: app icon not found at ${APP_ICON_SOURCE}" >&2
+    exit 1
+fi
+
 echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS"
@@ -39,6 +46,7 @@ mkdir -p "${APP_BUNDLE}/Contents/Resources"
 
 cp "${EXECUTABLE_PATH}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+cp "${APP_ICON_SOURCE}" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 
 cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -49,6 +57,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>

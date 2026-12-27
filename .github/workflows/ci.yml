@@ -58,6 +58,14 @@ jobs:
           chmod +x scripts/build-app.sh scripts/build-dmg.sh
           ./scripts/build-dmg.sh
 
+      - name: Verify App Icon, Info.plist & Ad-hoc Code Signature
+        run: |
+          test -s dist/GithubRunner.app/Contents/Resources/AppIcon.icns
+          plutil -lint dist/GithubRunner.app/Contents/Info.plist
+          ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' dist/GithubRunner.app/Contents/Info.plist)"
+          test "${ICON_FILE}" = "AppIcon"
+          codesign --verify --deep --strict dist/GithubRunner.app
+
       - name: Archive .app Bundle as ZIP
         run: |
           ditto -c -k --sequesterRsrc --keepParent dist/GithubRunner.app dist/GithubRunner.app.zip

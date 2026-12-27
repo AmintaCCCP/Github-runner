@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import GithubRunnerCore
 
@@ -5,38 +6,31 @@ struct StorageSandboxView: View {
     @EnvironmentObject private var appState: AppState
     @State private var showSeatbeltPreview = false
 
+    private let breakdownColumns = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12)
+    ]
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 storageOverviewCard
 
                 if let cleanup = appState.lastCleanupResult {
-                    HStack {
-                        Image(systemName: "sparkles")
-                            .foregroundStyle(.green)
-                        Text("Reclaimed \(StorageManager.formatBytes(cleanup.reclaimedBytes)) across \(cleanup.removedSandboxIDs.count) sandbox(es). Active jobs untouched (\(cleanup.skippedActiveSandboxIDs.count)).")
-                            .font(.callout.monospacedDigit())
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.green.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                    InlineBanner(
+                        message: "Reclaimed \(StorageManager.formatBytes(cleanup.reclaimedBytes)) across \(cleanup.removedSandboxIDs.count) sandbox(es). Active jobs untouched (\(cleanup.skippedActiveSandboxIDs.count)).",
+                        systemImage: "sparkles",
+                        tint: .green
+                    )
                 }
 
-                sandboxesListCard
+                sandboxesListSection
 
-                DisclosureGroup("Seatbelt (sandbox-exec) Profile Preview", isExpanded: $showSeatbeltPreview) {
-                    ScrollView {
-                        Text(appState.sampleSeatbeltProfile)
-                            .font(.system(.caption, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8)
-                    }
-                    .frame(height: 200)
-                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
-                }
+                seatbeltProfileSection
             }
             .padding(24)
         }
+        .background(AppSurface.windowBackground)
         .transaction { $0.animation = nil }
         .navigationTitle("Storage & Sandbox")
         .toolbar {
@@ -64,95 +58,260 @@ struct StorageSandboxView: View {
 
     private var storageOverviewCard: some View {
         let breakdown = appState.storageBreakdown
-        return GroupBox("Disk Space Breakdown") {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("Total Local Runner Storage")
-                        .font(.headline)
+        let total = max(breakdown.totalBytes, 1)
+
+        return SurfaceCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Local Runner Disk Usage")
+                            .font(.headline)
+                        Text("Cached binaries, isolated per-run sandboxes, and activity logs.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Text(StorageManager.formatBytes(breakdown.totalBytes))
-                        .font(.title3.weight(.semibold).monospacedDigit())
+                        .font(.title2.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
                 }
 
-                Divider()
+                GeometryReader { geo in
+                    let width = max(geo.size.width, 1)
+                    let segments: [(Int64, Color)] = [
+                        (breakdown.runnerBinariesBytes, .blue),
+                        (breakdown.activeSandboxesBytes, .green),
+                        (breakdown.reclaimableSandboxesBytes, .orange),
+                        (breakdown.logsBytes, .purple)
+                    ]
 
-                breakdownRow(title: "actions/runner Binaries", bytes: breakdown.runnerBinariesBytes, color: .blue)
-                breakdownRow(title: "Active Sandboxes (Protected)", bytes: breakdown.activeSandboxesBytes, color: .green)
-                breakdownRow(title: "Reclaimable Sandboxes & Caches", bytes: breakdown.reclaimableSandboxesBytes, color: .orange)
-                breakdownRow(title: "Logs", bytes: breakdown.logsBytes, color: .purple)
-            }
-            .padding(8)
-        }
-    }
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.35))
 
-    private func breakdownRow(title: String, bytes: Int64, color: Color) -> some View {
-        let total = max(appState.storageBreakdown.totalBytes, 1)
-        let fraction = min(max(Double(bytes) / Double(total), 0), 1)
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Circle()
-                    .fill(color)
-                    .frame(width: 8, height: 8)
-                Text(title)
-                    .font(.callout)
-                Spacer()
-                Text(StorageManager.formatBytes(bytes))
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .frame(minWidth: 72, alignment: .trailing)
-            }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(.quaternary)
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(color)
-                        .frame(width: geo.size.width * fraction)
-                }
-            }
-            .frame(height: 6)
-        }
-    }
-
-    private var sandboxesListCard: some View {
-        GroupBox("Per-Run Ephemeral Sandboxes") {
-            let sandboxes = appState.storageBreakdown.sandboxes
-            if sandboxes.isEmpty {
-                ContentUnavailableView(
-                    "No Sandboxes on Disk",
-                    systemImage: "checkmark.seal",
-                    description: Text("All ephemeral run directories have been cleaned up.")
-                )
-                .frame(minHeight: 140)
-            } else {
-                VStack(spacing: 8) {
-                    ForEach(sandboxes) { sandbox in
-                        HStack {
-                            Image(systemName: sandbox.isActive ? "lock.fill" : "folder")
-                                .foregroundStyle(sandbox.isActive ? .green : .secondary)
-                                .frame(width: 18, height: 18, alignment: .center)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(sandbox.runID)
-                                    .font(.body.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Text(sandbox.isActive ? "Active Job (Protected)" : "Reclaimable")
-                                    .font(.caption)
-                                    .foregroundStyle(sandbox.isActive ? .green : .orange)
-                                    .lineLimit(1)
+                        if breakdown.totalBytes > 0 {
+                            HStack(spacing: 2) {
+                                ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                                    if segment.0 > 0 {
+                                        let segWidth = max(width * (Double(segment.0) / Double(total)), 6)
+                                        Rectangle()
+                                            .fill(segment.1)
+                                            .frame(width: segWidth)
+                                    }
+                                }
                             }
-                            Spacer()
-                            Text(StorageManager.formatBytes(sandbox.sizeBytes))
-                                .font(.callout.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .frame(minWidth: 72, alignment: .trailing)
+                            .clipShape(Capsule())
                         }
-                        .padding(6)
                     }
                 }
-                .padding(6)
+                .frame(height: 12)
+
+                LazyVGrid(columns: breakdownColumns, spacing: 10) {
+                    categoryBreakdownTile(
+                        title: "actions/runner Binaries",
+                        subtitle: "Cached release archive",
+                        bytes: breakdown.runnerBinariesBytes,
+                        tint: .blue
+                    )
+                    categoryBreakdownTile(
+                        title: "Active Sandboxes",
+                        subtitle: "Protected while running",
+                        bytes: breakdown.activeSandboxesBytes,
+                        tint: .green
+                    )
+                    categoryBreakdownTile(
+                        title: "Reclaimable Sandboxes",
+                        subtitle: "Safe to delete anytime",
+                        bytes: breakdown.reclaimableSandboxesBytes,
+                        tint: .orange
+                    )
+                    categoryBreakdownTile(
+                        title: "Activity Logs",
+                        subtitle: "Diagnostic output",
+                        bytes: breakdown.logsBytes,
+                        tint: .purple
+                    )
+                }
+
+                if breakdown.reclaimableSandboxesBytes > 0 {
+                    Divider()
+                    HStack {
+                        Text("\(StorageManager.formatBytes(breakdown.reclaimableSandboxesBytes)) can be safely reclaimed without interrupting running jobs.")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            appState.runSafeCleanup(clearLogs: false)
+                        } label: {
+                            Label("Reclaim Now", systemImage: "sparkles")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+    }
+
+    private func categoryBreakdownTile(title: String, subtitle: String, bytes: Int64, tint: Color) -> some View {
+        HStack(spacing: 10) {
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .fill(tint)
+                .frame(width: 4, height: 30)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            Text(StorageManager.formatBytes(bytes))
+                .font(.callout.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .frame(minWidth: 72, alignment: .trailing)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(AppSurface.windowBackground.opacity(0.65))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(AppSurface.border.opacity(0.45), lineWidth: 0.75)
+        )
+    }
+
+    private var sandboxesListSection: some View {
+        let sandboxes = appState.storageBreakdown.sandboxes
+
+        return VStack(alignment: .leading, spacing: 10) {
+            SectionHeader(
+                "Per-Run Ephemeral Sandboxes",
+                subtitle: "Work directories, temporary files, SwiftPM/Clang caches, and DerivedData."
+            ) {
+                if !sandboxes.isEmpty {
+                    StatusPill(
+                        title: "\(sandboxes.count) on disk",
+                        tint: .secondary
+                    )
+                }
+            }
+
+            SurfaceCard(padding: sandboxes.isEmpty ? 20 : 0) {
+                if sandboxes.isEmpty {
+                    ContentUnavailableView(
+                        "No Sandboxes on Disk",
+                        systemImage: "checkmark.seal",
+                        description: Text("All ephemeral run directories have been cleaned up.")
+                    )
+                    .frame(maxWidth: .infinity, minHeight: 140)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(sandboxes.enumerated()), id: \.element.id) { index, sandbox in
+                            if index > 0 {
+                                Divider()
+                                    .padding(.leading, 48)
+                            }
+                            HStack(spacing: 12) {
+                                IconBadge(
+                                    systemImage: sandbox.isActive ? "lock.fill" : "folder.fill",
+                                    tint: sandbox.isActive ? .green : .orange,
+                                    size: 28,
+                                    iconSize: 12
+                                )
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(sandbox.runID)
+                                        .font(.callout.monospaced().weight(.medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text(sandbox.url.path)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+
+                                Spacer(minLength: 8)
+
+                                StatusPill(
+                                    title: sandbox.isActive ? "Protected" : "Reclaimable",
+                                    showDot: sandbox.isActive,
+                                    tint: sandbox.isActive ? .green : .orange
+                                )
+
+                                Text(StorageManager.formatBytes(sandbox.sizeBytes))
+                                    .font(.callout.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .frame(minWidth: 76, alignment: .trailing)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var seatbeltProfileSection: some View {
+        SurfaceCard(padding: 14) {
+            DisclosureGroup(isExpanded: $showSeatbeltPreview) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Restricts filesystem writes strictly to each job's per-run sandbox while allowing system & Xcode reads.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(appState.sampleSeatbeltProfile, forType: .string)
+                        } label: {
+                            Label("Copy Profile", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    ScrollView {
+                        Text(appState.sampleSeatbeltProfile)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .textSelection(.enabled)
+                    }
+                    .frame(height: 210)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(AppSurface.consoleBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(AppSurface.border.opacity(0.6), lineWidth: 1)
+                    )
+                }
+                .padding(.top, 10)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield")
+                        .foregroundStyle(.blue)
+                    Text("Seatbelt (`sandbox-exec`) Profile Preview")
+                        .font(.headline)
+                    Spacer()
+                    StatusPill(
+                        title: appState.settings.useSandboxExec ? "Enabled" : "Disabled",
+                        tint: appState.settings.useSandboxExec ? .blue : .secondary
+                    )
+                }
             }
         }
     }
