@@ -15,7 +15,7 @@ struct StorageSandboxView: View {
                         Image(systemName: "sparkles")
                             .foregroundStyle(.green)
                         Text("Reclaimed \(StorageManager.formatBytes(cleanup.reclaimedBytes)) across \(cleanup.removedSandboxIDs.count) sandbox(es). Active jobs untouched (\(cleanup.skippedActiveSandboxIDs.count)).")
-                            .font(.callout)
+                            .font(.callout.monospacedDigit())
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -37,6 +37,7 @@ struct StorageSandboxView: View {
             }
             .padding(24)
         }
+        .transaction { $0.animation = nil }
         .navigationTitle("Storage & Sandbox")
         .toolbar {
             ToolbarItem {
@@ -98,6 +99,8 @@ struct StorageSandboxView: View {
                 Text(StorageManager.formatBytes(bytes))
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(minWidth: 72, alignment: .trailing)
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
@@ -128,17 +131,23 @@ struct StorageSandboxView: View {
                         HStack {
                             Image(systemName: sandbox.isActive ? "lock.fill" : "folder")
                                 .foregroundStyle(sandbox.isActive ? .green : .secondary)
+                                .frame(width: 18, height: 18, alignment: .center)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(sandbox.runID)
                                     .font(.body.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                                 Text(sandbox.isActive ? "Active Job (Protected)" : "Reclaimable")
                                     .font(.caption)
                                     .foregroundStyle(sandbox.isActive ? .green : .orange)
+                                    .lineLimit(1)
                             }
                             Spacer()
                             Text(StorageManager.formatBytes(sandbox.sizeBytes))
                                 .font(.callout.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .frame(minWidth: 72, alignment: .trailing)
                         }
                         .padding(6)
                     }

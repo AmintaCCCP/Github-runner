@@ -39,6 +39,7 @@ struct GithubRunnerApp: App {
         WindowGroup("GithubRunner", id: "main") {
             ContentView()
                 .environmentObject(appState)
+                .environmentObject(appState.logStore)
                 .frame(minWidth: 900, minHeight: 600)
                 .onAppear {
                     appDelegate.appState = appState

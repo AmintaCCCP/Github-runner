@@ -10,7 +10,25 @@ public struct TakeoverPreviewContext: Identifiable {
 }
 
 @MainActor
+public final class LogStore: ObservableObject {
+    @Published public private(set) var entries: [RunnerLogEntry] = []
+
+    public init() {}
+
+    public func update(_ newEntries: [RunnerLogEntry]) {
+        guard entries != newEntries else { return }
+        entries = newEntries
+    }
+
+    public func clear() {
+        guard !entries.isEmpty else { return }
+        entries = []
+    }
+}
+
+@MainActor
 public final class AppState: ObservableObject {
+    public let logStore = LogStore()
     @Published public var currentUser: GitHubUser?
     @Published public var isAuthenticating = false
     @Published public var authError: String?
@@ -51,6 +69,8 @@ public final class AppState: ObservableObject {
     private var apiClient: (any GitHubAPIClient)?
     private var takeoverService: WorkflowTakeoverService?
     private var coordinator: RunnerCoordinator?
+    private var storageRefreshTask: Task<Void, Never>?
+    private var lastStorageRefreshAt: Date = .distantPast
 
     public init(
         tokenStore: any TokenStore = KeychainTokenStore(),
@@ -66,7 +86,7 @@ public final class AppState: ObservableObject {
         } else {
             self.settings = AppSettings()
         }
-        refreshStorage()
+        refreshStorage(force: true)
     }
 
     public var isAuthenticated: Bool {
@@ -144,8 +164,7 @@ public final class AppState: ObservableObject {
             )
             await newCoordinator.setStateChangeHandler { [weak self] snapshot in
                 Task { @MainActor [weak self] in
-                    self?.coordinatorSnapshot = snapshot
-                    self?.refreshStorage()
+                    self?.applyCoordinatorSnapshot(snapshot)
                 }
             }
             self.coordinator = newCoordinator
@@ -181,6 +200,7 @@ public final class AppState: ObservableObject {
         coordinator = nil
         repoStates = []
         coordinatorSnapshot = RunnerCoordinatorSnapshot()
+        logStore.clear()
         authError = nil
     }
 
@@ -289,6 +309,7 @@ public final class AppState: ObservableObject {
     }
 
     public func clearLogs() async {
+        logStore.clear()
         if let coordinator {
             await coordinator.clearLogs()
         }
@@ -296,10 +317,26 @@ public final class AppState: ObservableObject {
 
     // MARK: - Storage & Cleanup
 
-    public func refreshStorage() {
-        storageBreakdown = storageManager.computeStorageBreakdown(
-            activeRunIDs: coordinatorSnapshot.activeRunIDs
-        )
+    public func refreshStorage(force: Bool = true) {
+        let now = Date()
+        if !force, now.timeIntervalSince(lastStorageRefreshAt) < 3.0 {
+            return
+        }
+        lastStorageRefreshAt = now
+
+        let manager = storageManager
+        let activeRunIDs = coordinatorSnapshot.activeRunIDs
+        storageRefreshTask?.cancel()
+        storageRefreshTask = Task.detached(priority: .utility) { [weak self] in
+            let breakdown = manager.computeStorageBreakdown(activeRunIDs: activeRunIDs)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.storageBreakdown != breakdown {
+                    self.storageBreakdown = breakdown
+                }
+            }
+        }
     }
 
     public func runSafeCleanup(clearLogs: Bool = false) {
@@ -308,7 +345,44 @@ public final class AppState: ObservableObject {
             clearLogs: clearLogs
         )
         lastCleanupResult = result
-        refreshStorage()
+        refreshStorage(force: true)
+    }
+
+    private func applyCoordinatorSnapshot(_ snapshot: RunnerCoordinatorSnapshot) {
+        logStore.update(snapshot.logs)
+
+        // Strip high-frequency logs and per-line lastMessage so compiler stdout/stderr
+        // only updates LogStore (LogsView) instead of redrawing the entire app hierarchy.
+        let normalizedSessions = snapshot.activeSessions.map { session in
+            ActiveRunnerSession(
+                id: session.id,
+                repositoryFullName: session.repositoryFullName,
+                runnerName: session.runnerName,
+                sandboxURL: session.sandboxURL,
+                startedAt: session.startedAt,
+                state: session.state,
+                currentJobName: session.currentJobName,
+                usingSandboxExec: session.usingSandboxExec,
+                lastMessage: nil
+            )
+        }
+        let normalizedSnapshot = RunnerCoordinatorSnapshot(
+            isGlobalSwitchEnabled: snapshot.isGlobalSwitchEnabled,
+            isTransitioning: snapshot.isTransitioning,
+            installedBinary: snapshot.installedBinary,
+            managedRepositories: snapshot.managedRepositories,
+            activeSessions: normalizedSessions,
+            logs: []
+        )
+
+        let previousActiveRunIDs = coordinatorSnapshot.activeRunIDs
+        if coordinatorSnapshot != normalizedSnapshot {
+            coordinatorSnapshot = normalizedSnapshot
+        }
+
+        if previousActiveRunIDs != normalizedSnapshot.activeRunIDs {
+            refreshStorage(force: true)
+        }
     }
 
     private func saveSettings() {

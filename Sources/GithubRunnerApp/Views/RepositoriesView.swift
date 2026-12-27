@@ -40,8 +40,11 @@ struct RepositoriesView: View {
                             HStack(spacing: 8) {
                                 Image(systemName: state.repository.isPrivate ? "lock.fill" : "book.closed")
                                     .foregroundStyle(.secondary)
+                                    .frame(width: 16, height: 16, alignment: .center)
                                 Text(state.repository.fullName)
                                     .font(.headline)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                                 Spacer()
                                 variableStateBadge(state.variableState)
                             }
@@ -49,6 +52,7 @@ struct RepositoriesView: View {
                     }
                 }
                 .listStyle(.inset)
+                .transaction { $0.animation = nil }
             }
         }
         .navigationTitle("Repositories & Workflows")
@@ -75,6 +79,8 @@ struct RepositoriesView: View {
                 HStack(spacing: 6) {
                     Text(workflow.name)
                         .font(.body.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     statusBadge(workflow.status)
                 }
                 if !workflow.macOSJobs.isEmpty {
@@ -130,6 +136,8 @@ struct RepositoriesView: View {
         }
         return Text(status.displayTitle)
             .font(.caption2.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize()
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(color.opacity(0.15), in: Capsule())
@@ -146,6 +154,8 @@ struct RepositoriesView: View {
         }
         return Text(state.displayTitle)
             .font(.caption2.monospaced())
+            .lineLimit(1)
+            .fixedSize()
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(color.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))

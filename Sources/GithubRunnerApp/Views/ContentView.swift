@@ -40,6 +40,7 @@ struct ContentView: View {
                         .tag(item)
                     }
                     .listStyle(.sidebar)
+                    .transaction { $0.animation = nil }
                     .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 260)
                     .safeAreaInset(edge: .bottom) {
                         sidebarAccountFooter
@@ -70,16 +71,17 @@ struct ContentView: View {
     private func badgeView(for item: SidebarItem) -> some View {
         switch item {
         case .dashboard:
-            if appState.coordinatorSnapshot.isGlobalSwitchEnabled {
-                Circle()
-                    .fill(.green)
-                    .frame(width: 8, height: 8)
-            }
+            Circle()
+                .fill(.green)
+                .frame(width: 8, height: 8)
+                .opacity(appState.coordinatorSnapshot.isGlobalSwitchEnabled ? 1 : 0)
         case .repositories:
             let managedCount = appState.managedRepositories.count
             if managedCount > 0 {
                 Text("\(managedCount)")
                     .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                    .fixedSize()
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(.secondary.opacity(0.2), in: Capsule())
@@ -89,6 +91,8 @@ struct ContentView: View {
                 Text(StorageManager.formatBytes(appState.storageBreakdown.reclaimableSandboxesBytes))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
             }
         case .logs:
             EmptyView()
@@ -109,6 +113,7 @@ struct ContentView: View {
                     Text(appState.coordinatorSnapshot.isGlobalSwitchEnabled ? "Local Runner ON" : "Cloud Fallback")
                         .font(.caption2)
                         .foregroundStyle(appState.coordinatorSnapshot.isGlobalSwitchEnabled ? .green : .secondary)
+                        .lineLimit(1)
                 }
                 Spacer()
                 Button {

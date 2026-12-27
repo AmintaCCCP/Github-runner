@@ -42,6 +42,7 @@ public actor RunnerCoordinator {
     private let sandboxExecPath: String
     private let maxLogEntries: Int
     private let maxCyclesPerRepo: Int? // Optional limit for deterministic testing
+    private let outputFlushIntervalNanoseconds: UInt64
 
     private var settings: AppSettings
     private var isGlobalSwitchEnabled = false
@@ -53,6 +54,8 @@ public actor RunnerCoordinator {
     private var repoLoopTasks: [String: Task<Void, Never>] = [:]
     private var logs: [RunnerLogEntry] = []
     private var onStateChange: (@Sendable (RunnerCoordinatorSnapshot) -> Void)?
+    private var pendingSnapshotFlushTask: Task<Void, Never>?
+    private var hasPendingSnapshot = false
 
     public init(
         apiClient: any GitHubAPIClient,
@@ -65,7 +68,8 @@ public actor RunnerCoordinator {
         architecture: HostArchitecture = .current,
         sandboxExecPath: String = "/usr/bin/sandbox-exec",
         maxLogEntries: Int = 500,
-        maxCyclesPerRepo: Int? = nil
+        maxCyclesPerRepo: Int? = nil,
+        outputFlushIntervalNanoseconds: UInt64 = 150_000_000
     ) {
         self.apiClient = apiClient
         self.binaryManager = binaryManager
@@ -78,6 +82,7 @@ public actor RunnerCoordinator {
         self.sandboxExecPath = sandboxExecPath
         self.maxLogEntries = maxLogEntries
         self.maxCyclesPerRepo = maxCyclesPerRepo
+        self.outputFlushIntervalNanoseconds = outputFlushIntervalNanoseconds
     }
 
     public func setStateChangeHandler(_ handler: (@Sendable (RunnerCoordinatorSnapshot) -> Void)?) {
@@ -352,8 +357,13 @@ public actor RunnerCoordinator {
     }
 
     private func handleRunnerOutput(runID: String, repoFullName: String, line: String) {
-        appendLog(.runner, source: repoFullName, message: line)
-        guard var session = activeSessions[runID] else { return }
+        appendLogEntry(.runner, source: repoFullName, message: line)
+        guard var session = activeSessions[runID] else {
+            scheduleCoalescedSnapshot()
+            return
+        }
+        let previousState = session.state
+        let previousJobName = session.currentJobName
         session.lastMessage = line
         if line.contains("Running job:") {
             session.state = .runningJob
@@ -362,7 +372,12 @@ public actor RunnerCoordinator {
             }
         }
         activeSessions[runID] = session
-        emitSnapshot()
+
+        if session.state != previousState || session.currentJobName != previousJobName {
+            emitSnapshot()
+        } else {
+            scheduleCoalescedSnapshot()
+        }
     }
 
     private func deregisterRunnerIfNeeded(session: ActiveRunnerSession) async {
@@ -406,15 +421,44 @@ public actor RunnerCoordinator {
         }
     }
 
-    private func appendLog(_ level: LogLevel, source: String, message: String) {
+    private func appendLogEntry(_ level: LogLevel, source: String, message: String) {
         logs.append(RunnerLogEntry(level: level, source: source, message: message))
         if logs.count > maxLogEntries {
             logs.removeFirst(logs.count - maxLogEntries)
         }
-        emitSnapshot()
+    }
+
+    private func appendLog(_ level: LogLevel, source: String, message: String) {
+        appendLogEntry(level, source: source, message: message)
+        scheduleCoalescedSnapshot()
     }
 
     private func emitSnapshot() {
+        pendingSnapshotFlushTask?.cancel()
+        pendingSnapshotFlushTask = nil
+        hasPendingSnapshot = false
+        onStateChange?(snapshot())
+    }
+
+    private func scheduleCoalescedSnapshot() {
+        hasPendingSnapshot = true
+        if outputFlushIntervalNanoseconds == 0 {
+            emitSnapshot()
+            return
+        }
+        guard pendingSnapshotFlushTask == nil else { return }
+        let interval = outputFlushIntervalNanoseconds
+        pendingSnapshotFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: interval)
+            guard !Task.isCancelled else { return }
+            await self?.flushPendingSnapshotIfNeeded()
+        }
+    }
+
+    private func flushPendingSnapshotIfNeeded() {
+        pendingSnapshotFlushTask = nil
+        guard hasPendingSnapshot else { return }
+        hasPendingSnapshot = false
         onStateChange?(snapshot())
     }
 }

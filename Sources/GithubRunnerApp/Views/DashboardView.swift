@@ -49,6 +49,7 @@ struct DashboardView: View {
             }
             .padding(24)
         }
+        .transaction { $0.animation = nil }
         .navigationTitle("Dashboard")
         .toolbar {
             ToolbarItem {
@@ -69,10 +70,12 @@ struct DashboardView: View {
                 Image(systemName: snapshot.isGlobalSwitchEnabled ? "bolt.horizontal.circle.fill" : "cloud.fill")
                     .font(.system(size: 36))
                     .foregroundStyle(snapshot.isGlobalSwitchEnabled ? .green : .secondary)
+                    .frame(width: 44, height: 44, alignment: .center)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(snapshot.isGlobalSwitchEnabled ? "Local Mac Runner Active" : "GitHub Cloud Fallback Mode")
                         .font(.title3.weight(.semibold))
+                        .lineLimit(1)
                     Text(
                         snapshot.isGlobalSwitchEnabled
                         ? "Managed repositories have LOCAL_RUNNER_ENABLED=true and ephemeral sandboxed runners listening."
@@ -80,21 +83,25 @@ struct DashboardView: View {
                     )
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                    if let binary = snapshot.installedBinary {
-                        Text("actions/runner v\(binary.version) (\(binary.architecture.rawValue))")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
+                    Text(
+                        snapshot.installedBinary.map { "actions/runner v\($0.version) (\($0.architecture.rawValue))" }
+                        ?? "actions/runner binary downloads automatically on first activation"
+                    )
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 }
 
                 Spacer()
 
-                if snapshot.isTransitioning {
-                    ProgressView()
-                        .controlSize(.small)
-                        .padding(.trailing, 8)
-                }
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 20, height: 20)
+                    .opacity(snapshot.isTransitioning ? 1 : 0)
+                    .accessibilityHidden(!snapshot.isTransitioning)
 
                 Toggle(isOn: Binding(
                     get: { snapshot.isGlobalSwitchEnabled },
@@ -118,12 +125,16 @@ struct DashboardView: View {
                 HStack {
                     Image(systemName: icon)
                         .foregroundStyle(tint)
+                        .frame(width: 16, height: 16, alignment: .center)
                     Text(title)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Text(value)
                     .font(.title2.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(6)
@@ -146,31 +157,42 @@ struct DashboardView: View {
                         HStack(spacing: 12) {
                             Image(systemName: session.state == .runningJob ? "gearshape.2.fill" : "antenna.radiowaves.left.and.right")
                                 .foregroundStyle(session.state == .runningJob ? .orange : .green)
+                                .frame(width: 22, height: 22, alignment: .center)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(session.repositoryFullName)
                                     .font(.headline)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                                 HStack(spacing: 8) {
                                     Text(session.runnerName)
                                         .font(.caption.monospaced())
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                     Text("•")
                                     Text(session.state.displayTitle)
                                         .font(.caption)
+                                        .lineLimit(1)
                                     if session.usingSandboxExec {
                                         Label("Seatbelt", systemImage: "lock.shield")
                                             .font(.caption2)
                                             .foregroundStyle(.blue)
+                                            .lineLimit(1)
+                                            .fixedSize()
                                     }
                                 }
                                 .foregroundStyle(.secondary)
-                                if let job = session.currentJobName {
-                                    Text("Job: \(job)")
-                                        .font(.caption.weight(.medium))
-                                }
+                                Text(session.currentJobName.map { "Job: \($0)" } ?? "Waiting for matching macOS job...")
+                                    .font(.caption.weight(session.currentJobName == nil ? .regular : .medium))
+                                    .foregroundStyle(session.currentJobName == nil ? Color.secondary : Color.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                             }
-                            Spacer()
+                            Spacer(minLength: 8)
                             Text(session.startedAt, style: .relative)
-                                .font(.caption)
+                                .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .frame(minWidth: 92, alignment: .trailing)
                         }
                         .padding(8)
                         .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
