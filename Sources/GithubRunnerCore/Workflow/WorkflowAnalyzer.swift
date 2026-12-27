@@ -35,7 +35,7 @@ public struct WorkflowAnalyzer: Sendable {
             if block.name == Self.resolverJobName {
                 continue
             }
-            if let match = analyzeJobBlock(block, lines: lines) {
+            if let match = analyzeJobBlock(block, allBlocks: jobBlocks, lines: lines) {
                 matches.append(match)
             }
         }
@@ -138,9 +138,15 @@ public struct WorkflowAnalyzer: Sendable {
         return fallback
     }
 
-    private func analyzeJobBlock(_ block: JobBlock, lines: [String]) -> MacOSJobMatch? {
+    private struct NeedsOutputReference {
+        let fullExpression: String
+        let jobName: String
+        let outputName: String
+    }
+
+    private func analyzeJobBlock(_ block: JobBlock, allBlocks: [JobBlock], lines: [String]) -> MacOSJobMatch? {
         var runsOnValue: String?
-        let matrixHasMacOS = blockContainsMacOSMatrix(block, lines: lines)
+        let matrixHasMacOS = blockContainsMacOSMatrix(block, allBlocks: allBlocks, lines: lines)
 
         for i in block.startLineIndex..<block.endLineIndex {
             let line = lines[i]
@@ -167,8 +173,11 @@ public struct WorkflowAnalyzer: Sendable {
             )
         }
 
-        // Matrix expression: ${{ matrix.os }}
+        // Matrix expression: ${{ matrix.os }} / ${{ matrix.platform }}
         if let matrixVar = extractMatrixVariable(from: value) {
+            if isFallbackIdentifier(block.name) {
+                return nil
+            }
             if matrixHasMacOS {
                 return MacOSJobMatch(
                     jobName: block.name,
@@ -180,7 +189,25 @@ public struct WorkflowAnalyzer: Sendable {
             return nil
         }
 
-        // Direct scalar or inline array containing macos-*
+        // Needs output expression: ${{ needs.scope.outputs.macos_primary }}
+        if let needsRef = extractStandaloneNeedsOutput(from: value) {
+            // Preserve cloud-fallback jobs (e.g. build-macos-fallback / macos_fallback) untouched
+            if isFallbackIdentifier(block.name) || isFallbackIdentifier(needsRef.outputName) {
+                return nil
+            }
+            if containsMacOSKeyword(block.name) || containsMacOSKeyword(needsRef.outputName) {
+                return MacOSJobMatch(
+                    jobName: block.name,
+                    originalRunsOn: value,
+                    isMatrix: false,
+                    matrixVariable: nil,
+                    needsOutputExpression: needsRef.fullExpression
+                )
+            }
+            return nil
+        }
+
+        // Direct scalar or inline array containing macos-* or xcode-*
         let unquoted = trimQuotes(value)
         if isMacOSLabel(unquoted) || isMacOSInlineArray(value) {
             return MacOSJobMatch(
@@ -194,9 +221,11 @@ public struct WorkflowAnalyzer: Sendable {
         return nil
     }
 
-    private func blockContainsMacOSMatrix(_ block: JobBlock, lines: [String]) -> Bool {
+    private func blockContainsMacOSMatrix(_ block: JobBlock, allBlocks: [JobBlock], lines: [String]) -> Bool {
         var inMatrix = false
         var matrixIndent = 0
+        var matrixContentLines: [String] = []
+
         for i in block.startLineIndex..<block.endLineIndex {
             let line = lines[i]
             let trimmed = stripComment(line).trimmingCharacters(in: .whitespaces)
@@ -209,14 +238,64 @@ public struct WorkflowAnalyzer: Sendable {
                 continue
             }
 
+            if trimmed.hasPrefix("matrix:") {
+                // Inline matrix expression, e.g. `matrix: ${{ fromJSON(needs.select-macos-runner.outputs.macos) }}`
+                let rhs = String(trimmed.dropFirst("matrix:".count)).trimmingCharacters(in: .whitespaces)
+                if !rhs.isEmpty {
+                    matrixContentLines.append(rhs)
+                }
+                continue
+            }
+
             if inMatrix {
                 if indent <= matrixIndent {
                     inMatrix = false
-                } else if trimmed.lowercased().contains("macos-") || trimmed.lowercased().contains("macos") {
-                    if matchesMacOSToken(trimmed) {
+                } else {
+                    matrixContentLines.append(trimmed)
+                }
+            }
+        }
+
+        guard !matrixContentLines.isEmpty else { return false }
+
+        // 1. Static matrix containing literal macos-* or xcode-* labels
+        for content in matrixContentLines {
+            if matchesMacOSToken(content) {
+                return true
+            }
+        }
+
+        // 2. Dynamic matrix referencing needs.<job>.outputs.<output> (e.g. fromJSON(needs.select-macos-runner.outputs.macos))
+        let blocksByName = Dictionary(uniqueKeysWithValues: allBlocks.map { ($0.name, $0) })
+        for content in matrixContentLines {
+            let refs = extractAllNeedsOutputs(from: content)
+            for ref in refs {
+                if isFallbackIdentifier(ref.outputName) {
+                    continue
+                }
+                if containsMacOSKeyword(block.name) || containsMacOSKeyword(ref.outputName) {
+                    return true
+                }
+                if !containsNonMacOSPlatformKeyword(block.name) && !containsNonMacOSPlatformKeyword(ref.outputName) {
+                    if containsMacOSKeyword(ref.jobName) {
+                        return true
+                    }
+                    if let upstreamBlock = blocksByName[ref.jobName],
+                       blockBodyMentionsMacOSRunner(upstreamBlock, lines: lines) {
                         return true
                     }
                 }
+            }
+        }
+
+        return false
+    }
+
+    private func blockBodyMentionsMacOSRunner(_ block: JobBlock, lines: [String]) -> Bool {
+        for i in block.startLineIndex..<block.endLineIndex {
+            let cleaned = stripComment(lines[i])
+            if matchesMacOSToken(cleaned) {
+                return true
             }
         }
         return false
@@ -224,8 +303,57 @@ public struct WorkflowAnalyzer: Sendable {
 
     private func matchesMacOSToken(_ text: String) -> Bool {
         let lower = text.lowercased()
-        let pattern = #"\bmacos-[a-z0-9._-]+"#
+        let pattern = #"\b(?:macos|xcode)-[a-z0-9._-]+"#
         return lower.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private func containsMacOSKeyword(_ identifier: String) -> Bool {
+        identifier.lowercased().contains("macos")
+    }
+
+    private func isFallbackIdentifier(_ identifier: String) -> Bool {
+        identifier.lowercased().contains("fallback")
+    }
+
+    private func containsNonMacOSPlatformKeyword(_ identifier: String) -> Bool {
+        let lower = identifier.lowercased()
+        return lower.contains("linux") || lower.contains("ubuntu") || lower.contains("windows") || lower.contains("win32") || lower.contains("win64")
+    }
+
+    private func extractStandaloneNeedsOutput(from runsOnValue: String) -> NeedsOutputReference? {
+        let unquoted = trimQuotes(runsOnValue)
+        let pattern = #"^\$\{\{\s*(needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+))\s*\}\}$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let nsRange = NSRange(unquoted.startIndex..<unquoted.endIndex, in: unquoted)
+        guard let match = regex.firstMatch(in: unquoted, range: nsRange),
+              let fullRange = Range(match.range(at: 1), in: unquoted),
+              let jobRange = Range(match.range(at: 2), in: unquoted),
+              let outputRange = Range(match.range(at: 3), in: unquoted) else {
+            return nil
+        }
+        return NeedsOutputReference(
+            fullExpression: String(unquoted[fullRange]),
+            jobName: String(unquoted[jobRange]),
+            outputName: String(unquoted[outputRange])
+        )
+    }
+
+    private func extractAllNeedsOutputs(from text: String) -> [NeedsOutputReference] {
+        let pattern = #"\b(needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+))\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.matches(in: text, range: nsRange).compactMap { match in
+            guard let fullRange = Range(match.range(at: 1), in: text),
+                  let jobRange = Range(match.range(at: 2), in: text),
+                  let outputRange = Range(match.range(at: 3), in: text) else {
+                return nil
+            }
+            return NeedsOutputReference(
+                fullExpression: String(text[fullRange]),
+                jobName: String(text[jobRange]),
+                outputName: String(text[outputRange])
+            )
+        }
     }
 
     func extractMatrixVariable(from runsOnValue: String) -> String? {
@@ -240,7 +368,8 @@ public struct WorkflowAnalyzer: Sendable {
     }
 
     func isMacOSLabel(_ label: String) -> Bool {
-        label.lowercased().hasPrefix("macos-")
+        let lower = label.lowercased()
+        return lower.hasPrefix("macos-") || lower.hasPrefix("xcode-")
     }
 
     func isMacOSInlineArray(_ raw: String) -> Bool {

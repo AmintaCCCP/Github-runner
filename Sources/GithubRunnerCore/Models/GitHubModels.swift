@@ -344,12 +344,20 @@ public struct MacOSJobMatch: Equatable, Sendable, Identifiable {
     public let originalRunsOn: String
     public let isMatrix: Bool
     public let matrixVariable: String?
+    public let needsOutputExpression: String?
 
-    public init(jobName: String, originalRunsOn: String, isMatrix: Bool = false, matrixVariable: String? = nil) {
+    public init(
+        jobName: String,
+        originalRunsOn: String,
+        isMatrix: Bool = false,
+        matrixVariable: String? = nil,
+        needsOutputExpression: String? = nil
+    ) {
         self.jobName = jobName
         self.originalRunsOn = originalRunsOn
         self.isMatrix = isMatrix
         self.matrixVariable = matrixVariable
+        self.needsOutputExpression = needsOutputExpression
     }
 }
 

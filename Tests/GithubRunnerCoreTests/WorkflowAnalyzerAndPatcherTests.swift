@@ -116,6 +116,190 @@ final class WorkflowAnalyzerAndPatcherTests: XCTestCase {
         XCTAssertEqual(result.patchedContent, yaml)
     }
 
+    func testDetectsAndPatchesPaprDynamicMatrixWithMacOSAndXcodeTargets() {
+        let yaml = """
+        name: Build
+        on: [push, pull_request]
+
+        jobs:
+          plan:
+            runs-on: ubuntu-latest
+            outputs:
+              macos_targets: ${{ steps.plan.outputs.macos_targets }}
+              linux_targets: ${{ steps.plan.outputs.linux_targets }}
+            steps:
+              - id: plan
+                run: |
+                  echo 'macos_targets=["macos-15","macos-26","macos-15-intel","macos-26-intel","xcode-27"]' >> "$GITHUB_OUTPUT"
+                  echo 'linux_targets=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+
+          select-macos-runner:
+            needs: plan
+            uses: ./.github/workflows/macos-runner-probe.yml
+            with:
+              candidates: ${{ needs.plan.outputs.macos_targets }}
+
+          build-linux:
+            needs: plan
+            strategy:
+              matrix:
+                include: ${{ fromJSON(needs.plan.outputs.linux_targets) }}
+            runs-on: ${{ matrix.platform }}
+            steps:
+              - run: echo linux
+
+          build-macos:
+            needs: [plan, select-macos-runner]
+            strategy:
+              fail-fast: false
+              matrix:
+                include: ${{ fromJSON(needs.select-macos-runner.outputs.macos) }}
+            runs-on: ${{ matrix.platform }}
+            steps:
+              - uses: actions/checkout@v4
+              - run: swift build
+
+          release-macos:
+            needs:
+              - plan
+              - select-macos-runner
+            strategy:
+              matrix:
+                include: ${{ fromJSON(needs.select-macos-runner.outputs.macos) }}
+            runs-on: ${{ matrix.platform }}
+            steps:
+              - run: swift build -c release
+        """
+
+        let analysis = analyzer.analyze(yaml: yaml)
+        XCTAssertFalse(analysis.isAlreadyManaged)
+        XCTAssertEqual(analysis.macOSJobs.map(\.jobName), ["build-macos", "release-macos"])
+        XCTAssertTrue(analysis.macOSJobs.allSatisfy { $0.isMatrix && $0.matrixVariable == "matrix.platform" })
+
+        let patchResult = patcher.patch(yaml: yaml, workflowPath: ".github/workflows/build.yml")
+        XCTAssertTrue(patchResult.changed)
+        XCTAssertEqual(patchResult.patchedJobNames, ["build-macos", "release-macos"])
+        XCTAssertTrue(patchResult.patchedContent.contains("resolve-macos-runner:"))
+        XCTAssertTrue(patchResult.patchedContent.contains("needs: [resolve-macos-runner, plan, select-macos-runner]"))
+        XCTAssertTrue(patchResult.patchedContent.contains("      - resolve-macos-runner\n      - plan\n      - select-macos-runner"))
+        XCTAssertTrue(
+            patchResult.patchedContent.contains(
+                "(startsWith(matrix.platform, 'macos') || startsWith(matrix.platform, 'xcode'))"
+            )
+        )
+        XCTAssertTrue(patchResult.patchedContent.contains("|| matrix.platform }}"))
+        // Linux dynamic matrix job remains untouched
+        XCTAssertTrue(patchResult.patchedContent.contains("  build-linux:\n    needs: plan\n    strategy:\n      matrix:\n        include: ${{ fromJSON(needs.plan.outputs.linux_targets) }}\n    runs-on: ${{ matrix.platform }}"))
+
+        // Idempotency
+        let secondPass = patcher.patch(yaml: patchResult.patchedContent, workflowPath: ".github/workflows/build.yml")
+        XCTAssertFalse(secondPass.changed)
+        XCTAssertEqual(secondPass.patchedContent, patchResult.patchedContent)
+        XCTAssertEqual(secondPass.diff, "")
+
+        let postAnalysis = analyzer.analyze(yaml: patchResult.patchedContent)
+        XCTAssertTrue(postAnalysis.isAlreadyManaged)
+    }
+
+    func testIgnoresReusableProbeWorkflowWithInputsRunner() {
+        let yaml = """
+        name: macOS Runner Probe
+        on:
+          workflow_call:
+            inputs:
+              runner:
+                required: true
+                type: string
+            outputs:
+              macos:
+                value: ${{ jobs.probe-macos.outputs.available }}
+
+        jobs:
+          probe-macos:
+            runs-on: ${{ inputs.runner }}
+            steps:
+              - run: echo "runner available"
+        """
+
+        let analysis = analyzer.analyze(yaml: yaml)
+        XCTAssertFalse(analysis.hasMacOSJobs)
+        XCTAssertTrue(analysis.macOSJobs.isEmpty)
+
+        let patchResult = patcher.patch(yaml: yaml, workflowPath: ".github/workflows/macos-runner-probe.yml")
+        XCTAssertFalse(patchResult.changed)
+        XCTAssertEqual(patchResult.patchedContent, yaml)
+        XCTAssertTrue(patchResult.patchedJobNames.isEmpty)
+    }
+
+    func testDetectsAndPatchesGithubStarsManagerNeedsOutputAndPreservesFallbackJob() {
+        let yaml = """
+        name: Build Desktop
+        on: [push, pull_request]
+
+        jobs:
+          scope:
+            runs-on: ubuntu-latest
+            outputs:
+              macos_primary: ${{ steps.scope.outputs.macos_primary }}
+              macos_fallback: ${{ steps.scope.outputs.macos_fallback }}
+            steps:
+              - id: scope
+                run: |
+                  echo "macos_primary=macos-15" >> "$GITHUB_OUTPUT"
+                  echo "macos_fallback=macos-14" >> "$GITHUB_OUTPUT"
+
+          build-macos:
+            needs: scope
+            continue-on-error: true
+            runs-on: ${{ needs.scope.outputs.macos_primary }}
+            steps:
+              - uses: actions/checkout@v4
+              - run: swift build
+
+          build-macos-fallback:
+            needs: [scope, build-macos]
+            if: needs.build-macos.outcome == 'failure'
+            runs-on: ${{ needs.scope.outputs.macos_fallback }}
+            steps:
+              - uses: actions/checkout@v4
+              - run: swift build
+        """
+
+        let analysis = analyzer.analyze(yaml: yaml)
+        XCTAssertFalse(analysis.isAlreadyManaged)
+        XCTAssertEqual(analysis.macOSJobs.count, 1)
+        XCTAssertEqual(analysis.macOSJobs[0].jobName, "build-macos")
+        XCTAssertFalse(analysis.macOSJobs[0].isMatrix)
+        XCTAssertEqual(analysis.macOSJobs[0].needsOutputExpression, "needs.scope.outputs.macos_primary")
+
+        let patchResult = patcher.patch(yaml: yaml, workflowPath: ".github/workflows/build-desktop.yml")
+        XCTAssertTrue(patchResult.changed)
+        XCTAssertEqual(patchResult.patchedJobNames, ["build-macos"])
+        XCTAssertTrue(patchResult.patchedContent.contains("resolve-macos-runner:"))
+        XCTAssertTrue(patchResult.patchedContent.contains("needs: [resolve-macos-runner, scope]"))
+        XCTAssertTrue(
+            patchResult.patchedContent.contains(
+                "runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && fromJSON('[\"self-hosted\", \"macOS\", \"local-mac-runner\"]') || needs.scope.outputs.macos_primary }}"
+            )
+        )
+        // Fallback job must remain untouched as a cloud-fallback safety net
+        XCTAssertTrue(
+            patchResult.patchedContent.contains(
+                "  build-macos-fallback:\n    needs: [scope, build-macos]\n    if: needs.build-macos.outcome == 'failure'\n    runs-on: ${{ needs.scope.outputs.macos_fallback }}"
+            )
+        )
+
+        // Idempotency
+        let secondPass = patcher.patch(yaml: patchResult.patchedContent, workflowPath: ".github/workflows/build-desktop.yml")
+        XCTAssertFalse(secondPass.changed)
+        XCTAssertEqual(secondPass.patchedContent, patchResult.patchedContent)
+        XCTAssertEqual(secondPass.diff, "")
+
+        let postAnalysis = analyzer.analyze(yaml: patchResult.patchedContent)
+        XCTAssertTrue(postAnalysis.isAlreadyManaged)
+        XCTAssertEqual(postAnalysis.macOSJobs.map(\.jobName), ["build-macos"])
+    }
+
     func testWorkflowTakeoverServiceCreatesBranchCommitsAndOpensPR() async throws {
         let repo = Repository(
             id: 1,

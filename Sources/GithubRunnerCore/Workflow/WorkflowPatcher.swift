@@ -134,11 +134,39 @@ public struct WorkflowPatcher: Sendable {
 
             if rhs.isEmpty {
                 // Multi-line YAML list under `needs:`
-                let listItemIndent = String(repeating: " ", count: block.propertyIndent + 2)
-                lines.insert("\(listItemIndent)- \(resolver)", at: needsIdx + 1)
+                var alreadyContainsResolver = false
+                var detectedListIndent = block.propertyIndent + 2
+                var foundFirstItem = false
+                for j in (needsIdx + 1)..<block.endLineIndex {
+                    let subLine = lines[j]
+                    let subTrimmed = analyzer.stripComment(subLine).trimmingCharacters(in: .whitespaces)
+                    if subTrimmed.isEmpty { continue }
+                    let subIndent = analyzer.leadingSpaces(subLine)
+                    if subIndent < block.propertyIndent || (subIndent == block.propertyIndent && !subTrimmed.hasPrefix("-")) {
+                        break
+                    }
+                    if subTrimmed.hasPrefix("-") {
+                        if !foundFirstItem {
+                            detectedListIndent = subIndent
+                            foundFirstItem = true
+                        }
+                        let item = analyzer.trimQuotes(String(subTrimmed.dropFirst()).trimmingCharacters(in: .whitespaces))
+                        if item == resolver {
+                            alreadyContainsResolver = true
+                            break
+                        }
+                    }
+                }
+                if !alreadyContainsResolver {
+                    let listItemIndent = String(repeating: " ", count: detectedListIndent)
+                    lines.insert("\(listItemIndent)- \(resolver)", at: needsIdx + 1)
+                }
             } else if rhs.hasPrefix("[") && rhs.hasSuffix("]") {
                 let inner = rhs.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
-                if !inner.contains(resolver) {
+                let items = inner.split(separator: ",").map {
+                    analyzer.trimQuotes(String($0).trimmingCharacters(in: .whitespaces))
+                }
+                if !items.contains(resolver) {
                     let updated = inner.isEmpty ? "[\(resolver)]" : "[\(resolver), \(inner)]"
                     lines[needsIdx] = "\(indentStr)needs: \(updated)"
                 }
@@ -158,7 +186,11 @@ public struct WorkflowPatcher: Sendable {
         let check = "needs.\(WorkflowAnalyzer.resolverJobName).outputs.use_local == 'true'"
 
         if match.isMatrix, let matrixVar = match.matrixVariable {
-            return "${{ \(check) && startsWith(\(matrixVar), 'macos') && \(localJSON) || \(matrixVar) }}"
+            return "${{ \(check) && (startsWith(\(matrixVar), 'macos') || startsWith(\(matrixVar), 'xcode')) && \(localJSON) || \(matrixVar) }}"
+        }
+
+        if let needsOutputExpr = match.needsOutputExpression {
+            return "${{ \(check) && \(localJSON) || \(needsOutputExpr) }}"
         }
 
         let trimmed = match.originalRunsOn.trimmingCharacters(in: .whitespaces)
