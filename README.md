@@ -48,19 +48,30 @@ When you take over a macOS workflow, the one-time PR inserts a lightweight `reso
 ## Zero-Certificate Local Build & Run
 
 ### Option 1: Build & Package Runnable `.app` Bundle and `.dmg` Installer (Ad-hoc Signed, Recommended)
-Run the included local packaging scripts—they build a release binary (`swift build -c release`), assemble `dist/GithubRunner.app` with `Info.plist`, apply ad-hoc signing (`codesign --force --deep --sign -`), and package a drag-and-drop `dist/GithubRunner.dmg` installer via `hdiutil create`:
+Run the included local packaging scripts—they build a release binary (`swift build -c release`), assemble `dist/GithubRunner.app` with `Info.plist`, apply ad-hoc signing (`codesign --force --deep --sign -`), verify the signature, and package a drag-and-drop `dist/GithubRunner-<version>-<arch>.dmg` installer via `hdiutil create`:
 
 ```bash
 # Build & ad-hoc sign dist/GithubRunner.app
-./scripts/build-app.sh
+make bundle # or ./scripts/build-app.sh
 open dist/GithubRunner.app
 
-# Or build .app and package dist/GithubRunner.dmg installer
-./scripts/build-dmg.sh
-open dist/GithubRunner.dmg
+# Or build .app and package dist/GithubRunner-<version>-<arch>.dmg installer
+make dmg # or ./scripts/build-dmg.sh
+open dist/GithubRunner-*.dmg
 ```
 
-*(You can also run `make app` / `make bundle` for the `.app`, `make dmg` for the `.dmg` installer, or download prebuilt `GithubRunner-macOS-dmg` and `GithubRunner-macOS-app` artifacts directly from any GitHub Actions CI run.)*
+*(You can also run `make app` as an alias for `make bundle`, or download prebuilt `GithubRunner-macOS-dmg` and `GithubRunner-macOS-app` artifacts directly from any GitHub Actions CI run.)*
+
+#### Opening an Ad-hoc Signed App on macOS (Gatekeeper)
+Because `GithubRunner.app` is ad-hoc signed with zero paid Apple Developer certificate or notarization, macOS Gatekeeper may show an "unidentified developer" or "cannot be opened" prompt—especially when opening a `.dmg` or `.app` downloaded from GitHub Actions artifacts:
+
+1. **Right-click (or Control-click)** `GithubRunner.app` → choose **Open** → click **Open** (on macOS Sequoia 15+, if blocked, go to **System Settings → Privacy & Security** and click **Open Anyway**).
+2. Alternatively, remove the macOS quarantine attribute in Terminal:
+   ```bash
+   xattr -cr /Applications/GithubRunner.app
+   # or, if launching directly from the build folder:
+   xattr -cr dist/GithubRunner.app
+   ```
 
 ### Option 2: Run Directly with SwiftPM
 ```bash

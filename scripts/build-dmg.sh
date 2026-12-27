@@ -32,11 +32,12 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
+ARCH="$(uname -m)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
 APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
-DMG_PATH="${DIST_DIR}/${APP_NAME}.dmg"
+DMG_PATH="${DIST_DIR}/${APP_NAME}-${VERSION}-${ARCH}.dmg"
 
 if [[ "${SKIP_APP_BUILD}" != "true" ]] || [[ ! -d "${APP_BUNDLE}" ]]; then
     "${SCRIPT_DIR}/build-app.sh" "${VERSION}"

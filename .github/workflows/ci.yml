@@ -35,7 +35,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: GithubRunner-macOS-dmg
-          path: dist/GithubRunner.dmg
+          path: dist/*.dmg
           if-no-files-found: error
 
       - name: Upload macOS App Bundle Artifact
