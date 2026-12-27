@@ -5,11 +5,15 @@ set -euo pipefail
 # No paid Apple Developer account, Developer ID certificate, Team ID,
 # Provisioning Profile, or entitlements are required.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${ROOT_DIR}"
+
 APP_NAME="GithubRunner"
 PRODUCT_NAME="GithubRunnerApp"
 BUNDLE_ID="com.amintacccp.github-runner"
 VERSION="${1:-1.0.0}"
-DIST_DIR="dist"
+DIST_DIR="${ROOT_DIR}/dist"
 APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then

@@ -47,15 +47,20 @@ When you take over a macOS workflow, the one-time PR inserts a lightweight `reso
 
 ## Zero-Certificate Local Build & Run
 
-### Option 1: Build & Package Runnable `.app` Bundle (Ad-hoc Signed, Recommended)
-Run the included local packaging script—it builds a release binary (`swift build -c release`), assembles `dist/GithubRunner.app` with `Info.plist`, and applies ad-hoc signing (`codesign --force --deep --sign -`):
+### Option 1: Build & Package Runnable `.app` Bundle and `.dmg` Installer (Ad-hoc Signed, Recommended)
+Run the included local packaging scripts—they build a release binary (`swift build -c release`), assemble `dist/GithubRunner.app` with `Info.plist`, apply ad-hoc signing (`codesign --force --deep --sign -`), and package a drag-and-drop `dist/GithubRunner.dmg` installer via `hdiutil create`:
 
 ```bash
+# Build & ad-hoc sign dist/GithubRunner.app
 ./scripts/build-app.sh
 open dist/GithubRunner.app
+
+# Or build .app and package dist/GithubRunner.dmg installer
+./scripts/build-dmg.sh
+open dist/GithubRunner.dmg
 ```
 
-*(You can also run `make app` or `make bundle`, and optionally copy `dist/GithubRunner.app` into `/Applications`.)*
+*(You can also run `make app` / `make bundle` for the `.app`, `make dmg` for the `.dmg` installer, or download prebuilt `GithubRunner-macOS-dmg` and `GithubRunner-macOS-app` artifacts directly from any GitHub Actions CI run.)*
 
 ### Option 2: Run Directly with SwiftPM
 ```bash

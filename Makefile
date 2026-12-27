@@ -1,4 +1,4 @@
-.PHONY: build test run app bundle open-xcode clean
+.PHONY: build test run app bundle dmg open-xcode clean
 
 build:
 	swift build
@@ -14,6 +14,10 @@ app: bundle
 bundle:
 	chmod +x scripts/build-app.sh
 	./scripts/build-app.sh
+
+dmg:
+	chmod +x scripts/build-app.sh scripts/build-dmg.sh
+	./scripts/build-dmg.sh
 
 open-xcode:
 	open Package.swift

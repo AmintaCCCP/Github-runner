@@ -2,12 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build-and-test:
-    name: Build & Test (macOS)
+    name: Build, Test & Package (macOS)
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -22,7 +22,25 @@ jobs:
       - name: Run Unit Tests
         run: swift test
 
-      - name: Build & Ad-hoc Sign .app Bundle
+      - name: Build Ad-hoc Signed .app & Package .dmg
         run: |
-          chmod +x scripts/build-app.sh
-          ./scripts/build-app.sh
+          chmod +x scripts/build-app.sh scripts/build-dmg.sh
+          ./scripts/build-dmg.sh
+
+      - name: Archive .app Bundle as ZIP
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent dist/GithubRunner.app dist/GithubRunner.app.zip
+
+      - name: Upload macOS DMG Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GithubRunner-macOS-dmg
+          path: dist/GithubRunner.dmg
+          if-no-files-found: error
+
+      - name: Upload macOS App Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GithubRunner-macOS-app
+          path: dist/GithubRunner.app.zip
+          if-no-files-found: error
