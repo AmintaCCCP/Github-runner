@@ -272,7 +272,7 @@ public actor RunnerCoordinator {
             activeSessions[runID] = session
             emitSnapshot()
 
-            // Stage runner binary symlinks into the isolated per-run runner directory
+            // Stage an isolated per-run copy of the runner distribution into the sandbox working directory
             try stageRunnerDirectory(from: binary.directoryURL, to: layout.runnerWorkingURL)
 
             let regToken = try await apiClient.createRegistrationToken(owner: repo.owner.login, repo: repo.name)
@@ -409,14 +409,45 @@ public actor RunnerCoordinator {
         }
     }
 
-    private func stageRunnerDirectory(from binaryDir: URL, to targetDir: URL) throws {
+    /// Stages an isolated per-run copy of the `actions/runner` distribution into `targetDir`.
+    ///
+    /// We intentionally copy/clone entries instead of symlinking from `binaryDir` because
+    /// `actions/runner` (`config.sh` / `bin/Runner.Listener`) resolves symlinks via
+    /// `AppContext.BaseDirectory` back to the shared cache directory and writes `.runner` /
+    /// `.credentials*` there, causing subsequent ephemeral runs or concurrent repos to fail
+    /// with "Cannot configure the runner because it is already configured."
+    ///
+    /// On macOS APFS, `FileManager.default.copyItem(at:to:)` automatically performs fast
+    /// copy-on-write APFS clones with near-zero extra disk usage. On Linux, it performs a
+    /// standard recursive copy.
+    internal func stageRunnerDirectory(from binaryDir: URL, to targetDir: URL) throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: binaryDir.path) else { return }
+
+        // Self-heal any residual config/runtime state left in the shared binary cache by older builds.
+        let cleaned = (try? RunnerBinaryManager.cleanRuntimeState(in: binaryDir)) ?? []
+        if !cleaned.isEmpty {
+            appendLog(
+                .info,
+                source: "Coordinator",
+                message: "Removed \(cleaned.count) residual state item(s) from shared runner cache (\(cleaned.joined(separator: ", ")))."
+            )
+        }
+
+        if !fm.fileExists(atPath: targetDir.path) {
+            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        }
+
         let items = try fm.contentsOfDirectory(at: binaryDir, includingPropertiesForKeys: nil)
         for item in items {
-            let dest = targetDir.appendingPathComponent(item.lastPathComponent)
+            let name = item.lastPathComponent
+            // Never copy mutable runner configuration or runtime state into a fresh sandbox.
+            if RunnerBinaryManager.isRuntimeStateItemName(name) {
+                continue
+            }
+            let dest = targetDir.appendingPathComponent(name)
             if !fm.fileExists(atPath: dest.path) {
-                try fm.createSymbolicLink(at: dest, withDestinationURL: item)
+                try fm.copyItem(at: item, to: dest)
             }
         }
     }

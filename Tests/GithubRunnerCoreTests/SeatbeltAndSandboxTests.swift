@@ -92,6 +92,82 @@ final class SeatbeltAndSandboxTests: XCTestCase {
             }
         }
     }
+
+    func testRunnerBinaryManagerCleansResidualRuntimeStateFromCachedBinary() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerBinaryCleanTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+
+        let fm = FileManager.default
+        let cachedDir = paths.binariesURL.appendingPathComponent("actions-runner-2.321.0-arm64", isDirectory: true)
+        let binDir = cachedDir.appendingPathComponent("bin", isDirectory: true)
+        try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: cachedDir.appendingPathComponent("config.sh"))
+        try Data("#!/bin/sh\n".utf8).write(to: cachedDir.appendingPathComponent("run.sh"))
+        try Data("#!/bin/sh\n".utf8).write(to: cachedDir.appendingPathComponent("env.sh"))
+        try Data("listener".utf8).write(to: binDir.appendingPathComponent("Runner.Listener"))
+
+        // Pollute the cached binary directory with residual state from an older build
+        let residualFiles = [
+            ".runner",
+            ".credentials",
+            ".credentials_rsaparams",
+            ".runner_migrated",
+            ".credentials_migrated",
+            "custom.rsaparams",
+            ".env",
+            ".path",
+            ".service"
+        ]
+        for file in residualFiles {
+            try Data("stale".utf8).write(to: cachedDir.appendingPathComponent(file))
+        }
+        let diagDir = cachedDir.appendingPathComponent("_diag", isDirectory: true)
+        let workDir = cachedDir.appendingPathComponent("_work", isDirectory: true)
+        try fm.createDirectory(at: diagDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        try Data("log".utf8).write(to: diagDir.appendingPathComponent("Runner.log"))
+        try Data("checkout".utf8).write(to: workDir.appendingPathComponent("file.txt"))
+
+        let fakeAPI = ChecksumReleaseAPIClient(expectedDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000")
+        let mockHTTP = MockHTTPClient(downloadData: Data()) { _ in
+            XCTFail("Should reuse cached binary without downloading")
+            return HTTPResponse(statusCode: 500)
+        }
+        let manager = RunnerBinaryManager(
+            apiClient: fakeAPI,
+            httpClient: mockHTTP,
+            storagePaths: paths
+        )
+
+        let binary = try await manager.ensureRunnerBinary(architecture: .arm64)
+        XCTAssertEqual(binary.directoryURL, cachedDir)
+
+        // All residual runtime state files & directories must be removed
+        for file in residualFiles + ["_diag", "_work"] {
+            XCTAssertFalse(
+                fm.fileExists(atPath: cachedDir.appendingPathComponent(file).path),
+                "Expected residual item '\(file)' to be cleaned from cached binary directory"
+            )
+        }
+
+        // Distribution files must remain untouched
+        XCTAssertTrue(fm.fileExists(atPath: cachedDir.appendingPathComponent("config.sh").path))
+        XCTAssertTrue(fm.fileExists(atPath: cachedDir.appendingPathComponent("run.sh").path))
+        XCTAssertTrue(fm.fileExists(atPath: cachedDir.appendingPathComponent("env.sh").path))
+        XCTAssertTrue(fm.fileExists(atPath: binDir.appendingPathComponent("Runner.Listener").path))
+
+        XCTAssertFalse(RunnerBinaryManager.isRuntimeStateItemName("env.sh"))
+        XCTAssertFalse(RunnerBinaryManager.isRuntimeStateItemName("bin"))
+        XCTAssertFalse(RunnerBinaryManager.isRuntimeStateItemName("externals"))
+        XCTAssertTrue(RunnerBinaryManager.isRuntimeStateItemName(".runner"))
+        XCTAssertTrue(RunnerBinaryManager.isRuntimeStateItemName(".credentials_rsaparams"))
+        XCTAssertTrue(RunnerBinaryManager.isRuntimeStateItemName("_diag"))
+        XCTAssertTrue(RunnerBinaryManager.isRuntimeStateItemName("_work"))
+    }
 }
 
 private final class ChecksumReleaseAPIClient: GitHubAPIClient, @unchecked Sendable {

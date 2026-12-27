@@ -132,6 +132,280 @@ final class RunnerCoordinatorTests: XCTestCase {
 
         await coordinator.disableGlobalSwitch()
     }
+
+    func testStageRunnerDirectoryCopiesRealFilesWithoutSymlinksAndCleansPollutedCache() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerStageTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+
+        let fm = FileManager.default
+        let fakeBinaryDir = paths.binariesURL.appendingPathComponent("actions-runner-2.321.0-arm64", isDirectory: true)
+        let binDir = fakeBinaryDir.appendingPathComponent("bin", isDirectory: true)
+        let externalsDir = fakeBinaryDir.appendingPathComponent("externals/node20/bin", isDirectory: true)
+        try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: externalsDir, withIntermediateDirectories: true)
+
+        try Data("#!/bin/sh\n".utf8).write(to: fakeBinaryDir.appendingPathComponent("config.sh"))
+        try Data("#!/bin/sh\n".utf8).write(to: fakeBinaryDir.appendingPathComponent("run.sh"))
+        try Data("#!/bin/sh\n".utf8).write(to: fakeBinaryDir.appendingPathComponent("env.sh"))
+        try Data("listener-bin".utf8).write(to: binDir.appendingPathComponent("Runner.Listener"))
+        try Data("node-bin".utf8).write(to: externalsDir.appendingPathComponent("node"))
+
+        // Pollute shared binary directory with residual runtime state files & dirs
+        let pollutedItems = [
+            ".runner",
+            ".credentials",
+            ".credentials_rsaparams",
+            ".env",
+            ".path",
+            ".service",
+            ".runner_migrated",
+            "extra.rsaparams"
+        ]
+        for item in pollutedItems {
+            try Data("polluted".utf8).write(to: fakeBinaryDir.appendingPathComponent(item))
+        }
+        try fm.createDirectory(at: fakeBinaryDir.appendingPathComponent("_diag"), withIntermediateDirectories: true)
+        try Data("diag".utf8).write(to: fakeBinaryDir.appendingPathComponent("_diag/Runner.log"))
+        try fm.createDirectory(at: fakeBinaryDir.appendingPathComponent("_work"), withIntermediateDirectories: true)
+        try Data("work".utf8).write(to: fakeBinaryDir.appendingPathComponent("_work/repo.txt"))
+
+        let targetDir = paths.sandboxesURL.appendingPathComponent("run-stage-test/runner", isDirectory: true)
+        let coordinator = RunnerCoordinator(
+            apiClient: FakeGitHubAPIClient(),
+            binaryManager: StubBinaryManager(
+                binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)
+            ),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: StorageManager(paths: paths),
+            architecture: .arm64
+        )
+
+        try await coordinator.stageRunnerDirectory(from: fakeBinaryDir, to: targetDir)
+
+        // Verify staged runner files exist as real copies (NOT symlinks pointing back to fakeBinaryDir)
+        let expectedStagedRelativePaths = [
+            "config.sh",
+            "run.sh",
+            "env.sh",
+            "bin",
+            "bin/Runner.Listener",
+            "externals/node20/bin/node"
+        ]
+        let resolvedTargetRoot = targetDir.resolvingSymlinksInPath().path
+        let resolvedBinaryRoot = fakeBinaryDir.resolvingSymlinksInPath().path
+
+        for relativePath in expectedStagedRelativePaths {
+            let stagedURL = targetDir.appendingPathComponent(relativePath)
+            XCTAssertTrue(fm.fileExists(atPath: stagedURL.path), "Missing staged item: \(relativePath)")
+            XCTAssertThrowsError(
+                try fm.destinationOfSymbolicLink(atPath: stagedURL.path),
+                "Staged item '\(relativePath)' must be a real copied file/dir, not a symlink"
+            )
+            let resolvedPath = stagedURL.resolvingSymlinksInPath().path
+            XCTAssertTrue(
+                resolvedPath.hasPrefix(resolvedTargetRoot),
+                "Expected '\(relativePath)' to resolve inside runnerWorkingURL (\(resolvedTargetRoot)), got \(resolvedPath)"
+            )
+            XCTAssertFalse(
+                resolvedPath.hasPrefix(resolvedBinaryRoot),
+                "Staged item '\(relativePath)' must not resolve back to shared binary cache"
+            )
+        }
+
+        // Verify all polluted state files were skipped in targetDir AND cleaned from fakeBinaryDir
+        for item in pollutedItems + ["_diag", "_work"] {
+            XCTAssertFalse(
+                fm.fileExists(atPath: targetDir.appendingPathComponent(item).path),
+                "Polluted item '\(item)' must not be copied into staged runner directory"
+            )
+            XCTAssertFalse(
+                fm.fileExists(atPath: fakeBinaryDir.appendingPathComponent(item).path),
+                "Polluted item '\(item)' must be cleaned from shared binary cache"
+            )
+        }
+    }
+
+    func testSequentialAndMultiRepoEphemeralCyclesStayIsolatedAndAvoidAlreadyConfiguredError() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerIsolationTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+
+        let fm = FileManager.default
+        let fakeBinaryDir = paths.binariesURL.appendingPathComponent("actions-runner-2.321.0-arm64", isDirectory: true)
+        let binDir = fakeBinaryDir.appendingPathComponent("bin", isDirectory: true)
+        try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: fakeBinaryDir.appendingPathComponent("config.sh"))
+        try Data("#!/bin/sh\n".utf8).write(to: fakeBinaryDir.appendingPathComponent("run.sh"))
+        try Data("listener-bin".utf8).write(to: binDir.appendingPathComponent("Runner.Listener"))
+
+        // Pre-pollute the shared binary cache (simulating an upgraded user's existing cache)
+        try Data("{\"agentId\":1}".utf8).write(to: fakeBinaryDir.appendingPathComponent(".runner"))
+        try Data("{\"scheme\":\"OAuth\"}".utf8).write(to: fakeBinaryDir.appendingPathComponent(".credentials"))
+        try Data("rsa".utf8).write(to: fakeBinaryDir.appendingPathComponent(".credentials_rsaparams"))
+        try Data("ENV=1".utf8).write(to: fakeBinaryDir.appendingPathComponent(".env"))
+        try Data("/usr/bin".utf8).write(to: fakeBinaryDir.appendingPathComponent(".path"))
+        try fm.createDirectory(at: fakeBinaryDir.appendingPathComponent("_diag"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeBinaryDir.appendingPathComponent("_work"), withIntermediateDirectories: true)
+
+        let api = FakeGitHubAPIClient()
+        let binaryManager = StubBinaryManager(
+            binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)
+        )
+        let processRunner = RealisticSymlinkResolvingConfigProcessRunner()
+        let storageManager = StorageManager(paths: paths)
+
+        let repo1 = Repository(
+            id: 101,
+            name: "repo-one",
+            fullName: "acme/repo-one",
+            owner: RepositoryOwner(login: "acme"),
+            isPrivate: false,
+            defaultBranch: "main",
+            htmlURL: URL(string: "https://github.com/acme/repo-one")!
+        )
+        let repo2 = Repository(
+            id: 102,
+            name: "repo-two",
+            fullName: "acme/repo-two",
+            owner: RepositoryOwner(login: "acme"),
+            isPrivate: false,
+            defaultBranch: "main",
+            htmlURL: URL(string: "https://github.com/acme/repo-two")!
+        )
+
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: binaryManager,
+            processRunner: processRunner,
+            storageManager: storageManager,
+            settings: AppSettings(useSandboxExec: false, autoCleanupAfterJob: true),
+            architecture: .arm64,
+            maxCyclesPerRepo: 2,
+            outputFlushIntervalNanoseconds: 0
+        )
+
+        try await coordinator.enableGlobalSwitch(managedRepositories: [repo1, repo2])
+
+        // Wait up to 5 seconds for all 4 cycles (2 repos x 2 sequential cycles) to complete
+        let deadline = Date().addingTimeInterval(5.0)
+        while Date() < deadline {
+            if processRunner.totalConfigAttempts >= 4 {
+                let snap = await coordinator.snapshot()
+                if snap.activeSessions.isEmpty {
+                    break
+                }
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        XCTAssertEqual(processRunner.configSuccessCount, 4, "All 4 ephemeral config.sh runs should succeed")
+        XCTAssertEqual(processRunner.configFailureCount, 0, "No config.sh run should fail with already-configured error")
+
+        let resolvedBinaryPath = fakeBinaryDir.resolvingSymlinksInPath().path
+        let roots = processRunner.resolvedRunnerRoots
+        XCTAssertEqual(roots.count, 4)
+        XCTAssertEqual(Set(roots).count, 4, "Each ephemeral cycle must resolve to its own distinct runner directory")
+        for root in roots {
+            XCTAssertNotEqual(root, resolvedBinaryPath, "Runner.Listener must never resolve back to the shared binary cache")
+        }
+
+        // Verify shared binary cache remains completely clean after all cycles
+        for stateItem in [".runner", ".credentials", ".credentials_rsaparams", ".env", ".path", "_diag", "_work"] {
+            XCTAssertFalse(
+                fm.fileExists(atPath: fakeBinaryDir.appendingPathComponent(stateItem).path),
+                "Shared binary cache must not contain '\(stateItem)' after ephemeral cycles"
+            )
+        }
+
+        let snap = await coordinator.snapshot()
+        XCTAssertFalse(
+            snap.logs.contains { $0.message.contains("Cannot configure the runner because it is already configured") },
+            "Coordinator logs must not contain already-configured errors"
+        )
+
+        await coordinator.disableGlobalSwitch()
+    }
+}
+
+/// Simulates real `actions/runner` `config.sh` + `bin/Runner.Listener` behavior:
+/// resolves symlinks on `bin/Runner.Listener` to compute its runner root (just like
+/// `AppContext.BaseDirectory`), fails if `.runner` already exists in that root, and
+/// writes `.runner`, `.credentials*`, `.env`, `.path`, `_diag` into that root.
+private final class RealisticSymlinkResolvingConfigProcessRunner: ProcessRunner, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _configSuccessCount = 0
+    private var _configFailureCount = 0
+    private var _resolvedRunnerRoots: [String] = []
+
+    var configSuccessCount: Int { lock.withLock { _configSuccessCount } }
+    var configFailureCount: Int { lock.withLock { _configFailureCount } }
+    var totalConfigAttempts: Int { lock.withLock { _configSuccessCount + _configFailureCount } }
+    var resolvedRunnerRoots: [String] { lock.withLock { _resolvedRunnerRoots } }
+
+    func run(
+        executablePath: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String]?
+    ) async throws -> ProcessExecutionResult {
+        guard executablePath.hasSuffix("config.sh"), !arguments.contains("remove"), let workDir = workingDirectory else {
+            return ProcessExecutionResult(exitCode: 0, stdout: "", stderr: "")
+        }
+
+        let listenerURL = workDir.appendingPathComponent("bin/Runner.Listener")
+        let resolvedListener = listenerURL.resolvingSymlinksInPath()
+        let resolvedRoot = resolvedListener
+            .deletingLastPathComponent() // bin/
+            .deletingLastPathComponent() // runner root
+
+        let fm = FileManager.default
+        let runnerConfigURL = resolvedRoot.appendingPathComponent(".runner")
+
+        if fm.fileExists(atPath: runnerConfigURL.path) {
+            lock.withLock {
+                _configFailureCount += 1
+                _resolvedRunnerRoots.append(resolvedRoot.path)
+            }
+            return ProcessExecutionResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "Cannot configure the runner because it is already configured. To reconfigure the runner, run 'config.cmd remove' or './config.sh remove' first."
+            )
+        }
+
+        try Data("{\"configured\":true}".utf8).write(to: runnerConfigURL)
+        try Data("{\"token\":\"secret\"}".utf8).write(to: resolvedRoot.appendingPathComponent(".credentials"))
+        try Data("rsa".utf8).write(to: resolvedRoot.appendingPathComponent(".credentials_rsaparams"))
+        try Data("PATH=/usr/bin".utf8).write(to: resolvedRoot.appendingPathComponent(".env"))
+        try Data("/usr/bin".utf8).write(to: resolvedRoot.appendingPathComponent(".path"))
+        let diagDir = resolvedRoot.appendingPathComponent("_diag", isDirectory: true)
+        try fm.createDirectory(at: diagDir, withIntermediateDirectories: true)
+        try Data("configured".utf8).write(to: diagDir.appendingPathComponent("Runner.log"))
+
+        lock.withLock {
+            _configSuccessCount += 1
+            _resolvedRunnerRoots.append(resolvedRoot.path)
+        }
+        return ProcessExecutionResult(exitCode: 0, stdout: "Runner successfully added", stderr: "")
+    }
+
+    func spawn(
+        executablePath: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String]?,
+        onOutput: @escaping @Sendable (String) -> Void
+    ) throws -> any RunningProcessHandle {
+        onOutput("Listening for Jobs")
+        return MockRunningHandle()
+    }
 }
 
 private final class EmissionCounter: @unchecked Sendable {

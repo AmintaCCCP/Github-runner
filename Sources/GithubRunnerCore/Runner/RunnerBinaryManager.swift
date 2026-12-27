@@ -64,6 +64,10 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
 
         let fm = FileManager.default
         if fm.fileExists(atPath: binary.configScriptURL.path) && fm.fileExists(atPath: binary.runScriptURL.path) {
+            let removed = (try? Self.cleanRuntimeState(in: installDir)) ?? []
+            if !removed.isEmpty {
+                onProgress?("Cleaned \(removed.count) residual runner state item(s) from cached binary directory.")
+            }
             onProgress?("Using cached actions/runner v\(version) (\(architecture.rawValue)).")
             return binary
         }
@@ -135,5 +139,51 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
             }
         }
         return nil
+    }
+
+    /// Exact top-level filenames/directories created at runtime by `actions/runner` during
+    /// configuration or job execution that must never remain in the shared binary cache.
+    private static let exactRuntimeStateNames: Set<String> = [
+        ".runner",
+        ".credentials",
+        ".credentials_rsaparams",
+        ".env",
+        ".path",
+        ".service",
+        "_diag",
+        "_work"
+    ]
+
+    /// Returns true if a top-level entry in an `actions/runner` directory is mutable
+    /// configuration or runtime state rather than part of the immutable runner distribution.
+    public static func isRuntimeStateItemName(_ name: String) -> Bool {
+        if exactRuntimeStateNames.contains(name) {
+            return true
+        }
+        if name.hasPrefix(".runner") || name.hasPrefix(".credentials") || name.hasSuffix(".rsaparams") {
+            return true
+        }
+        return false
+    }
+
+    /// Proactively removes any residual `actions/runner` config/runtime state files from a
+    /// shared binary cache directory (self-healing caches polluted by older builds).
+    @discardableResult
+    public static func cleanRuntimeState(in binaryDirectory: URL) throws -> [String] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: binaryDirectory.path) else { return [] }
+        let items = try fm.contentsOfDirectory(at: binaryDirectory, includingPropertiesForKeys: nil)
+        var removed: [String] = []
+        for item in items {
+            let name = item.lastPathComponent
+            guard isRuntimeStateItemName(name) else { continue }
+            do {
+                try fm.removeItem(at: item)
+                removed.append(name)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                // Already removed; safe to ignore.
+            }
+        }
+        return removed.sorted()
     }
 }
