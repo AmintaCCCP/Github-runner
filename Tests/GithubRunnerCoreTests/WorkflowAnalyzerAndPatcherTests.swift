@@ -300,6 +300,294 @@ final class WorkflowAnalyzerAndPatcherTests: XCTestCase {
         XCTAssertEqual(postAnalysis.macOSJobs.map(\.jobName), ["build-macos"])
     }
 
+    func testRealWorkflowFixturePaprBuildLeavesLinuxWindowsBuildUntouchedAndPatchesOnlyBuildMacOS() {
+        let yaml = """
+        name: Build
+        on:
+          push:
+            branches: ["**", "!stitch/pr-assets"]
+          workflow_dispatch:
+
+        jobs:
+          frontend:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+          plan:
+            runs-on: ubuntu-latest
+            outputs:
+              matrix: ${{ steps.pick.outputs.matrix }}
+              macos_targets: ${{ steps.pick.outputs.macos_targets }}
+            steps:
+              - id: pick
+                run: |
+                  mac='[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+                  non_mac='[{"platform":"ubuntu-22.04"},{"platform":"windows-latest"}]'
+                  echo "matrix=$non_mac" >> "$GITHUB_OUTPUT"
+                  echo "macos_targets=$mac" >> "$GITHUB_OUTPUT"
+
+          build:
+            needs: [plan, frontend]
+            if: needs.plan.outputs.matrix != '[]'
+            strategy:
+              fail-fast: false
+              matrix:
+                include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+            runs-on: ${{ matrix.platform }}
+            steps: &desktop-steps
+              - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+          select-macos-runner:
+            needs: [plan]
+            if: needs.plan.outputs.macos_targets != '[]'
+            runs-on: ubuntu-latest
+            outputs:
+              macos: ${{ steps.select.outputs.macos }}
+            steps:
+              - id: select
+                run: echo "macos=[]" >> "$GITHUB_OUTPUT"
+
+          build-macos:
+            needs: [select-macos-runner, frontend]
+            if: needs.select-macos-runner.outputs.macos != '' && needs.select-macos-runner.outputs.macos != '[]'
+            strategy:
+              fail-fast: false
+              matrix:
+                include: ${{ fromJSON(needs.select-macos-runner.outputs.macos) }}
+            runs-on: ${{ matrix.platform }}
+            steps: *desktop-steps
+        """
+
+        let analysis = analyzer.analyze(yaml: yaml)
+        XCTAssertFalse(analysis.isAlreadyManaged)
+        XCTAssertEqual(analysis.macOSJobs.map(\.jobName), ["build-macos"])
+
+        let patchResult = patcher.patch(yaml: yaml, workflowPath: ".github/workflows/build.yml")
+        XCTAssertTrue(patchResult.changed)
+        XCTAssertEqual(patchResult.patchedJobNames, ["build-macos"])
+        // Linux/Windows `build` job must remain completely untouched
+        XCTAssertTrue(
+            patchResult.patchedContent.contains(
+                "  build:\n    needs: [plan, frontend]\n    if: needs.plan.outputs.matrix != '[]'\n    strategy:\n      fail-fast: false\n      matrix:\n        include: ${{ fromJSON(needs.plan.outputs.matrix) }}\n    runs-on: ${{ matrix.platform }}"
+            )
+        )
+        // `build-macos` gets resolve-macos-runner wired cleanly while keeping its `if:` and `*desktop-steps`
+        XCTAssertTrue(patchResult.patchedContent.contains("needs: [resolve-macos-runner, select-macos-runner, frontend]"))
+        XCTAssertTrue(patchResult.patchedContent.contains("if: needs.select-macos-runner.outputs.macos != '' && needs.select-macos-runner.outputs.macos != '[]'"))
+        XCTAssertTrue(patchResult.patchedContent.contains("steps: *desktop-steps"))
+        XCTAssertFalse(resolverJobSnippet(from: patchResult.patchedContent).contains("uses:"))
+
+        let secondPass = patcher.patch(yaml: patchResult.patchedContent, workflowPath: ".github/workflows/build.yml")
+        XCTAssertFalse(secondPass.changed)
+    }
+
+    func testRealWorkflowFixturePaprReleasePreservesDownstreamNeedsAndPinning() {
+        let yaml = """
+        name: Release
+        on:
+          push:
+            tags: ["v*"]
+
+        jobs:
+          frontend:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+          release:
+            needs: frontend
+            strategy:
+              matrix:
+                include:
+                  - platform: ubuntu-22.04
+                    os: linux
+                  - platform: windows-latest
+                    os: windows
+            runs-on: ${{ matrix.platform }}
+            steps:
+              - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+          select-macos-runner:
+            runs-on: ubuntu-latest
+            outputs:
+              macos: ${{ steps.select.outputs.macos }}
+            steps:
+              - id: select
+                run: echo "macos=[]" >> "$GITHUB_OUTPUT"
+
+          release-macos:
+            needs: [frontend, select-macos-runner]
+            if: needs.select-macos-runner.outputs.macos != '' && needs.select-macos-runner.outputs.macos != '[]'
+            strategy:
+              matrix:
+                include: ${{ fromJSON(needs.select-macos-runner.outputs.macos) }}
+            runs-on: ${{ matrix.platform }}
+            steps:
+              - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+          finalize-appimage:
+            needs: [frontend, release, release-macos]
+            runs-on: ubuntu-22.04
+            steps:
+              - run: echo finalize
+
+          publish-integrity:
+            needs: [frontend, finalize-appimage]
+            runs-on: ubuntu-latest
+            steps:
+              - run: echo publish
+        """
+
+        let analysis = analyzer.analyze(yaml: yaml)
+        XCTAssertEqual(analysis.macOSJobs.map(\.jobName), ["release-macos"])
+
+        let patchResult = patcher.patch(yaml: yaml, workflowPath: ".github/workflows/release.yml")
+        XCTAssertTrue(patchResult.changed)
+        XCTAssertEqual(patchResult.patchedJobNames, ["release-macos"])
+        XCTAssertTrue(patchResult.patchedContent.contains("needs: [resolve-macos-runner, frontend, select-macos-runner]"))
+        XCTAssertTrue(patchResult.patchedContent.contains("  finalize-appimage:\n    needs: [frontend, release, release-macos]"))
+        XCTAssertTrue(patchResult.patchedContent.contains("  publish-integrity:\n    needs: [frontend, finalize-appimage]"))
+        XCTAssertFalse(resolverJobSnippet(from: patchResult.patchedContent).contains("uses:"))
+    }
+
+    func testRealWorkflowFixturePaprMacOSRunnerProbeNotDetectedOrModified() {
+        let yaml = """
+        name: macOS Runner Pool Probe
+        on:
+          workflow_dispatch:
+            inputs:
+              runner:
+                required: true
+                type: choice
+                options:
+                  - macos-15
+                  - macos-26
+                  - xcode-27
+                  - macos-15-intel
+                  - macos-26-intel
+
+        jobs:
+          probe:
+            name: Probe ${{ inputs.runner }}
+            runs-on: ${{ inputs.runner }}
+            timeout-minutes: 5
+            steps:
+              - run: uname -a
+        """
+
+        let analysis = analyzer.analyze(yaml: yaml)
+        XCTAssertFalse(analysis.hasMacOSJobs)
+        XCTAssertTrue(analysis.macOSJobs.isEmpty)
+
+        let patchResult = patcher.patch(yaml: yaml, workflowPath: ".github/workflows/macos-runner-probe.yml")
+        XCTAssertFalse(patchResult.changed)
+        XCTAssertEqual(patchResult.patchedContent, yaml)
+    }
+
+    func testRealWorkflowFixtureGithubStarsManagerBuildDesktopPreservesFallbackAndGates() {
+        let yaml = """
+        name: Build Desktop
+        on: [push, pull_request]
+
+        jobs:
+          scope:
+            runs-on: ubuntu-24.04
+            outputs:
+              desktop: ${{ steps.scope.outputs.desktop }}
+              macos_primary: ${{ steps.scope.outputs.macos_primary }}
+              macos_fallback: ${{ steps.scope.outputs.macos_fallback }}
+            steps:
+              - id: scope
+                run: echo "desktop=true" >> "$GITHUB_OUTPUT"
+
+          web:
+            needs: scope
+            if: needs.scope.outputs.desktop == 'true'
+            runs-on: ubuntu-24.04
+            steps:
+              - run: echo web
+
+          build:
+            needs: scope
+            if: needs.scope.outputs.desktop == 'true'
+            strategy:
+              matrix:
+                os: [ubuntu-24.04, windows-latest]
+            runs-on: ${{ matrix.os }}
+            steps:
+              - run: echo desktop
+
+          build-macos:
+            needs: scope
+            if: needs.scope.outputs.desktop == 'true'
+            runs-on: ${{ needs.scope.outputs.macos_primary }}
+            continue-on-error: true
+            outputs:
+              succeeded: ${{ steps.status.outputs.succeeded }}
+            steps:
+              - id: status
+                run: echo "succeeded=true" >> "$GITHUB_OUTPUT"
+
+          build-macos-fallback:
+            needs: [scope, web, build-macos]
+            if: >-
+              always()
+              && !cancelled()
+              && needs.scope.outputs.desktop == 'true'
+              && needs.web.result == 'success'
+              && needs.build-macos.outputs.succeeded != 'true'
+              && needs.scope.outputs.macos_fallback != ''
+            runs-on: ${{ needs.scope.outputs.macos_fallback }}
+            continue-on-error: false
+            steps:
+              - run: echo fallback
+
+          desktop-status:
+            needs: [scope, web, build, build-macos, build-macos-fallback]
+            if: always() && !cancelled()
+            runs-on: ubuntu-24.04
+            steps:
+              - run: echo gate
+
+          release:
+            needs: [scope, web, build, build-macos, build-macos-fallback]
+            if: always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.scope.result == 'success' && needs.web.result == 'success'
+            runs-on: ubuntu-24.04
+            steps:
+              - run: echo release
+        """
+
+        let analysis = analyzer.analyze(yaml: yaml)
+        XCTAssertEqual(analysis.macOSJobs.map(\.jobName), ["build-macos"])
+
+        let patchResult = patcher.patch(yaml: yaml, workflowPath: ".github/workflows/build-desktop.yml")
+        XCTAssertTrue(patchResult.changed)
+        XCTAssertEqual(patchResult.patchedJobNames, ["build-macos"])
+        XCTAssertTrue(patchResult.patchedContent.contains("needs: [resolve-macos-runner, scope]"))
+        XCTAssertTrue(patchResult.patchedContent.contains("runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && fromJSON('[\"self-hosted\", \"macOS\", \"local-mac-runner\"]') || needs.scope.outputs.macos_primary }}"))
+        XCTAssertTrue(patchResult.patchedContent.contains("  build-macos-fallback:\n    needs: [scope, web, build-macos]\n    if: >-\n      always()\n      && !cancelled()\n      && needs.scope.outputs.desktop == 'true'\n      && needs.web.result == 'success'\n      && needs.build-macos.outputs.succeeded != 'true'\n      && needs.scope.outputs.macos_fallback != ''\n    runs-on: ${{ needs.scope.outputs.macos_fallback }}"))
+        XCTAssertTrue(patchResult.patchedContent.contains("  desktop-status:\n    needs: [scope, web, build, build-macos, build-macos-fallback]\n    if: always() && !cancelled()"))
+        XCTAssertTrue(patchResult.patchedContent.contains("  release:\n    needs: [scope, web, build, build-macos, build-macos-fallback]"))
+        XCTAssertFalse(resolverJobSnippet(from: patchResult.patchedContent).contains("uses:"))
+    }
+
+    private func resolverJobSnippet(from yaml: String) -> String {
+        let lines = yaml.components(separatedBy: .newlines)
+        guard let start = lines.firstIndex(where: { $0.contains("resolve-macos-runner:") }) else {
+            return ""
+        }
+        var snippet: [String] = [lines[start]]
+        for line in lines[(start + 1)...] {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty && !trimmed.hasPrefix("#") && line.hasPrefix("  ") && !line.hasPrefix("    ") && trimmed.hasSuffix(":") {
+                break
+            }
+            snippet.append(line)
+        }
+        return snippet.joined(separator: "\n")
+    }
+
     func testWorkflowTakeoverServiceCreatesBranchCommitsAndOpensPR() async throws {
         let repo = Repository(
             id: 1,

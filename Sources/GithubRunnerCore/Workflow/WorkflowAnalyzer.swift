@@ -281,6 +281,7 @@ public struct WorkflowAnalyzer: Sendable {
                         return true
                     }
                     if let upstreamBlock = blocksByName[ref.jobName],
+                       !blockDeclaresDedicatedMacOSOutput(upstreamBlock, lines: lines),
                        blockBodyMentionsMacOSRunner(upstreamBlock, lines: lines) {
                         return true
                     }
@@ -288,6 +289,33 @@ public struct WorkflowAnalyzer: Sendable {
             }
         }
 
+        return false
+    }
+
+    private func blockDeclaresDedicatedMacOSOutput(_ block: JobBlock, lines: [String]) -> Bool {
+        var inOutputs = false
+        for i in block.startLineIndex..<block.endLineIndex {
+            let line = lines[i]
+            let trimmed = stripComment(line).trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            let indent = leadingSpaces(line)
+
+            if indent == block.propertyIndent {
+                if trimmed == "outputs:" {
+                    inOutputs = true
+                    continue
+                } else if inOutputs {
+                    break
+                }
+            } else if inOutputs && indent > block.propertyIndent {
+                if let colonIdx = trimmed.firstIndex(of: ":") {
+                    let outputKey = String(trimmed[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+                    if containsMacOSKeyword(outputKey) {
+                        return true
+                    }
+                }
+            }
+        }
         return false
     }
 
