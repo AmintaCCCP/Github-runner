@@ -39,7 +39,7 @@ jobs:
   build-and-test:
     name: Build, Test & Package (macOS)
     needs: resolve-macos-runner
-    runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && fromJSON('["self-hosted", "macOS", "local-mac-runner"]') || 'macos-14' }}
+    runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && fromJSON('["self-hosted", "macOS", "local-mac-runner"]') || 'macos-26' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
