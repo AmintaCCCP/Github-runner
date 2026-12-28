@@ -517,13 +517,14 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         let fixture = try makeRealSandboxFixture(runID: "smoke-mktemp-git")
         defer { fixture.cleanup() }
 
-        // 1a. mktemp using default sandbox TMPDIR (macOS BSD mktemp requires -t <prefix> or a template)
+        // 1a. mktemp using sandbox TMPDIR template (verifies $TMPDIR points to <sandbox>/tmp and is writable)
         let defaultTmpResult = try await fixture.runInSandbox(
             "/bin/sh",
             arguments: [
                 "-ec",
                 """
-                f="$(mktemp -t seatbelt-smoke)"
+                test -n "$TMPDIR"
+                f="$(mktemp "${TMPDIR%/}/seatbelt-smoke.XXXXXX")"
                 printf 'sandbox-tmp-ok\\n' > "$f"
                 printf '%s\\n' "$f"
                 rm -f "$f"
@@ -543,12 +544,15 @@ final class SeatbeltAndSandboxTests: XCTestCase {
             "Expected mktemp to create file under sandbox tmp (\(expectedTmpPrefix)), got: \(createdDefaultPath)"
         )
 
-        // 1b. mktemp via DARWIN_USER_TEMP_DIR (getconf DARWIN_USER_TEMP_DIR -> /var/folders/.../T/)
+        // 1b. mktemp -t and DARWIN_USER_TEMP_DIR (getconf DARWIN_USER_TEMP_DIR -> /var/folders/.../T/)
         let darwinTmpResult = try await fixture.runInSandbox(
             "/bin/sh",
             arguments: [
                 "-ec",
                 """
+                f_default="$(mktemp -t seatbelt-smoke)"
+                printf 'default-t-ok\\n' > "$f_default"
+                rm -f "$f_default"
                 darwin_tmp="$(getconf DARWIN_USER_TEMP_DIR)"
                 test -n "$darwin_tmp"
                 f="$(TMPDIR="$darwin_tmp" mktemp "${darwin_tmp%/}/seatbelt-smoke.XXXXXX")"
