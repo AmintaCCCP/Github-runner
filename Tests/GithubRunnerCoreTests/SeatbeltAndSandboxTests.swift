@@ -517,13 +517,13 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         let fixture = try makeRealSandboxFixture(runID: "smoke-mktemp-git")
         defer { fixture.cleanup() }
 
-        // 1a. mktemp using default sandbox TMPDIR
+        // 1a. mktemp using default sandbox TMPDIR (macOS BSD mktemp requires -t <prefix> or a template)
         let defaultTmpResult = try await fixture.runInSandbox(
             "/bin/sh",
             arguments: [
                 "-ec",
                 """
-                f="$(mktemp)"
+                f="$(mktemp -t seatbelt-smoke)"
                 printf 'sandbox-tmp-ok\\n' > "$f"
                 printf '%s\\n' "$f"
                 rm -f "$f"
