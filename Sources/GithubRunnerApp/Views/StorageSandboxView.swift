@@ -69,6 +69,12 @@ struct StorageSandboxView: View {
                         Text("Cached binaries, isolated per-run sandboxes, and activity logs.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        Text(appState.storageBasePath)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
                     }
                     Spacer()
                     Text(StorageManager.formatBytes(breakdown.totalBytes))

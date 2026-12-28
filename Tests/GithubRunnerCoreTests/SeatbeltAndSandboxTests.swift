@@ -182,6 +182,88 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         }
     }
 
+    func testSandboxEnvironmentAndSeatbeltHandlePathsWithSpacesSafely() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerSpaceTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let spacedBase = tempBase
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("GithubRunner", isDirectory: true)
+        let sandboxesBase = spacedBase.appendingPathComponent("Sandboxes", isDirectory: true)
+        let runnerDir = spacedBase.appendingPathComponent("Binaries/actions-runner-2.321.0", isDirectory: true)
+        try FileManager.default.createDirectory(at: runnerDir, withIntermediateDirectories: true)
+
+        let sandboxBuilder = SandboxEnvironmentBuilder()
+        let layout = try sandboxBuilder.createSandbox(under: sandboxesBase, runID: "run-space-1")
+
+        XCTAssertTrue(layout.rootURL.path.contains("Application Support"))
+        for dir in layout.allDirectories {
+            var isDir: ObjCBool = false
+            XCTAssertTrue(
+                FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue,
+                "Expected spaced sandbox directory to exist at \(dir.path)"
+            )
+        }
+
+        let env = sandboxBuilder.buildEnvironment(
+            for: layout,
+            baseEnvironment: ["PATH": "/usr/bin:/bin", "HOME": "/Users/dev"]
+        )
+
+        let expectedVars: [(String, String)] = [
+            ("HOME", layout.homeURL.path),
+            ("TMPDIR", layout.tmpURL.path),
+            ("TEMP", layout.tmpURL.path),
+            ("TMP", layout.tmpURL.path),
+            ("RUNNER_TEMP", layout.tmpURL.path),
+            ("RUNNER_TOOL_CACHE", layout.runnerToolCacheURL.path),
+            ("AGENT_TOOLSDIRECTORY", layout.runnerToolCacheURL.path),
+            ("XDG_CACHE_HOME", layout.xdgCacheHomeURL.path),
+            ("XDG_DATA_HOME", layout.xdgDataHomeURL.path),
+            ("XDG_CONFIG_HOME", layout.xdgConfigHomeURL.path),
+            ("PNPM_HOME", layout.pnpmHomeURL.path),
+            ("npm_config_cache", layout.npmCacheURL.path),
+            ("CARGO_HOME", layout.cargoHomeURL.path),
+            ("RUSTUP_HOME", layout.rustupHomeURL.path),
+            ("SWIFTPM_CACHE_PATH", layout.swiftPMCacheURL.path),
+            ("CLANG_MODULE_CACHE_PATH", layout.clangModuleCacheURL.path),
+            ("DERIVED_DATA_PATH", layout.derivedDataURL.path),
+            ("ACTIONS_RUNNER_EPHEMERAL_SANDBOX", layout.rootURL.path)
+        ]
+
+        for (key, expected) in expectedVars {
+            XCTAssertEqual(env[key], expected, "\(key) must preserve full path containing spaces")
+            XCTAssertTrue(expected.contains("Application Support"))
+            XCTAssertFalse(expected.hasPrefix("\"") || expected.hasSuffix("\""), "\(key) must not embed literal quotes")
+        }
+
+        let pathEntries = (env["PATH"] ?? "").split(separator: ":").map(String.init)
+        XCTAssertTrue(pathEntries.contains(layout.pnpmHomeURL.path))
+        XCTAssertTrue(pathEntries.contains(layout.cargoHomeURL.appendingPathComponent("bin").path))
+
+        let seatbeltBuilder = SeatbeltProfileBuilder()
+        let profile = seatbeltBuilder.buildProfile(
+            for: SeatbeltProfileConfiguration(
+                sandboxRoot: layout.rootURL,
+                runnerBinaryDirectory: runnerDir,
+                allowNetwork: true
+            )
+        )
+
+        let expectedSandboxRule = "(subpath \"\(layout.rootURL.standardizedFileURL.path)\")"
+        let expectedRunnerRule = "(subpath \"\(runnerDir.standardizedFileURL.path)\")"
+        XCTAssertTrue(profile.contains(expectedRunnerRule), "Seatbelt profile must preserve full spaced runner path")
+        XCTAssertFalse(profile.contains("\\ "), "Seatbelt Scheme strings must not backslash-escape spaces")
+
+        let allowWriteRange = try XCTUnwrap(profile.range(of: "(allow file-write*"))
+        let allowWriteBlock = String(profile[allowWriteRange.lowerBound...])
+        XCTAssertTrue(
+            allowWriteBlock.contains(expectedSandboxRule),
+            "Seatbelt file-write* block must preserve full spaced sandbox path"
+        )
+    }
+
     func testSHA256HasherMatchesKnownVector() {
         let digest = SHA256Hasher.hexDigest(of: Data("abc".utf8))
         XCTAssertEqual(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")

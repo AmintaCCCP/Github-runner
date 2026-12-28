@@ -109,6 +109,10 @@ public final class AppState: ObservableObject {
         repoStates.filter(\.hasManagedWorkflows).map(\.repository)
     }
 
+    public var storageBasePath: String {
+        storageManager.paths.baseURL.path
+    }
+
     public var sampleSeatbeltProfile: String {
         let sampleSandbox = storageManager.paths.sandboxesURL.appendingPathComponent("run-example", isDirectory: true)
         let sampleBinary = storageManager.paths.binariesURL.appendingPathComponent("actions-runner", isDirectory: true)

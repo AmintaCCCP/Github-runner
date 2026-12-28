@@ -16,7 +16,7 @@ A native macOS (SwiftUI + AppKit, macOS 14+) application that lets you run macOS
   - **Global Switch ON**: Automatically downloads and SHA-256 verifies the official macOS `actions/runner` binary (`arm64` or `x64`), sets `LOCAL_RUNNER_ENABLED=true`, requests short-lived registration tokens, and runs ephemeral (`--ephemeral`) runners that automatically recycle after each job.
   - **Global Switch OFF / App Quit**: Gracefully sets `LOCAL_RUNNER_ENABLED=false` across managed repositories and stops/deregisters active local runners (including on `NSApplicationDelegate.applicationShouldTerminate`), so subsequent workflows automatically run on GitHub cloud runners.
 - **Sandboxed Execution & Disk Space Cleanup**
-  - Isolated per-run ephemeral sandbox directories under `~/Library/Application Support/GithubRunner/Sandboxes/<run-id>`.
+  - Isolated per-run ephemeral sandbox directories under `~/Library/Caches/GithubRunner/Sandboxes/<run-id>` (space-free path for full compatibility with `actions/runner` and Unix build tools).
   - Isolates `TMPDIR`, `SWIFTPM_CACHE_PATH`, `XDG_CACHE_HOME`, `CLANG_MODULE_CACHE_PATH`, and `DERIVED_DATA_PATH` inside each sandbox.
   - Wraps runner execution with macOS Seatbelt (`sandbox-exec -f profile.sb`) allowing system/Xcode/toolchain reads while restricting writes to the per-run sandbox (with automatic fallback if restricted).
   - Automatic post-job cleanup (on by default) plus a **Storage & Sandbox** view with disk space breakdown and one-click safe cleanup that never disturbs active jobs.

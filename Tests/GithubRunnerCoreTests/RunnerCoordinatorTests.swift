@@ -332,6 +332,161 @@ final class RunnerCoordinatorTests: XCTestCase {
 
         await coordinator.disableGlobalSwitch()
     }
+
+    func testCoordinatorHandlesCustomPathsWithSpacesSafelyForConfigAndSandboxExec() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerSpacedCoordTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let spacedBase = tempBase
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("GithubRunner", isDirectory: true)
+        let paths = AppStoragePaths(baseURL: spacedBase)
+        try paths.ensureDirectoriesExist()
+
+        let fm = FileManager.default
+        let fakeBinaryDir = paths.binariesURL.appendingPathComponent("actions-runner-2.321.0-arm64", isDirectory: true)
+        try fm.createDirectory(at: fakeBinaryDir, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: fakeBinaryDir.appendingPathComponent("config.sh"))
+        try Data("#!/bin/sh\n".utf8).write(to: fakeBinaryDir.appendingPathComponent("run.sh"))
+
+        // Create a stub executable file for sandbox-exec so the coordinator exercises the sandbox-exec launch path
+        let fakeSandboxExec = tempBase.appendingPathComponent("fake-sandbox-exec")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeSandboxExec)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeSandboxExec.path)
+
+        let api = FakeGitHubAPIClient()
+        let binaryManager = StubBinaryManager(
+            binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)
+        )
+        let processRunner = RecordingProcessRunner()
+        let storageManager = StorageManager(paths: paths)
+
+        let repo = Repository(
+            id: 202,
+            name: "spaced-repo",
+            fullName: "acme/spaced-repo",
+            owner: RepositoryOwner(login: "acme"),
+            isPrivate: false,
+            defaultBranch: "main",
+            htmlURL: URL(string: "https://github.com/acme/spaced-repo")!
+        )
+
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: binaryManager,
+            processRunner: processRunner,
+            storageManager: storageManager,
+            settings: AppSettings(useSandboxExec: true, autoCleanupAfterJob: true),
+            architecture: .arm64,
+            sandboxExecPath: fakeSandboxExec.path,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0
+        )
+
+        try await coordinator.enableGlobalSwitch(managedRepositories: [repo])
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if processRunner.spawnInvocation != nil {
+                let snap = await coordinator.snapshot()
+                if snap.activeSessions.isEmpty {
+                    break
+                }
+            }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+
+        let configCall = try XCTUnwrap(processRunner.configInvocation, "Expected config.sh to be invoked")
+        XCTAssertTrue(configCall.executablePath.contains("Application Support"))
+        XCTAssertTrue(configCall.executablePath.hasSuffix("/runner/config.sh"))
+        XCTAssertEqual(configCall.workingDirectory?.path.contains("Application Support"), true)
+
+        let workFlagIdx = try XCTUnwrap(configCall.arguments.firstIndex(of: "--work"))
+        let workArg = configCall.arguments[workFlagIdx + 1]
+        XCTAssertTrue(workArg.contains("Application Support"), "--work argument must not be split or truncated")
+        XCTAssertTrue(workArg.hasSuffix("/work"))
+
+        let env = try XCTUnwrap(configCall.environment)
+        XCTAssertEqual(env["RUNNER_TEMP"]?.contains("Application Support"), true)
+        XCTAssertEqual(env["TMPDIR"]?.contains("Application Support"), true)
+        XCTAssertEqual(env["HOME"]?.contains("Application Support"), true)
+
+        let spawnCall = try XCTUnwrap(processRunner.spawnInvocation, "Expected sandbox-exec spawn to be invoked")
+        XCTAssertEqual(spawnCall.executablePath, fakeSandboxExec.path)
+        XCTAssertEqual(spawnCall.arguments.count, 3, "sandbox-exec arguments must be passed as exact argv entries without shell splitting")
+        XCTAssertEqual(spawnCall.arguments[0], "-f")
+        XCTAssertTrue(spawnCall.arguments[1].contains("Application Support"))
+        XCTAssertTrue(spawnCall.arguments[1].hasSuffix("/profile.sb"))
+        XCTAssertTrue(spawnCall.arguments[2].contains("Application Support"))
+        XCTAssertTrue(spawnCall.arguments[2].hasSuffix("/runner/run.sh"))
+
+        let profileContent = try XCTUnwrap(processRunner.capturedProfileContent, "Expected profile.sb to exist at spawn time")
+        XCTAssertTrue(profileContent.contains("Application Support"))
+        XCTAssertFalse(profileContent.contains("\\ "))
+
+        await coordinator.disableGlobalSwitch()
+    }
+}
+
+private struct RecordedInvocation: Sendable {
+    let executablePath: String
+    let arguments: [String]
+    let workingDirectory: URL?
+    let environment: [String: String]?
+}
+
+private final class RecordingProcessRunner: ProcessRunner, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _configInvocation: RecordedInvocation?
+    private var _spawnInvocation: RecordedInvocation?
+    private var _capturedProfileContent: String?
+
+    var configInvocation: RecordedInvocation? { lock.withLock { _configInvocation } }
+    var spawnInvocation: RecordedInvocation? { lock.withLock { _spawnInvocation } }
+    var capturedProfileContent: String? { lock.withLock { _capturedProfileContent } }
+
+    func run(
+        executablePath: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String]?
+    ) async throws -> ProcessExecutionResult {
+        if executablePath.hasSuffix("config.sh"), !arguments.contains("remove") {
+            let record = RecordedInvocation(
+                executablePath: executablePath,
+                arguments: arguments,
+                workingDirectory: workingDirectory,
+                environment: environment
+            )
+            lock.withLock { _configInvocation = record }
+        }
+        return ProcessExecutionResult(exitCode: 0, stdout: "configured", stderr: "")
+    }
+
+    func spawn(
+        executablePath: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String]?,
+        onOutput: @escaping @Sendable (String) -> Void
+    ) throws -> any RunningProcessHandle {
+        let record = RecordedInvocation(
+            executablePath: executablePath,
+            arguments: arguments,
+            workingDirectory: workingDirectory,
+            environment: environment
+        )
+        let profileContent: String? = (arguments.count >= 2 && arguments[0] == "-f")
+            ? (try? String(contentsOfFile: arguments[1], encoding: .utf8))
+            : nil
+        lock.withLock {
+            _spawnInvocation = record
+            _capturedProfileContent = profileContent
+        }
+        onOutput("Listening for Jobs")
+        return MockRunningHandle()
+    }
 }
 
 /// Simulates real `actions/runner` `config.sh` + `bin/Runner.Listener` behavior:

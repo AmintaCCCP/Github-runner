@@ -14,9 +14,9 @@ public struct AppStoragePaths: Equatable, Sendable {
     }
 
     public static func defaultMacOSPaths() -> AppStoragePaths {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
-        return AppStoragePaths(baseURL: appSupport.appendingPathComponent("GithubRunner", isDirectory: true))
+        let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Caches", isDirectory: true)
+        return AppStoragePaths(baseURL: cachesDir.appendingPathComponent("GithubRunner", isDirectory: true))
     }
 
     public func ensureDirectoriesExist() throws {

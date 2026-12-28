@@ -52,4 +52,31 @@ final class StorageManagerTests: XCTestCase {
         XCTAssertEqual(after.activeSandboxesBytes, 300)
         XCTAssertEqual(after.runnerBinariesBytes, 200)
     }
+
+    func testDefaultMacOSPathsContainNoSpacesAndUseCachesDirectory() {
+        let paths = AppStoragePaths.defaultMacOSPaths()
+
+        for url in [paths.baseURL, paths.binariesURL, paths.sandboxesURL, paths.logsURL] {
+            XCTAssertFalse(
+                url.path.contains(" "),
+                "Default storage path must not contain spaces (got: \(url.path))"
+            )
+            XCTAssertFalse(
+                url.path.contains("Application Support"),
+                "Default storage path must not live under Application Support (got: \(url.path))"
+            )
+        }
+
+        XCTAssertEqual(paths.baseURL.lastPathComponent, "GithubRunner")
+        XCTAssertEqual(paths.binariesURL.lastPathComponent, "Binaries")
+        XCTAssertEqual(paths.sandboxesURL.lastPathComponent, "Sandboxes")
+        XCTAssertEqual(paths.logsURL.lastPathComponent, "Logs")
+
+        #if os(macOS)
+        XCTAssertTrue(
+            paths.baseURL.path.hasSuffix("/Library/Caches/GithubRunner"),
+            "Expected macOS default baseURL under ~/Library/Caches/GithubRunner, got: \(paths.baseURL.path)"
+        )
+        #endif
+    }
 }
