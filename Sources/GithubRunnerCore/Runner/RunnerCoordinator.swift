@@ -247,18 +247,20 @@ public actor RunnerCoordinator {
 
         do {
             let layout = try sandboxBuilder.createSandbox(under: storageManager.paths.sandboxesURL, runID: runID)
-            let seatbeltConfig = SeatbeltProfileConfiguration(
-                sandboxRoot: layout.rootURL,
-                runnerBinaryDirectory: binary.directoryURL,
-                allowNetwork: true,
-                extraReadPaths: settings.extraReadPaths,
-                extraWritePaths: settings.extraWritePaths
-            )
-            try seatbeltBuilder.writeProfile(for: seatbeltConfig, to: layout.seatbeltProfileURL)
-
             let canUseSandboxExec = settings.useSandboxExec && FileManager.default.isExecutableFile(atPath: sandboxExecPath)
             if settings.useSandboxExec && !canUseSandboxExec {
                 appendLog(.warning, source: repo.fullName, message: "sandbox-exec not available at \(sandboxExecPath); falling back to directory-isolated execution.")
+            }
+
+            if canUseSandboxExec {
+                let seatbeltConfig = SeatbeltProfileConfiguration(
+                    sandboxRoot: layout.rootURL,
+                    runnerBinaryDirectory: binary.directoryURL,
+                    allowNetwork: true,
+                    extraReadPaths: settings.extraReadPaths,
+                    extraWritePaths: settings.extraWritePaths
+                )
+                try seatbeltBuilder.writeProfile(for: seatbeltConfig, to: layout.seatbeltProfileURL)
             }
 
             var session = ActiveRunnerSession(

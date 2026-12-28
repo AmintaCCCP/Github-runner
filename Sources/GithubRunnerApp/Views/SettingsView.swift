@@ -18,8 +18,13 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("Wrap builds with macOS Seatbelt (`sandbox-exec`)", isOn: $appState.settings.useSandboxExec)
-                    .help("Uses a permissive blacklist protecting ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/Desktop, ~/Documents, ~/Downloads, ~/Pictures, ~/Movies, ~/Music, and core OS directories while isolating build caches inside each per-run sandbox.")
+                Toggle("Seatbelt Sandbox (`sandbox-exec`)", isOn: $appState.settings.useSandboxExec)
+                    .help("Optional macOS Seatbelt wrapper protecting sensitive personal/credential folders and core OS directories.")
+
+                Text("Directory & build cache isolation (HOME, TMPDIR, work, and tool caches) is always active. Enabling optional Seatbelt (`sandbox-exec`) blocks `osascript` / Finder AppleEvents used by `create-dmg` and Tauri `bundle_dmg.sh`.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 Toggle("Auto-clean ephemeral sandbox after each job", isOn: $appState.settings.autoCleanupAfterJob)
                     .help("Automatically deletes the per-run work, tmp, SwiftPM cache, Clang cache, and DerivedData directories when a job completes.")

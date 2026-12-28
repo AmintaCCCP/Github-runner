@@ -83,7 +83,7 @@ public struct ActiveRunnerSession: Identifiable, Equatable, Sendable {
         startedAt: Date = Date(),
         state: RunnerSessionState = .preparing,
         currentJobName: String? = nil,
-        usingSandboxExec: Bool = true,
+        usingSandboxExec: Bool = false,
         lastMessage: String? = nil
     ) {
         self.id = id
@@ -133,22 +133,89 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var autoCleanupAfterJob: Bool
     public var extraReadPaths: [String]
     public var extraWritePaths: [String]
+    public var sandboxExecDefaultMigrated: Bool
 
     public static let defaultRunnerLabel = "local-mac-runner"
     public static let actionsVariableName = "LOCAL_RUNNER_ENABLED"
+    public static let userDefaultsKey = "com.amintacccp.github-runner.settings"
 
     public init(
         runnerLabel: String = AppSettings.defaultRunnerLabel,
-        useSandboxExec: Bool = true,
+        useSandboxExec: Bool = false,
         autoCleanupAfterJob: Bool = true,
         extraReadPaths: [String] = [],
-        extraWritePaths: [String] = []
+        extraWritePaths: [String] = [],
+        sandboxExecDefaultMigrated: Bool = true
     ) {
         self.runnerLabel = runnerLabel
         self.useSandboxExec = useSandboxExec
         self.autoCleanupAfterJob = autoCleanupAfterJob
         self.extraReadPaths = extraReadPaths
         self.extraWritePaths = extraWritePaths
+        self.sandboxExecDefaultMigrated = sandboxExecDefaultMigrated
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case runnerLabel
+        case useSandboxExec
+        case autoCleanupAfterJob
+        case extraReadPaths
+        case extraWritePaths
+        case sandboxExecDefaultMigrated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.runnerLabel = try container.decodeIfPresent(String.self, forKey: .runnerLabel) ?? AppSettings.defaultRunnerLabel
+        let decodedUseSandboxExec = try container.decodeIfPresent(Bool.self, forKey: .useSandboxExec) ?? false
+        self.autoCleanupAfterJob = try container.decodeIfPresent(Bool.self, forKey: .autoCleanupAfterJob) ?? true
+        self.extraReadPaths = try container.decodeIfPresent([String].self, forKey: .extraReadPaths) ?? []
+        self.extraWritePaths = try container.decodeIfPresent([String].self, forKey: .extraWritePaths) ?? []
+
+        let alreadyMigrated = try container.decodeIfPresent(Bool.self, forKey: .sandboxExecDefaultMigrated) ?? false
+        if !alreadyMigrated {
+            // One-time upgrade migration: earlier builds persisted `useSandboxExec: true` by default,
+            // which causes macOS appleeventsd/Finder to reject osascript (-10004). Reset once to `false`
+            // while preserving any future explicit opt-in by the user.
+            self.useSandboxExec = false
+            self.sandboxExecDefaultMigrated = true
+        } else {
+            self.useSandboxExec = decodedUseSandboxExec
+            self.sandboxExecDefaultMigrated = true
+        }
+    }
+
+    public static func decodeWithMigration(from data: Data) throws -> (settings: AppSettings, didMigrate: Bool) {
+        struct MigrationProbe: Decodable {
+            let sandboxExecDefaultMigrated: Bool?
+        }
+        let probe = try JSONDecoder().decode(MigrationProbe.self, from: data)
+        let didMigrate = !(probe.sandboxExecDefaultMigrated ?? false)
+        let settings = try JSONDecoder().decode(AppSettings.self, from: data)
+        return (settings, didMigrate)
+    }
+
+    public static func load(
+        from defaults: UserDefaults = .standard,
+        key: String = AppSettings.userDefaultsKey
+    ) -> AppSettings {
+        guard let data = defaults.data(forKey: key),
+              let result = try? decodeWithMigration(from: data) else {
+            return AppSettings()
+        }
+        if result.didMigrate {
+            result.settings.save(to: defaults, key: key)
+        }
+        return result.settings
+    }
+
+    public func save(
+        to defaults: UserDefaults = .standard,
+        key: String = AppSettings.userDefaultsKey
+    ) {
+        if let encoded = try? JSONEncoder().encode(self) {
+            defaults.set(encoded, forKey: key)
+        }
     }
 }
 

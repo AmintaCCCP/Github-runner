@@ -66,7 +66,7 @@ public final class AppState: ObservableObject {
     private let ghCLIProvider: GHCLIAuthProvider
     private let storageManager: StorageManager
     private let seatbeltBuilder = SeatbeltProfileBuilder()
-    private let settingsKey = "com.amintacccp.github-runner.settings"
+    private let settingsKey = AppSettings.userDefaultsKey
 
     private var apiClient: (any GitHubAPIClient)?
     private var takeoverService: WorkflowTakeoverService?
@@ -82,12 +82,7 @@ public final class AppState: ObservableObject {
         self.tokenStore = tokenStore
         self.ghCLIProvider = ghCLIProvider
         self.storageManager = storageManager
-        if let data = UserDefaults.standard.data(forKey: settingsKey),
-           let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
-            self.settings = decoded
-        } else {
-            self.settings = AppSettings()
-        }
+        self.settings = AppSettings.load(from: .standard, key: settingsKey)
         refreshStorage(force: true)
     }
 
@@ -424,8 +419,6 @@ public final class AppState: ObservableObject {
     }
 
     private func saveSettings() {
-        if let encoded = try? JSONEncoder().encode(settings) {
-            UserDefaults.standard.set(encoded, forKey: settingsKey)
-        }
+        settings.save(to: .standard, key: settingsKey)
     }
 }

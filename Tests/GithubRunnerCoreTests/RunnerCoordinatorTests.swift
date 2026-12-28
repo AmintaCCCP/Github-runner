@@ -427,6 +427,193 @@ final class RunnerCoordinatorTests: XCTestCase {
 
         await coordinator.disableGlobalSwitch()
     }
+
+    func testAppSettingsDefaultsUseSandboxExecToFalse() {
+        let settings = AppSettings()
+        XCTAssertFalse(settings.useSandboxExec, "AppSettings() must default useSandboxExec to false")
+        XCTAssertTrue(settings.sandboxExecDefaultMigrated, "Fresh AppSettings() must already be marked migrated")
+        XCTAssertTrue(settings.autoCleanupAfterJob)
+
+        let session = ActiveRunnerSession(
+            id: "run-1",
+            repositoryFullName: "acme/app",
+            runnerName: "mac-local-app-1",
+            sandboxURL: URL(fileURLWithPath: "/tmp/run-1", isDirectory: true)
+        )
+        XCTAssertFalse(session.usingSandboxExec, "ActiveRunnerSession default usingSandboxExec must be false")
+    }
+
+    func testAppSettingsMigratesLegacyPersistedUseSandboxExecOnceAndPreservesOptIn() throws {
+        // 1. Legacy persisted JSON from an earlier build (useSandboxExec: true, no migration marker)
+        let legacyJSON = """
+        {
+            "runnerLabel": "custom-mac-runner",
+            "useSandboxExec": true,
+            "autoCleanupAfterJob": false,
+            "extraReadPaths": ["/opt/custom"],
+            "extraWritePaths": ["/tmp/custom"]
+        }
+        """
+        let legacyData = Data(legacyJSON.utf8)
+
+        let migratedResult = try AppSettings.decodeWithMigration(from: legacyData)
+        XCTAssertTrue(migratedResult.didMigrate, "Legacy settings without migration marker must trigger one-time migration")
+        XCTAssertFalse(migratedResult.settings.useSandboxExec, "Legacy useSandboxExec: true must migrate once to false")
+        XCTAssertTrue(migratedResult.settings.sandboxExecDefaultMigrated)
+        XCTAssertEqual(migratedResult.settings.runnerLabel, "custom-mac-runner")
+        XCTAssertFalse(migratedResult.settings.autoCleanupAfterJob)
+        XCTAssertEqual(migratedResult.settings.extraReadPaths, ["/opt/custom"])
+        XCTAssertEqual(migratedResult.settings.extraWritePaths, ["/tmp/custom"])
+
+        // Direct JSONDecoder decoding must also perform the migration
+        let directDecoded = try JSONDecoder().decode(AppSettings.self, from: legacyData)
+        XCTAssertFalse(directDecoded.useSandboxExec)
+        XCTAssertTrue(directDecoded.sandboxExecDefaultMigrated)
+
+        // 2. Already-migrated settings where the user explicitly opted back into useSandboxExec: true
+        let optedInSettings = AppSettings(
+            runnerLabel: "custom-mac-runner",
+            useSandboxExec: true,
+            autoCleanupAfterJob: true,
+            sandboxExecDefaultMigrated: true
+        )
+        let optedInData = try JSONEncoder().encode(optedInSettings)
+        let optedInResult = try AppSettings.decodeWithMigration(from: optedInData)
+        XCTAssertFalse(optedInResult.didMigrate, "Already-migrated settings must not migrate again")
+        XCTAssertTrue(optedInResult.settings.useSandboxExec, "Explicit user opt-in to useSandboxExec: true must be preserved")
+
+        // 3. End-to-end UserDefaults upgrade + subsequent opt-in persistence round-trip
+        let suiteName = "com.amintacccp.github-runner.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let key = AppSettings.userDefaultsKey
+
+        defaults.set(legacyData, forKey: key)
+
+        // First load on upgrade migrates useSandboxExec -> false and re-persists migration marker
+        var loaded = AppSettings.load(from: defaults, key: key)
+        XCTAssertFalse(loaded.useSandboxExec)
+        XCTAssertTrue(loaded.sandboxExecDefaultMigrated)
+
+        // Verify persisted data in UserDefaults now has the migration marker
+        let persistedAfterMigration = try XCTUnwrap(defaults.data(forKey: key))
+        let secondCheck = try AppSettings.decodeWithMigration(from: persistedAfterMigration)
+        XCTAssertFalse(secondCheck.didMigrate)
+        XCTAssertFalse(secondCheck.settings.useSandboxExec)
+
+        // User explicitly opts in to sandbox-exec later and saves
+        loaded.useSandboxExec = true
+        loaded.save(to: defaults, key: key)
+
+        // Subsequent app launch preserves the explicit opt-in
+        let reloadedAfterOptIn = AppSettings.load(from: defaults, key: key)
+        XCTAssertTrue(reloadedAfterOptIn.useSandboxExec)
+        XCTAssertTrue(reloadedAfterOptIn.sandboxExecDefaultMigrated)
+    }
+
+    func testCoordinatorDirectLaunchWithoutSandboxExecPreservesFullSandboxEnvironmentIsolation() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerDirectLaunchTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+
+        let fm = FileManager.default
+        let fakeBinaryDir = paths.binariesURL.appendingPathComponent("actions-runner-2.321.0-arm64", isDirectory: true)
+        try fm.createDirectory(at: fakeBinaryDir, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: fakeBinaryDir.appendingPathComponent("config.sh"))
+        try Data("#!/bin/sh\n".utf8).write(to: fakeBinaryDir.appendingPathComponent("run.sh"))
+
+        // Provide a valid executable sandbox-exec stub to prove useSandboxExec == false skips it
+        let fakeSandboxExec = tempBase.appendingPathComponent("fake-sandbox-exec")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeSandboxExec)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeSandboxExec.path)
+
+        let api = FakeGitHubAPIClient()
+        let binaryManager = StubBinaryManager(
+            binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)
+        )
+        let processRunner = RecordingProcessRunner()
+        let storageManager = StorageManager(paths: paths)
+
+        let repo = Repository(
+            id: 303,
+            name: "papr",
+            fullName: "acme/papr",
+            owner: RepositoryOwner(login: "acme"),
+            isPrivate: false,
+            defaultBranch: "main",
+            htmlURL: URL(string: "https://github.com/acme/papr")!
+        )
+
+        // Use default AppSettings() where useSandboxExec == false
+        let defaultSettings = AppSettings()
+        XCTAssertFalse(defaultSettings.useSandboxExec)
+
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: binaryManager,
+            processRunner: processRunner,
+            storageManager: storageManager,
+            settings: defaultSettings,
+            architecture: .arm64,
+            sandboxExecPath: fakeSandboxExec.path,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0
+        )
+
+        try await coordinator.enableGlobalSwitch(managedRepositories: [repo])
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if processRunner.spawnInvocation != nil {
+                let snap = await coordinator.snapshot()
+                if snap.activeSessions.isEmpty {
+                    break
+                }
+            }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+
+        let spawnCall = try XCTUnwrap(processRunner.spawnInvocation, "Expected direct run.sh spawn to be invoked")
+        XCTAssertNotEqual(spawnCall.executablePath, fakeSandboxExec.path, "Must not invoke sandbox-exec when useSandboxExec == false")
+        XCTAssertFalse(spawnCall.executablePath.contains("sandbox-exec"))
+        XCTAssertTrue(spawnCall.executablePath.hasSuffix("/runner/run.sh"), "Expected direct run.sh invocation, got \(spawnCall.executablePath)")
+        XCTAssertEqual(spawnCall.arguments, [], "Direct run.sh launch must pass empty arguments")
+
+        // Verify full SandboxEnvironmentBuilder isolation is still applied to run.sh
+        let env = try XCTUnwrap(spawnCall.environment, "Expected isolated environment on direct run.sh launch")
+        let sandboxRoot = try XCTUnwrap(env["ACTIONS_RUNNER_EPHEMERAL_SANDBOX"])
+        XCTAssertTrue(sandboxRoot.hasPrefix(paths.sandboxesURL.path))
+        XCTAssertEqual(env["HOME"], "\(sandboxRoot)/home")
+        XCTAssertEqual(env["TMPDIR"], "\(sandboxRoot)/tmp")
+        XCTAssertEqual(env["TEMP"], "\(sandboxRoot)/tmp")
+        XCTAssertEqual(env["TMP"], "\(sandboxRoot)/tmp")
+        XCTAssertEqual(env["RUNNER_TEMP"], "\(sandboxRoot)/tmp")
+        XCTAssertEqual(env["RUNNER_TOOL_CACHE"], "\(sandboxRoot)/tool-cache")
+        XCTAssertEqual(env["AGENT_TOOLSDIRECTORY"], "\(sandboxRoot)/tool-cache")
+        XCTAssertEqual(env["CARGO_HOME"], "\(sandboxRoot)/home/.cargo")
+        XCTAssertEqual(env["RUSTUP_HOME"], "\(sandboxRoot)/home/.rustup")
+        XCTAssertEqual(env["PNPM_HOME"], "\(sandboxRoot)/home/.local/share/pnpm")
+        XCTAssertEqual(env["npm_config_cache"], "\(sandboxRoot)/home/.npm")
+        XCTAssertEqual(env["XDG_CACHE_HOME"], "\(sandboxRoot)/home/.cache")
+        XCTAssertEqual(env["XDG_DATA_HOME"], "\(sandboxRoot)/home/.local/share")
+        XCTAssertEqual(env["XDG_CONFIG_HOME"], "\(sandboxRoot)/home/.config")
+        XCTAssertEqual(env["SWIFTPM_CACHE_PATH"], "\(sandboxRoot)/caches/swiftpm")
+        XCTAssertEqual(env["CLANG_MODULE_CACHE_PATH"], "\(sandboxRoot)/caches/clang")
+        XCTAssertEqual(env["DERIVED_DATA_PATH"], "\(sandboxRoot)/caches/derived-data")
+
+        let configCall = try XCTUnwrap(processRunner.configInvocation)
+        let workFlagIdx = try XCTUnwrap(configCall.arguments.firstIndex(of: "--work"))
+        XCTAssertEqual(configCall.arguments[workFlagIdx + 1], "\(sandboxRoot)/work")
+
+        let snap = await coordinator.snapshot()
+        XCTAssertTrue(snap.logs.contains { $0.message.contains("sandbox-exec: OFF") })
+        XCTAssertFalse(snap.logs.contains { $0.message.contains("falling back to directory-isolated execution") })
+
+        await coordinator.disableGlobalSwitch()
+    }
 }
 
 private struct RecordedInvocation: Sendable {

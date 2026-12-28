@@ -333,52 +333,64 @@ struct StorageSandboxView: View {
 
     private var seatbeltProfileSection: some View {
         SurfaceCard(padding: 14) {
-            DisclosureGroup(isExpanded: $showSeatbeltPreview) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Uses a permissive blacklist protecting ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/Desktop, ~/Documents, ~/Downloads, ~/Pictures, ~/Movies, ~/Music, and core OS directories while isolating build caches inside each per-run sandbox.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(appState.sampleSeatbeltProfile, forType: .string)
-                        } label: {
-                            Label("Copy Profile", systemImage: "doc.on.doc")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-
-                    ScrollView {
-                        Text(appState.sampleSeatbeltProfile)
-                            .font(.system(.caption, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
-                            .textSelection(.enabled)
-                    }
-                    .frame(height: 210)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(AppSurface.consoleBackground)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(AppSurface.border.opacity(0.6), lineWidth: 1)
-                    )
-                }
-                .padding(.top, 10)
-            } label: {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.shield")
-                        .foregroundStyle(.blue)
-                    Text("Seatbelt (`sandbox-exec`) Profile Preview")
+                        .foregroundStyle(appState.settings.useSandboxExec ? .blue : .secondary)
+                    Toggle("Seatbelt Sandbox (`sandbox-exec`)", isOn: $appState.settings.useSandboxExec)
                         .font(.headline)
                     Spacer()
                     StatusPill(
-                        title: appState.settings.useSandboxExec ? "Enabled" : "Disabled",
+                        title: appState.settings.useSandboxExec ? "Enabled" : "Off (Default)",
                         tint: appState.settings.useSandboxExec ? .blue : .secondary
                     )
+                }
+
+                Text("Per-run directory & cache isolation (HOME, TMPDIR, work, and tool caches) is always active. Enabling optional Seatbelt (`sandbox-exec`) blocks `osascript` / Finder AppleEvents used by `create-dmg` and Tauri `bundle_dmg.sh`.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Divider()
+
+                DisclosureGroup(isExpanded: $showSeatbeltPreview) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("When enabled, uses a permissive blacklist protecting ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/Desktop, ~/Documents, ~/Downloads, ~/Pictures, ~/Movies, ~/Music, and core OS directories.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(appState.sampleSeatbeltProfile, forType: .string)
+                            } label: {
+                                Label("Copy Profile", systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        ScrollView {
+                            Text(appState.sampleSeatbeltProfile)
+                                .font(.system(.caption, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .textSelection(.enabled)
+                        }
+                        .frame(height: 210)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(AppSurface.consoleBackground)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(AppSurface.border.opacity(0.6), lineWidth: 1)
+                        )
+                    }
+                    .padding(.top, 10)
+                } label: {
+                    Text("Seatbelt (`sandbox-exec`) Profile Preview")
+                        .font(.subheadline.weight(.medium))
                 }
             }
         }
