@@ -26,8 +26,17 @@ public struct SeatbeltProfileBuilder: Sendable {
     public init() {}
 
     public func buildProfile(for config: SeatbeltProfileConfiguration) -> String {
-        let sandboxPath = escapeSchemeString(config.sandboxRoot.standardizedFileURL.path)
-        let runnerPath = escapeSchemeString(config.runnerBinaryDirectory.standardizedFileURL.path)
+        let standardizedSandbox = config.sandboxRoot.standardizedFileURL.path
+        let resolvedSandbox = config.sandboxRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        let sandboxPaths = resolvedSandbox == standardizedSandbox
+            ? [standardizedSandbox]
+            : [standardizedSandbox, resolvedSandbox]
+
+        let standardizedRunner = config.runnerBinaryDirectory.standardizedFileURL.path
+        let resolvedRunner = config.runnerBinaryDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let runnerPaths = resolvedRunner == standardizedRunner
+            ? [standardizedRunner]
+            : [standardizedRunner, resolvedRunner]
 
         var lines: [String] = [
             "(version 1)",
@@ -46,11 +55,17 @@ public struct SeatbeltProfileBuilder: Sendable {
             "  (subpath \"/Library\")",
             "  (subpath \"/Applications\")",
             "  (subpath \"/opt/homebrew\")",
+            "  (subpath \"/usr/local\")",
             "  (subpath \"/private/etc\")",
-            "  (subpath \"/private/var/db\")",
-            "  (subpath \"\(runnerPath)\")",
-            "  (subpath \"\(sandboxPath)\")"
+            "  (subpath \"/private/var/db\")"
         ]
+
+        for path in runnerPaths {
+            lines.append("  (subpath \"\(escapeSchemeString(path))\")")
+        }
+        for path in sandboxPaths {
+            lines.append("  (subpath \"\(escapeSchemeString(path))\")")
+        }
 
         for extraRead in config.extraReadPaths where !extraRead.isEmpty {
             lines.append("  (subpath \"\(escapeSchemeString(extraRead))\")")
@@ -58,14 +73,18 @@ public struct SeatbeltProfileBuilder: Sendable {
         lines.append(")")
         lines.append("")
 
-        lines.append(";; Allow writes strictly inside the per-run sandbox and required device nodes")
+        lines.append(";; Allow writes strictly inside the per-run sandbox (including home/, tmp/, work/, caches/, tool-cache/, runner/) and required device nodes")
         lines.append("(allow file-write*")
-        lines.append("  (subpath \"\(sandboxPath)\")")
+        for path in sandboxPaths {
+            lines.append("  (subpath \"\(escapeSchemeString(path))\")")
+        }
         lines.append("  (literal \"/dev/null\")")
         lines.append("  (literal \"/dev/zero\")")
         lines.append("  (literal \"/dev/tty\")")
         lines.append("  (literal \"/dev/dtracehelper\")")
         lines.append("  (subpath \"/dev/fd\")")
+        lines.append("  ;; Apple's xcrun shim uses confstr(_CS_DARWIN_USER_TEMP_DIR) regardless of TMPDIR")
+        lines.append("  (regex #\"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db\")")
 
         for extraWrite in config.extraWritePaths where !extraWrite.isEmpty {
             lines.append("  (subpath \"\(escapeSchemeString(extraWrite))\")")

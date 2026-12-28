@@ -54,11 +54,132 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         }
 
         let env = builder.buildEnvironment(for: layout, baseEnvironment: ["PATH": "/usr/bin"])
+        XCTAssertEqual(env["HOME"], layout.homeURL.path)
         XCTAssertEqual(env["TMPDIR"], layout.tmpURL.path)
+        XCTAssertEqual(env["TEMP"], layout.tmpURL.path)
+        XCTAssertEqual(env["TMP"], layout.tmpURL.path)
+        XCTAssertEqual(env["RUNNER_TEMP"], layout.tmpURL.path)
+        XCTAssertEqual(env["RUNNER_TOOL_CACHE"], layout.runnerToolCacheURL.path)
         XCTAssertEqual(env["SWIFTPM_CACHE_PATH"], layout.swiftPMCacheURL.path)
         XCTAssertEqual(env["CLANG_MODULE_CACHE_PATH"], layout.clangModuleCacheURL.path)
         XCTAssertEqual(env["DERIVED_DATA_PATH"], layout.derivedDataURL.path)
         XCTAssertEqual(env["ACTIONS_RUNNER_EPHEMERAL_SANDBOX"], layout.rootURL.path)
+    }
+
+    func testSandboxEnvironmentIsolatesHomeTmpCachesAndPreservesUserToolchainPath() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerHomeIsolationTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let fm = FileManager.default
+        let fakeRealHome = tempBase.appendingPathComponent("real-user-home", isDirectory: true)
+        let fakeRealCargoBin = fakeRealHome.appendingPathComponent(".cargo/bin", isDirectory: true)
+        try fm.createDirectory(at: fakeRealCargoBin, withIntermediateDirectories: true)
+
+        let sandboxesBase = tempBase.appendingPathComponent("sandboxes", isDirectory: true)
+        let builder = SandboxEnvironmentBuilder()
+        let layout = try builder.createSandbox(under: sandboxesBase, runID: "run-isolated-99")
+
+        let env = builder.buildEnvironment(
+            for: layout,
+            baseEnvironment: [
+                "HOME": fakeRealHome.path,
+                "TMPDIR": "/var/folders/ab/cdef123456/T/",
+                "TEMP": "/var/folders/ab/cdef123456/T/",
+                "TMP": "/var/folders/ab/cdef123456/T/",
+                "PATH": "/usr/bin:/bin"
+            ]
+        )
+
+        let rootPrefix = layout.rootURL.path + "/"
+        let redirectedVars: [(String, URL)] = [
+            ("HOME", layout.homeURL),
+            ("TMPDIR", layout.tmpURL),
+            ("TEMP", layout.tmpURL),
+            ("TMP", layout.tmpURL),
+            ("RUNNER_TEMP", layout.tmpURL),
+            ("RUNNER_TOOL_CACHE", layout.runnerToolCacheURL),
+            ("AGENT_TOOLSDIRECTORY", layout.runnerToolCacheURL),
+            ("XDG_CACHE_HOME", layout.xdgCacheHomeURL),
+            ("XDG_DATA_HOME", layout.xdgDataHomeURL),
+            ("XDG_CONFIG_HOME", layout.xdgConfigHomeURL),
+            ("PNPM_HOME", layout.pnpmHomeURL),
+            ("npm_config_cache", layout.npmCacheURL),
+            ("CARGO_HOME", layout.cargoHomeURL),
+            ("RUSTUP_HOME", layout.rustupHomeURL)
+        ]
+
+        for (key, expectedURL) in redirectedVars {
+            let value = env[key]
+            XCTAssertEqual(value, expectedURL.path, "Expected \(key) to be isolated to \(expectedURL.path)")
+            XCTAssertTrue(
+                expectedURL.path.hasPrefix(rootPrefix),
+                "Expected \(key) path (\(expectedURL.path)) to live inside sandbox root (\(layout.rootURL.path))"
+            )
+            XCTAssertFalse(
+                expectedURL.path.hasPrefix(fakeRealHome.path),
+                "Expected \(key) not to point to real user home"
+            )
+            var isDir: ObjCBool = false
+            XCTAssertTrue(
+                fm.fileExists(atPath: expectedURL.path, isDirectory: &isDir) && isDir.boolValue,
+                "Expected directory for \(key) to be created on disk at \(expectedURL.path)"
+            )
+        }
+
+        // Verify PATH puts sandbox tool bins first while preserving existing PATH and user ~/.cargo/bin
+        let pathEntries = (env["PATH"] ?? "").split(separator: ":").map(String.init)
+        XCTAssertEqual(pathEntries.first, layout.pnpmHomeURL.path)
+        XCTAssertTrue(pathEntries.contains(layout.cargoHomeURL.appendingPathComponent("bin").path))
+        XCTAssertTrue(pathEntries.contains("/usr/bin"))
+        XCTAssertTrue(pathEntries.contains("/bin"))
+        XCTAssertTrue(pathEntries.contains(fakeRealCargoBin.path))
+    }
+
+    func testSeatbeltProfileAllowsWriteUnderPerRunSandboxCoveringHomeAndTmp() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerSeatbeltWriteTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let sandboxBuilder = SandboxEnvironmentBuilder()
+        let layout = try sandboxBuilder.createSandbox(under: tempBase, runID: "run-sb-7")
+        let runnerDir = tempBase.appendingPathComponent("binaries/v2", isDirectory: true)
+
+        let seatbeltBuilder = SeatbeltProfileBuilder()
+        let profile = seatbeltBuilder.buildProfile(
+            for: SeatbeltProfileConfiguration(
+                sandboxRoot: layout.rootURL,
+                runnerBinaryDirectory: runnerDir,
+                allowNetwork: true
+            )
+        )
+
+        // Default deny-write must precede allow-write block
+        let denyRange = try XCTUnwrap(profile.range(of: "(deny file-write* (subpath \"/\"))"))
+        let allowWriteRange = try XCTUnwrap(profile.range(of: "(allow file-write*"))
+        XCTAssertLessThan(denyRange.lowerBound, allowWriteRange.lowerBound)
+
+        let allowWriteBlock = String(profile[allowWriteRange.lowerBound...])
+        let escapedRoot = seatbeltBuilder.escapeSchemeString(layout.rootURL.standardizedFileURL.path)
+        XCTAssertTrue(
+            allowWriteBlock.contains("(subpath \"\(escapedRoot)\")"),
+            "Seatbelt file-write* block must allow writes under <runRoot> (covering <runRoot>/home and <runRoot>/tmp)"
+        )
+        XCTAssertTrue(
+            layout.homeURL.standardizedFileURL.path.hasPrefix(layout.rootURL.standardizedFileURL.path + "/")
+        )
+        XCTAssertTrue(
+            layout.tmpURL.standardizedFileURL.path.hasPrefix(layout.rootURL.standardizedFileURL.path + "/")
+        )
+        XCTAssertTrue(
+            allowWriteBlock.contains("xcrun_db"),
+            "Seatbelt file-write* block must allow Apple xcrun_db cache files"
+        )
+
+        // System and Homebrew toolchain reads must remain intact
+        for readPath in ["/System", "/usr", "/Library", "/Applications", "/opt/homebrew", "/usr/local"] {
+            XCTAssertTrue(profile.contains("(subpath \"\(readPath)\")"), "Missing read path \(readPath)")
+        }
     }
 
     func testSHA256HasherMatchesKnownVector() {
