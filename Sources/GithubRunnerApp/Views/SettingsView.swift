@@ -48,6 +48,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, minHeight: 340)
+        .frame(minWidth: 520, maxWidth: 520, minHeight: 340)
     }
 }
