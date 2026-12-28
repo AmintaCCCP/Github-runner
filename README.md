@@ -88,6 +88,13 @@ In Xcode, select the `GithubRunnerApp` scheme and press **Run (`⌘R`)**. Becaus
 
 > **macOS Keychain Note (Ad-hoc Signing):** Your GitHub PAT is stored in the standard default macOS login Keychain (`kSecClassGenericPassword` with `kSecAttrService` / `kSecAttrAccount`, without `kSecAttrAccessGroup` or Data Protection Keychain entitlements). If you rebuild and re-sign the app locally, macOS may prompt once to allow the newly built binary to access the previously saved Keychain item—click **Always Allow**.
 
+#### macOS Automation Permission (DMG Packaging Workflows)
+Workflows that build styled `.dmg` installers on macOS (such as `create-dmg` or Tauri's `bundle_dmg.sh`) run AppleScript (`osascript`) to configure the mounted disk image window via **Finder**. Because macOS TCC attributes child-process AppleEvents to `GithubRunner.app`, Finder Automation must be allowed for those workflows to succeed:
+
+1. Open **GithubRunner → Settings** (or the **Storage & Sandbox** view) and check **Finder Automation**.
+2. Click **Request Permission** to pre-authorize `GithubRunner → Finder` before running DMG-building workflows, or click **Open Privacy & Security → Automation** and enable **Finder** under **System Settings → Privacy & Security → Automation → GithubRunner**.
+3. **Ad-hoc build replacement note:** Because `GithubRunner.app` is ad-hoc signed, replacing it with a newly built `.app` changes its code signature identity. If Finder AppleScript steps later fail with `-10004` (`A privilege violation occurred`) or `-1743`, re-approve the permission or toggle **Finder** off and back on under **System Settings → Privacy & Security → Automation**.
+
 ## Architecture
 
 ```text

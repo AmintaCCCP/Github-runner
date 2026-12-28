@@ -28,6 +28,57 @@ struct SettingsView: View {
             }
 
             Section {
+                LabeledContent("Finder Automation") {
+                    HStack(spacing: 8) {
+                        StatusPill(
+                            title: appState.finderAutomationStatus.label,
+                            showDot: appState.finderAutomationStatus.isGranted,
+                            tint: finderAutomationTint
+                        )
+                        Button {
+                            appState.refreshFinderAutomationStatus()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Refresh Finder Automation permission status")
+                        .disabled(appState.isRequestingFinderAutomation)
+                    }
+                }
+
+                Text(appState.finderAutomationStatus.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button {
+                        appState.requestFinderAutomationPermission()
+                    } label: {
+                        if appState.isRequestingFinderAutomation {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Request Permission")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(appState.isRequestingFinderAutomation || appState.finderAutomationStatus.isGranted)
+
+                    Button("Open Privacy & Security → Automation") {
+                        appState.openAutomationPrivacySettings()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            } header: {
+                Text("macOS Automation Permissions")
+            } footer: {
+                Text("DMG packaging workflows (such as create-dmg or Tauri's bundle_dmg.sh) use AppleScript to configure Finder on mounted disk images. After replacing an ad-hoc signed GithubRunner.app with a new build, macOS may require re-approving or toggling Finder permission in System Settings.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
                 if let user = appState.currentUser {
                     LabeledContent("Signed in as") {
                         Text("@\(user.login)")
@@ -48,6 +99,22 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(minWidth: 520, maxWidth: 520, minHeight: 340)
+        .frame(minWidth: 520, maxWidth: 520, minHeight: 460)
+        .onAppear {
+            appState.refreshFinderAutomationStatus()
+        }
+    }
+
+    private var finderAutomationTint: Color {
+        switch appState.finderAutomationStatus {
+        case .granted:
+            return .green
+        case .notRequested:
+            return .orange
+        case .denied:
+            return .red
+        case .unknown, .unavailable:
+            return .secondary
+        }
     }
 }

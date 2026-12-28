@@ -73,6 +73,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>GithubRunner runs local macOS CI workflows—such as DMG packaging scripts—that may automate Finder or other macOS apps via AppleScript.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

@@ -49,6 +49,8 @@ public final class AppState: ObservableObject {
 
     @Published public var storageBreakdown = StorageBreakdown()
     @Published public var lastCleanupResult: CleanupResult?
+    @Published public private(set) var finderAutomationStatus: FinderAutomationStatus = .unknown
+    @Published public private(set) var isRequestingFinderAutomation = false
 
     @Published public var settings: AppSettings {
         didSet {
@@ -350,6 +352,38 @@ public final class AppState: ObservableObject {
         )
         lastCleanupResult = result
         refreshStorage(force: true)
+    }
+
+    // MARK: - macOS Automation Permissions
+
+    public func refreshFinderAutomationStatus() {
+        Task.detached(priority: .utility) { [weak self] in
+            let status = AutomationPermissionManager.determineFinderPermission(askUserIfNeeded: false)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.finderAutomationStatus != status {
+                    self.finderAutomationStatus = status
+                }
+            }
+        }
+    }
+
+    public func requestFinderAutomationPermission() {
+        guard !isRequestingFinderAutomation else { return }
+        isRequestingFinderAutomation = true
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let status = AutomationPermissionManager.determineFinderPermission(askUserIfNeeded: true)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.finderAutomationStatus = status
+                self.isRequestingFinderAutomation = false
+            }
+        }
+    }
+
+    public func openAutomationPrivacySettings() {
+        AutomationPermissionManager.openAutomationPrivacySettings()
     }
 
     private func applyCoordinatorSnapshot(_ snapshot: RunnerCoordinatorSnapshot) {

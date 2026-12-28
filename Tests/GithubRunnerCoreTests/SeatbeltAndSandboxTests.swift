@@ -816,6 +816,67 @@ final class SeatbeltAndSandboxTests: XCTestCase {
             "Expected deny probe file \(denyProbeURL.path) not to be created outside sandbox"
         )
     }
+
+    func testRealSandboxExecAllowsOsascriptAndProbesFinderAutomation() async throws {
+        let fixture = try makeRealSandboxFixture(runID: "smoke-osascript-appleevents")
+        defer { fixture.cleanup() }
+
+        // 5a. Basic osascript execution must succeed under sandbox-exec with isolated HOME & TMPDIR
+        let basicResult = try await fixture.runInSandbox(
+            "/usr/bin/osascript",
+            arguments: ["-e", "return \"ok\""]
+        )
+        XCTAssertEqual(
+            basicResult.exitCode,
+            0,
+            "osascript -e 'return \"ok\"' failed under sandbox-exec (stdout: \(basicResult.stdout), stderr: \(basicResult.stderr))"
+        )
+        XCTAssertEqual(
+            basicResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+            "ok",
+            "Expected osascript output to be 'ok', got: \(basicResult.stdout)"
+        )
+
+        // 5b. Probe AppleEvent dispatch to Finder under sandbox-exec.
+        // On a GUI session with Automation approval, this succeeds and prints "Finder".
+        // On headless macOS CI runners without GUI TCC approval, macOS returns a TCC / Finder-unavailable
+        // AppleEvent error (-1743, -10004, -600, -1712). Fail on Seatbelt EPERM or unexpected errors.
+        let finderResult = try await fixture.runInSandbox(
+            "/usr/bin/osascript",
+            arguments: ["-e", "tell application \"Finder\" to get name"]
+        )
+        let combinedOutput = [finderResult.stdout, finderResult.stderr]
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if finderResult.isSuccess {
+            XCTAssertTrue(
+                finderResult.stdout.contains("Finder"),
+                "Expected Finder AppleEvent probe output to contain 'Finder', got: \(finderResult.stdout)"
+            )
+        } else {
+            let expectedHeadlessTCCMarkers = [
+                "-1743",
+                "-10004",
+                "-600",
+                "-1712",
+                "Not authorized to send Apple events",
+                "A privilege violation occurred",
+                "Application isn’t running",
+                "Application isn't running"
+            ]
+            let isExpectedHeadlessTCCError = expectedHeadlessTCCMarkers.contains { marker in
+                combinedOutput.localizedCaseInsensitiveContains(marker)
+            }
+            if isExpectedHeadlessTCCError {
+                print("[SeatbeltSmokeTest] Finder AppleEvent probe returned expected headless/TCC status (exit \(finderResult.exitCode)): \(combinedOutput)")
+            } else {
+                XCTFail(
+                    "Finder AppleEvent probe under sandbox-exec failed unexpectedly (exit \(finderResult.exitCode), stdout: \(finderResult.stdout), stderr: \(finderResult.stderr))"
+                )
+            }
+        }
+    }
     #endif
 }
 

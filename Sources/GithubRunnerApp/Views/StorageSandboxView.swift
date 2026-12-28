@@ -26,6 +26,8 @@ struct StorageSandboxView: View {
 
                 sandboxesListSection
 
+                finderAutomationCard
+
                 seatbeltProfileSection
             }
             .padding(24)
@@ -37,6 +39,7 @@ struct StorageSandboxView: View {
             ToolbarItem {
                 Button {
                     appState.refreshStorage()
+                    appState.refreshFinderAutomationStatus()
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
@@ -53,6 +56,7 @@ struct StorageSandboxView: View {
         }
         .onAppear {
             appState.refreshStorage()
+            appState.refreshFinderAutomationStatus()
         }
     }
 
@@ -263,6 +267,64 @@ struct StorageSandboxView: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    private var finderAutomationCard: some View {
+        let status = appState.finderAutomationStatus
+        let tint: Color = {
+            switch status {
+            case .granted: return .green
+            case .notRequested: return .orange
+            case .denied: return .red
+            case .unknown, .unavailable: return .secondary
+            }
+        }()
+
+        return SurfaceCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "applescript")
+                        .foregroundStyle(tint)
+                    Text("Finder Automation (DMG Packaging)")
+                        .font(.headline)
+                    Spacer()
+                    StatusPill(
+                        title: status.label,
+                        showDot: status.isGranted,
+                        tint: tint
+                    )
+                }
+
+                Text(status.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !status.isGranted {
+                    HStack(spacing: 10) {
+                        Button {
+                            appState.requestFinderAutomationPermission()
+                        } label: {
+                            if appState.isRequestingFinderAutomation {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Text("Request Permission")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(appState.isRequestingFinderAutomation)
+
+                        Button("Open Privacy & Security → Automation") {
+                            appState.openAutomationPrivacySettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
             }

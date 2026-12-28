@@ -79,6 +79,8 @@ jobs:
           plutil -lint dist/GithubRunner.app/Contents/Info.plist
           ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' dist/GithubRunner.app/Contents/Info.plist)"
           test "${ICON_FILE}" = "AppIcon"
+          AE_USAGE="$(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' dist/GithubRunner.app/Contents/Info.plist)"
+          test -n "${AE_USAGE}"
           codesign --verify --deep --strict dist/GithubRunner.app
 
       - name: Archive .app Bundle as ZIP
