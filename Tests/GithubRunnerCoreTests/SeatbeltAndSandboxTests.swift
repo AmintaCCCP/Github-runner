@@ -436,6 +436,383 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         XCTAssertTrue(RunnerBinaryManager.isRuntimeStateItemName("_diag"))
         XCTAssertTrue(RunnerBinaryManager.isRuntimeStateItemName("_work"))
     }
+
+    #if os(macOS)
+    private struct RealSandboxFixture {
+        let tempBase: URL
+        let layout: SandboxLayout
+        let runnerDir: URL
+        let environment: [String: String]
+        let originalHome: String
+        let processRunner: FoundationProcessRunner
+
+        func runInSandbox(
+            _ executable: String,
+            arguments: [String] = [],
+            workingDirectory: URL? = nil
+        ) async throws -> ProcessExecutionResult {
+            try await processRunner.run(
+                executablePath: "/usr/bin/sandbox-exec",
+                arguments: ["-f", layout.seatbeltProfileURL.path, executable] + arguments,
+                workingDirectory: workingDirectory ?? layout.workURL,
+                environment: environment
+            )
+        }
+
+        func cleanup() {
+            try? FileManager.default.removeItem(at: tempBase)
+        }
+    }
+
+    private func makeRealSandboxFixture(runID: String) throws -> RealSandboxFixture {
+        XCTAssertTrue(
+            FileManager.default.isExecutableFile(atPath: "/usr/bin/sandbox-exec"),
+            "Expected /usr/bin/sandbox-exec to be available on macOS"
+        )
+        let originalHome = try XCTUnwrap(
+            ProcessInfo.processInfo.environment["HOME"],
+            "Expected host HOME environment variable to be set"
+        )
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerSeatbeltSmoke-\(UUID().uuidString)", isDirectory: true)
+        let sandboxesBase = tempBase.appendingPathComponent("sandboxes", isDirectory: true)
+        let runnerDir = tempBase.appendingPathComponent("binaries/v2", isDirectory: true)
+        try FileManager.default.createDirectory(at: runnerDir, withIntermediateDirectories: true)
+
+        let sandboxBuilder = SandboxEnvironmentBuilder()
+        let layout = try sandboxBuilder.createSandbox(under: sandboxesBase, runID: runID)
+        let environment = sandboxBuilder.buildEnvironment(for: layout)
+
+        let seatbeltBuilder = SeatbeltProfileBuilder()
+        try seatbeltBuilder.writeProfile(
+            for: SeatbeltProfileConfiguration(
+                sandboxRoot: layout.rootURL,
+                runnerBinaryDirectory: runnerDir,
+                allowNetwork: true
+            ),
+            to: layout.seatbeltProfileURL
+        )
+
+        return RealSandboxFixture(
+            tempBase: tempBase,
+            layout: layout,
+            runnerDir: runnerDir,
+            environment: environment,
+            originalHome: originalHome,
+            processRunner: FoundationProcessRunner()
+        )
+    }
+
+    private func detachDiskImageIfNeeded(mountPoint: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        process.arguments = ["detach", mountPoint, "-force"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+        process.waitUntilExit()
+    }
+
+    func testRealSandboxExecAllowsMktempAndGitVersion() async throws {
+        let fixture = try makeRealSandboxFixture(runID: "smoke-mktemp-git")
+        defer { fixture.cleanup() }
+
+        // 1a. mktemp using default sandbox TMPDIR
+        let defaultTmpResult = try await fixture.runInSandbox(
+            "/bin/sh",
+            arguments: [
+                "-ec",
+                """
+                f="$(mktemp)"
+                printf 'sandbox-tmp-ok\\n' > "$f"
+                printf '%s\\n' "$f"
+                rm -f "$f"
+                """
+            ]
+        )
+        XCTAssertEqual(
+            defaultTmpResult.exitCode,
+            0,
+            "mktemp with sandbox TMPDIR failed (stdout: \(defaultTmpResult.stdout), stderr: \(defaultTmpResult.stderr))"
+        )
+        let createdDefaultPath = defaultTmpResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedTmpPrefix = fixture.layout.tmpURL.standardizedFileURL.path
+        let resolvedTmpPrefix = fixture.layout.tmpURL.resolvingSymlinksInPath().standardizedFileURL.path
+        XCTAssertTrue(
+            createdDefaultPath.hasPrefix(expectedTmpPrefix) || createdDefaultPath.hasPrefix(resolvedTmpPrefix),
+            "Expected mktemp to create file under sandbox tmp (\(expectedTmpPrefix)), got: \(createdDefaultPath)"
+        )
+
+        // 1b. mktemp via DARWIN_USER_TEMP_DIR (getconf DARWIN_USER_TEMP_DIR -> /var/folders/.../T/)
+        let darwinTmpResult = try await fixture.runInSandbox(
+            "/bin/sh",
+            arguments: [
+                "-ec",
+                """
+                darwin_tmp="$(getconf DARWIN_USER_TEMP_DIR)"
+                test -n "$darwin_tmp"
+                f="$(TMPDIR="$darwin_tmp" mktemp "${darwin_tmp%/}/seatbelt-smoke.XXXXXX")"
+                printf 'darwin-tmp-ok\\n' > "$f"
+                printf '%s\\n' "$f"
+                rm -f "$f"
+                """
+            ]
+        )
+        XCTAssertEqual(
+            darwinTmpResult.exitCode,
+            0,
+            "mktemp via DARWIN_USER_TEMP_DIR failed (stdout: \(darwinTmpResult.stdout), stderr: \(darwinTmpResult.stderr))"
+        )
+        XCTAssertFalse(
+            darwinTmpResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            "Expected DARWIN_USER_TEMP_DIR mktemp path to be non-empty"
+        )
+
+        // 1c. git --version (exercises /usr/bin/git -> xcrun -> xcrun_db in Darwin temp dir)
+        let gitResult = try await fixture.runInSandbox(
+            "/usr/bin/git",
+            arguments: ["--version"]
+        )
+        XCTAssertEqual(
+            gitResult.exitCode,
+            0,
+            "git --version under sandbox-exec failed (stdout: \(gitResult.stdout), stderr: \(gitResult.stderr))"
+        )
+        XCTAssertTrue(
+            gitResult.stdout.contains("git version"),
+            "Expected git --version output to contain 'git version', got: \(gitResult.stdout)"
+        )
+    }
+
+    func testRealSandboxExecAllowsHdiutilDMGLifecycle() async throws {
+        let fixture = try makeRealSandboxFixture(runID: "smoke-hdiutil-dmg")
+        defer { fixture.cleanup() }
+
+        let fm = FileManager.default
+        let srcDir = fixture.layout.workURL.appendingPathComponent("dmg-src", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try Data("hello from seatbelt hdiutil smoke test\n".utf8)
+            .write(to: srcDir.appendingPathComponent("hello.txt"))
+
+        let rwDMG = fixture.layout.tmpURL.appendingPathComponent("test-rw.dmg")
+        let finalDMG = fixture.layout.tmpURL.appendingPathComponent("test-final.dmg")
+        let volumeName = "SeatbeltSmoke-\(String(UUID().uuidString.prefix(8)))"
+
+        var mountedVolumePath: String?
+        var detached = false
+        defer {
+            if !detached, let mountPoint = mountedVolumePath {
+                detachDiskImageIfNeeded(mountPoint: mountPoint)
+            }
+        }
+
+        // 2a. hdiutil create -volname ... -srcfolder ... -ov -format UDRW <rw.dmg>
+        let createResult = try await fixture.runInSandbox(
+            "/usr/bin/hdiutil",
+            arguments: [
+                "create",
+                "-volname", volumeName,
+                "-srcfolder", srcDir.path,
+                "-ov",
+                "-format", "UDRW",
+                rwDMG.path
+            ]
+        )
+        XCTAssertEqual(
+            createResult.exitCode,
+            0,
+            "hdiutil create failed under sandbox-exec (stdout: \(createResult.stdout), stderr: \(createResult.stderr))"
+        )
+        XCTAssertTrue(fm.fileExists(atPath: rwDMG.path), "Expected UDRW DMG at \(rwDMG.path)")
+
+        // 2b. hdiutil attach -readwrite -noverify -noautoopen <rw.dmg>
+        let attachResult = try await fixture.runInSandbox(
+            "/usr/bin/hdiutil",
+            arguments: [
+                "attach",
+                "-readwrite",
+                "-noverify",
+                "-noautoopen",
+                rwDMG.path
+            ]
+        )
+        XCTAssertEqual(
+            attachResult.exitCode,
+            0,
+            "hdiutil attach failed under sandbox-exec (stdout: \(attachResult.stdout), stderr: \(attachResult.stderr))"
+        )
+
+        let mountPoint = try XCTUnwrap(
+            attachResult.stdout
+                .split(whereSeparator: \.isNewline)
+                .compactMap { line -> String? in
+                    guard let range = line.range(of: "/Volumes/") else { return nil }
+                    return String(line[range.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                .last,
+            "Failed to parse /Volumes/... mount point from hdiutil attach output: \(attachResult.stdout)"
+        )
+        mountedVolumePath = mountPoint
+
+        // 2c. Write a test file and Applications symlink inside the mounted /Volumes/... volume
+        let customizeResult = try await fixture.runInSandbox(
+            "/bin/sh",
+            arguments: [
+                "-ec",
+                """
+                mount_dir="$1"
+                printf 'mounted-write-ok\\n' > "$mount_dir/smoke-marker.txt"
+                ln -s /Applications "$mount_dir/Applications"
+                test -f "$mount_dir/smoke-marker.txt"
+                test -L "$mount_dir/Applications"
+                """,
+                "--",
+                mountPoint
+            ]
+        )
+        XCTAssertEqual(
+            customizeResult.exitCode,
+            0,
+            "Writing inside mounted DMG volume \(mountPoint) failed under sandbox-exec (stdout: \(customizeResult.stdout), stderr: \(customizeResult.stderr))"
+        )
+
+        // 2d. hdiutil detach cleanly inside sandbox-exec (retry once if Spotlight briefly holds the volume)
+        var detachResult = try await fixture.runInSandbox(
+            "/usr/bin/hdiutil",
+            arguments: ["detach", mountPoint]
+        )
+        if !detachResult.isSuccess {
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            detachResult = try await fixture.runInSandbox(
+                "/usr/bin/hdiutil",
+                arguments: ["detach", mountPoint]
+            )
+        }
+        XCTAssertEqual(
+            detachResult.exitCode,
+            0,
+            "hdiutil detach failed under sandbox-exec (stdout: \(detachResult.stdout), stderr: \(detachResult.stderr))"
+        )
+        detached = detachResult.isSuccess
+
+        // 2e. hdiutil convert <rw.dmg> -format UDZO -o <final.dmg>
+        let convertResult = try await fixture.runInSandbox(
+            "/usr/bin/hdiutil",
+            arguments: [
+                "convert",
+                rwDMG.path,
+                "-format", "UDZO",
+                "-o", finalDMG.path
+            ]
+        )
+        XCTAssertEqual(
+            convertResult.exitCode,
+            0,
+            "hdiutil convert failed under sandbox-exec (stdout: \(convertResult.stdout), stderr: \(convertResult.stderr))"
+        )
+        XCTAssertTrue(fm.fileExists(atPath: finalDMG.path), "Expected final UDZO DMG at \(finalDMG.path)")
+        let attrs = try fm.attributesOfItem(atPath: finalDMG.path)
+        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        XCTAssertGreaterThan(fileSize, 0, "Expected final UDZO DMG to be non-empty")
+    }
+
+    func testRealSandboxExecAllowsAdHocCodesignAndVerify() async throws {
+        let fixture = try makeRealSandboxFixture(runID: "smoke-codesign")
+        defer { fixture.cleanup() }
+
+        let fm = FileManager.default
+        let binaryCopy = fixture.layout.workURL.appendingPathComponent("true-copy")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: binaryCopy)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binaryCopy.path)
+
+        let signResult = try await fixture.runInSandbox(
+            "/usr/bin/codesign",
+            arguments: ["--force", "--sign", "-", binaryCopy.path]
+        )
+        XCTAssertEqual(
+            signResult.exitCode,
+            0,
+            "codesign --force --sign - failed under sandbox-exec (stdout: \(signResult.stdout), stderr: \(signResult.stderr))"
+        )
+
+        let verifyResult = try await fixture.runInSandbox(
+            "/usr/bin/codesign",
+            arguments: ["--verify", "--strict", binaryCopy.path]
+        )
+        XCTAssertEqual(
+            verifyResult.exitCode,
+            0,
+            "codesign --verify failed under sandbox-exec (stdout: \(verifyResult.stdout), stderr: \(verifyResult.stderr))"
+        )
+    }
+
+    func testRealSandboxExecAllowsSandboxWritesAndDeniesHostHomeWrites() async throws {
+        let fixture = try makeRealSandboxFixture(runID: "smoke-write-isolation")
+        defer { fixture.cleanup() }
+
+        let fm = FileManager.default
+        let workFile = fixture.layout.workURL.appendingPathComponent("allowed-work.txt")
+        let tmpFile = fixture.layout.tmpURL.appendingPathComponent("allowed-tmp.txt")
+        let homeFile = fixture.layout.homeURL.appendingPathComponent("allowed-home.txt")
+
+        // 4a. Writes inside <sandbox>/work, <sandbox>/tmp, and <sandbox>/home must succeed
+        let allowResult = try await fixture.runInSandbox(
+            "/bin/sh",
+            arguments: [
+                "-ec",
+                """
+                printf 'work-ok\\n' > "$1"
+                printf 'tmp-ok\\n' > "$2"
+                printf 'home-ok\\n' > "$3"
+                printf 'home-env-ok\\n' > "$HOME/allowed-home-env.txt"
+                """,
+                "--",
+                workFile.path,
+                tmpFile.path,
+                homeFile.path
+            ]
+        )
+        XCTAssertEqual(
+            allowResult.exitCode,
+            0,
+            "Writes inside sandbox directories failed under sandbox-exec (stdout: \(allowResult.stdout), stderr: \(allowResult.stderr))"
+        )
+        XCTAssertEqual(try String(contentsOf: workFile, encoding: .utf8), "work-ok\n")
+        XCTAssertEqual(try String(contentsOf: tmpFile, encoding: .utf8), "tmp-ok\n")
+        XCTAssertEqual(try String(contentsOf: homeFile, encoding: .utf8), "home-ok\n")
+        let homeEnvFile = fixture.layout.homeURL.appendingPathComponent("allowed-home-env.txt")
+        XCTAssertEqual(try String(contentsOf: homeEnvFile, encoding: .utf8), "home-env-ok\n")
+
+        // 4b. Attempting to write outside the sandbox into the real host user's $HOME must be denied
+        let denyProbeURL = URL(fileURLWithPath: fixture.originalHome)
+            .appendingPathComponent(".github-runner-seatbelt-deny-probe-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: denyProbeURL) }
+
+        XCTAssertFalse(
+            denyProbeURL.standardizedFileURL.path.hasPrefix(fixture.layout.rootURL.standardizedFileURL.path + "/"),
+            "Deny probe path must be outside sandboxRoot"
+        )
+
+        let denyResult = try await fixture.runInSandbox(
+            "/bin/sh",
+            arguments: [
+                "-c",
+                "printf 'should-be-denied\\n' > \"$1\"",
+                "--",
+                denyProbeURL.path
+            ]
+        )
+        XCTAssertNotEqual(
+            denyResult.exitCode,
+            0,
+            "Expected write to host $HOME (\(denyProbeURL.path)) to be denied by sandbox-exec, but it succeeded (stdout: \(denyResult.stdout), stderr: \(denyResult.stderr))"
+        )
+        XCTAssertFalse(
+            fm.fileExists(atPath: denyProbeURL.path),
+            "Expected deny probe file \(denyProbeURL.path) not to be created outside sandbox"
+        )
+    }
+    #endif
 }
 
 private final class ChecksumReleaseAPIClient: GitHubAPIClient, @unchecked Sendable {
