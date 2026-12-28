@@ -159,7 +159,8 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         let allowWriteRange = try XCTUnwrap(profile.range(of: "(allow file-write*"))
         XCTAssertLessThan(denyRange.lowerBound, allowWriteRange.lowerBound)
 
-        let allowWriteBlock = String(profile[allowWriteRange.lowerBound...])
+        let allowWriteEnd = try XCTUnwrap(profile[allowWriteRange.upperBound...].range(of: "\n)\n"))
+        let allowWriteBlock = String(profile[allowWriteRange.lowerBound..<allowWriteEnd.upperBound])
         let escapedRoot = seatbeltBuilder.escapeSchemeString(layout.rootURL.standardizedFileURL.path)
         XCTAssertTrue(
             allowWriteBlock.contains("(subpath \"\(escapedRoot)\")"),
@@ -186,6 +187,22 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         XCTAssertTrue(
             allowWriteBlock.contains("(subpath \"/private/tmp\")"),
             "Seatbelt file-write* block must allow /private/tmp for build tools that ignore TMPDIR"
+        )
+        XCTAssertTrue(
+            allowWriteBlock.contains("(subpath \"/private/var/tmp\")"),
+            "Seatbelt file-write* block must allow /private/var/tmp for hdiutil and tools using /var/tmp"
+        )
+        XCTAssertTrue(
+            allowWriteBlock.contains("(regex #\"^/dev/r?disk\")"),
+            "Seatbelt file-write* block must allow /dev/disk* and /dev/rdisk* for hdiutil create / newfs_hfs"
+        )
+        XCTAssertTrue(
+            allowWriteBlock.contains("(literal \"/dev/ptmx\")"),
+            "Seatbelt file-write* block must allow /dev/ptmx for PTY allocation"
+        )
+        XCTAssertTrue(
+            allowWriteBlock.contains("(regex #\"^/dev/ttys\")"),
+            "Seatbelt file-write* block must allow /dev/ttys* for PTY devices"
         )
         XCTAssertTrue(
             allowWriteBlock.contains("(subpath \"/Volumes\")"),
