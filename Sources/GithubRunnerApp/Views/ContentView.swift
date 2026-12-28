@@ -83,7 +83,7 @@ struct ContentView: View {
                     .fixedSize()
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(.secondary.opacity(0.16), in: Capsule())
+                    .background(Color.secondary.opacity(0.16), in: Capsule())
             }
         case .storage:
             if appState.storageBreakdown.reclaimableSandboxesBytes > 0 {
@@ -121,7 +121,7 @@ struct ContentView: View {
                             .frame(width: 6, height: 6)
                         Text(isLocalActive ? "Local Runner ON" : "Cloud Fallback")
                             .font(.caption2)
-                            .foregroundStyle(isLocalActive ? .green : .secondary)
+                            .foregroundStyle(isLocalActive ? Color.green : Color.secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }

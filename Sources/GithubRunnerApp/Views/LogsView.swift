@@ -176,7 +176,7 @@ struct LogsView: View {
 
             Text(entry.message)
                 .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(entry.level == .error ? .red : .primary)
+                .foregroundStyle(entry.level == .error ? Color.red : Color.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)

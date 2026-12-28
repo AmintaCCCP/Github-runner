@@ -25,7 +25,7 @@ struct MenuBarView: View {
                         .lineLimit(1)
                     Text(statusSubtitle)
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(snapshot.isGlobalSwitchEnabled ? .green : .secondary)
+                        .foregroundStyle(snapshot.isGlobalSwitchEnabled ? Color.green : Color.secondary)
                         .lineLimit(1)
                 }
 
