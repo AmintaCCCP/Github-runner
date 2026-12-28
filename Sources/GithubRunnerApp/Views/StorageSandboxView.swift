@@ -336,7 +336,7 @@ struct StorageSandboxView: View {
             DisclosureGroup(isExpanded: $showSeatbeltPreview) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("Restricts filesystem writes strictly to each job's per-run sandbox while allowing system & Xcode reads.")
+                        Text("Uses a permissive blacklist protecting ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/Desktop, ~/Documents, ~/Downloads, ~/Pictures, ~/Movies, ~/Music, and core OS directories while isolating build caches inside each per-run sandbox.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()

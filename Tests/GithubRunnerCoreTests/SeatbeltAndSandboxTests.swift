@@ -2,15 +2,17 @@ import XCTest
 @testable import GithubRunnerCore
 
 final class SeatbeltAndSandboxTests: XCTestCase {
-    func testSeatbeltProfileRestrictsWritesToSandboxAndEscapesPaths() {
+    func testSeatbeltProfileRestrictsWritesToSandboxAndEscapesPaths() throws {
         let builder = SeatbeltProfileBuilder()
-        let sandbox = URL(fileURLWithPath: "/Users/dev/Library/Application Support/GithubRunner/Sandboxes/run \"1\"")
-        let runnerDir = URL(fileURLWithPath: "/Users/dev/Library/Application Support/GithubRunner/Binaries/v2")
+        let sandbox = URL(fileURLWithPath: "/Users/dev/Library/Caches/GithubRunner/Sandboxes/run \"1\"")
+        let runnerDir = URL(fileURLWithPath: "/Users/dev/Library/Caches/GithubRunner/Binaries/v2")
+        let hostHome = URL(fileURLWithPath: "/Users/dev", isDirectory: true)
 
         let profile = builder.buildProfile(
             for: SeatbeltProfileConfiguration(
                 sandboxRoot: sandbox,
                 runnerBinaryDirectory: runnerDir,
+                hostHomeDirectory: hostHome,
                 allowNetwork: true,
                 extraReadPaths: ["/opt/custom-sdk"],
                 extraWritePaths: ["/tmp/custom-out"]
@@ -18,12 +20,52 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         )
 
         XCTAssertTrue(profile.contains("(version 1)"))
-        XCTAssertTrue(profile.contains("(deny file-write* (subpath \"/\"))"))
-        XCTAssertTrue(profile.contains("(subpath \"/System\")"))
-        XCTAssertTrue(profile.contains("(subpath \"/Applications\")"))
+        XCTAssertTrue(profile.contains("(allow default)"))
+        XCTAssertFalse(
+            profile.contains("(deny file-write* (subpath \"/\"))"),
+            "Permissive blacklist Seatbelt profile must not deny all writes under /"
+        )
+
+        let denyWriteStart = try XCTUnwrap(profile.range(of: "(deny file-write*"))
+        let denyWriteEnd = try XCTUnwrap(profile[denyWriteStart.upperBound...].range(of: "\n)\n"))
+        let denyWriteBlock = String(profile[denyWriteStart.lowerBound..<denyWriteEnd.upperBound])
+
+        let expectedDeniedPaths = [
+            "/Users/dev/.ssh",
+            "/Users/dev/.gnupg",
+            "/Users/dev/.aws",
+            "/Users/dev/.kube",
+            "/Users/dev/Desktop",
+            "/Users/dev/Documents",
+            "/Users/dev/Downloads",
+            "/Users/dev/Pictures",
+            "/Users/dev/Movies",
+            "/Users/dev/Music",
+            "/System",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/Applications"
+        ]
+        for deniedPath in expectedDeniedPaths {
+            XCTAssertTrue(
+                denyWriteBlock.contains("(subpath \"\(deniedPath)\")"),
+                "Seatbelt deny file-write* block must protect \(deniedPath)"
+            )
+        }
+
+        let allowWriteStart = try XCTUnwrap(profile.range(of: "(allow file-write*"))
+        XCTAssertLessThan(
+            denyWriteStart.lowerBound,
+            allowWriteStart.lowerBound,
+            "(allow file-write* ...) must appear after (deny file-write* ...) for last-match-wins precedence"
+        )
+        let allowWriteEnd = try XCTUnwrap(profile[allowWriteStart.upperBound...].range(of: "\n)\n"))
+        let allowWriteBlock = String(profile[allowWriteStart.lowerBound..<allowWriteEnd.upperBound])
+
+        XCTAssertTrue(allowWriteBlock.contains("run \\\"1\\\""))
+        XCTAssertTrue(allowWriteBlock.contains("(subpath \"/tmp/custom-out\")"))
         XCTAssertTrue(profile.contains("(subpath \"/opt/custom-sdk\")"))
-        XCTAssertTrue(profile.contains("(subpath \"/tmp/custom-out\")"))
-        XCTAssertTrue(profile.contains("run \\\"1\\\""))
         XCTAssertTrue(profile.contains("(allow network*)"))
     }
 
@@ -141,6 +183,12 @@ final class SeatbeltAndSandboxTests: XCTestCase {
             .appendingPathComponent("GithubRunnerSeatbeltWriteTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempBase) }
 
+        let fm = FileManager.default
+        let realHostHome = tempBase.appendingPathComponent("real-host-home", isDirectory: true)
+        let symlinkHostHome = tempBase.appendingPathComponent("symlink-host-home", isDirectory: true)
+        try fm.createDirectory(at: realHostHome, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: symlinkHostHome, withDestinationURL: realHostHome)
+
         let sandboxBuilder = SandboxEnvironmentBuilder()
         let layout = try sandboxBuilder.createSandbox(under: tempBase, runID: "run-sb-7")
         let runnerDir = tempBase.appendingPathComponent("binaries/v2", isDirectory: true)
@@ -150,21 +198,57 @@ final class SeatbeltAndSandboxTests: XCTestCase {
             for: SeatbeltProfileConfiguration(
                 sandboxRoot: layout.rootURL,
                 runnerBinaryDirectory: runnerDir,
-                allowNetwork: true
+                hostHomeDirectory: symlinkHostHome,
+                allowNetwork: true,
+                extraWritePaths: ["/tmp/extra-build-out"]
             )
         )
 
-        // Default deny-write must precede allow-write block
-        let denyRange = try XCTUnwrap(profile.range(of: "(deny file-write* (subpath \"/\"))"))
+        XCTAssertTrue(profile.contains("(allow default)"))
+        XCTAssertFalse(
+            profile.contains("(deny file-write* (subpath \"/\"))"),
+            "Permissive blacklist profile must not contain global deny file-write* on /"
+        )
+
+        // Deny block for sensitive host directories and core OS paths must precede allow-write block
+        let denyRange = try XCTUnwrap(profile.range(of: "(deny file-write*"))
+        let denyEnd = try XCTUnwrap(profile[denyRange.upperBound...].range(of: "\n)\n"))
+        let denyWriteBlock = String(profile[denyRange.lowerBound..<denyEnd.upperBound])
+
         let allowWriteRange = try XCTUnwrap(profile.range(of: "(allow file-write*"))
         XCTAssertLessThan(denyRange.lowerBound, allowWriteRange.lowerBound)
 
         let allowWriteEnd = try XCTUnwrap(profile[allowWriteRange.upperBound...].range(of: "\n)\n"))
         let allowWriteBlock = String(profile[allowWriteRange.lowerBound..<allowWriteEnd.upperBound])
+
+        // Both standardized symlink path and resolved target path must be denied for sensitive host dirs
+        let standardizedSymlinkHome = symlinkHostHome.standardizedFileURL.path
+        let resolvedRealHome = realHostHome.resolvingSymlinksInPath().standardizedFileURL.path
+        for subdirectory in SeatbeltProfileBuilder.protectedHomeSubdirectories {
+            XCTAssertTrue(
+                denyWriteBlock.contains("(subpath \"\(standardizedSymlinkHome)/\(subdirectory)\")"),
+                "Deny block must include standardized host path for \(subdirectory)"
+            )
+            XCTAssertTrue(
+                denyWriteBlock.contains("(subpath \"\(resolvedRealHome)/\(subdirectory)\")"),
+                "Deny block must include symlink-resolved host path for \(subdirectory)"
+            )
+        }
+        for systemDir in ["/System", "/usr", "/bin", "/sbin", "/Applications"] {
+            XCTAssertTrue(
+                denyWriteBlock.contains("(subpath \"\(systemDir)\")"),
+                "Deny block must protect core OS directory \(systemDir)"
+            )
+        }
+
         let escapedRoot = seatbeltBuilder.escapeSchemeString(layout.rootURL.standardizedFileURL.path)
         XCTAssertTrue(
             allowWriteBlock.contains("(subpath \"\(escapedRoot)\")"),
             "Seatbelt file-write* block must allow writes under <runRoot> (covering <runRoot>/home and <runRoot>/tmp)"
+        )
+        XCTAssertTrue(
+            allowWriteBlock.contains("(subpath \"/tmp/extra-build-out\")"),
+            "Seatbelt file-write* block must include extraWritePaths after the deny block"
         )
         XCTAssertTrue(
             layout.homeURL.standardizedFileURL.path.hasPrefix(layout.rootURL.standardizedFileURL.path + "/")
@@ -172,79 +256,18 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         XCTAssertTrue(
             layout.tmpURL.standardizedFileURL.path.hasPrefix(layout.rootURL.standardizedFileURL.path + "/")
         )
-        XCTAssertTrue(
-            allowWriteBlock.contains("(regex #\"^/private/var/folders/[^/]+/[^/]+/T(/|$)\")"),
-            "Seatbelt file-write* block must allow Darwin per-user temp dir (/private/var/folders/.../T)"
-        )
-        XCTAssertTrue(
-            allowWriteBlock.contains("(regex #\"^/private/var/folders/[^/]+/[^/]+/C(/|$)\")"),
-            "Seatbelt file-write* block must allow Darwin per-user cache dir (/private/var/folders/.../C)"
-        )
-        XCTAssertFalse(
-            allowWriteBlock.contains("xcrun_db"),
-            "Narrow xcrun_db-only regex should be replaced by full Darwin T/C rules"
-        )
-        XCTAssertTrue(
-            allowWriteBlock.contains("(subpath \"/private/tmp\")"),
-            "Seatbelt file-write* block must allow /private/tmp for build tools that ignore TMPDIR"
-        )
-        XCTAssertTrue(
-            allowWriteBlock.contains("(subpath \"/private/var/tmp\")"),
-            "Seatbelt file-write* block must allow /private/var/tmp for hdiutil and tools using /var/tmp"
-        )
-        XCTAssertTrue(
-            allowWriteBlock.contains("(regex #\"^/dev/r?disk\")"),
-            "Seatbelt file-write* block must allow /dev/disk* and /dev/rdisk* for hdiutil create / newfs_hfs"
-        )
-        XCTAssertTrue(
-            allowWriteBlock.contains("(literal \"/dev/ptmx\")"),
-            "Seatbelt file-write* block must allow /dev/ptmx for PTY allocation"
-        )
-        XCTAssertTrue(
-            allowWriteBlock.contains("(regex #\"^/dev/ttys\")"),
-            "Seatbelt file-write* block must allow /dev/ttys* for PTY devices"
-        )
-        XCTAssertTrue(
-            allowWriteBlock.contains("(subpath \"/Volumes\")"),
-            "Seatbelt file-write* block must allow /Volumes for hdiutil DMG mount customization"
-        )
+
+        // Old whitelist hole-punching rules should be removed now that (allow default) is used
+        XCTAssertFalse(allowWriteBlock.contains("/private/var/folders/"))
+        XCTAssertFalse(allowWriteBlock.contains("(subpath \"/private/tmp\")"))
+        XCTAssertFalse(allowWriteBlock.contains("(subpath \"/private/var/tmp\")"))
+        XCTAssertFalse(allowWriteBlock.contains("(regex #\"^/dev/r?disk\")"))
+        XCTAssertFalse(allowWriteBlock.contains("(subpath \"/Volumes\")"))
 
         // System and Homebrew toolchain reads must remain intact
         for readPath in ["/System", "/usr", "/Library", "/Applications", "/opt/homebrew", "/usr/local"] {
             XCTAssertTrue(profile.contains("(subpath \"\(readPath)\")"), "Missing read path \(readPath)")
         }
-
-        // Verify /Users/<user> and system/toolchain directories remain strictly write-protected
-        let userHomeProfile = seatbeltBuilder.buildProfile(
-            for: SeatbeltProfileConfiguration(
-                sandboxRoot: URL(fileURLWithPath: "/Users/dev/Library/Caches/GithubRunner/Sandboxes/run-1"),
-                runnerBinaryDirectory: URL(fileURLWithPath: "/Users/dev/Library/Caches/GithubRunner/Binaries/v2"),
-                allowNetwork: true
-            )
-        )
-        let userAllowWriteStart = try XCTUnwrap(userHomeProfile.range(of: "(allow file-write*"))
-        let userAllowWriteEnd = try XCTUnwrap(userHomeProfile[userAllowWriteStart.upperBound...].range(of: "\n)\n"))
-        let userAllowWriteSection = String(userHomeProfile[userAllowWriteStart.lowerBound..<userAllowWriteEnd.upperBound])
-
-        let protectedWritePaths = [
-            "/Users/dev",
-            "/Users",
-            "/Applications",
-            "/System",
-            "/usr",
-            "/Library",
-            "/opt/homebrew"
-        ]
-        for protectedPath in protectedWritePaths {
-            XCTAssertFalse(
-                userAllowWriteSection.contains("(subpath \"\(protectedPath)\")"),
-                "Seatbelt file-write* must keep \(protectedPath) write-protected"
-            )
-        }
-        XCTAssertTrue(
-            userAllowWriteSection.contains("(subpath \"/Users/dev/Library/Caches/GithubRunner/Sandboxes/run-1\")"),
-            "Seatbelt file-write* must allow only the per-run sandbox under /Users/dev"
-        )
     }
 
     func testSandboxEnvironmentAndSeatbeltHandlePathsWithSpacesSafely() throws {
@@ -488,6 +511,7 @@ final class SeatbeltAndSandboxTests: XCTestCase {
             for: SeatbeltProfileConfiguration(
                 sandboxRoot: layout.rootURL,
                 runnerBinaryDirectory: runnerDir,
+                hostHomeDirectory: URL(fileURLWithPath: originalHome, isDirectory: true),
                 allowNetwork: true
             ),
             to: layout.seatbeltProfileURL
@@ -787,34 +811,49 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         let homeEnvFile = fixture.layout.homeURL.appendingPathComponent("allowed-home-env.txt")
         XCTAssertEqual(try String(contentsOf: homeEnvFile, encoding: .utf8), "home-env-ok\n")
 
-        // 4b. Attempting to write outside the sandbox into the real host user's $HOME must be denied
-        let denyProbeURL = URL(fileURLWithPath: fixture.originalHome)
-            .appendingPathComponent(".github-runner-seatbelt-deny-probe-\(UUID().uuidString)")
-        defer { try? fm.removeItem(at: denyProbeURL) }
+        // 4b. Attempting to write into protected sensitive host directories (Desktop, .ssh) must be denied by Seatbelt
+        let hostHomeURL = URL(fileURLWithPath: fixture.originalHome, isDirectory: true)
+        let protectedTargets: [(label: String, dir: URL, probe: URL)] = [
+            (
+                "Desktop",
+                hostHomeURL.appendingPathComponent("Desktop", isDirectory: true),
+                hostHomeURL.appendingPathComponent("Desktop/.github-runner-seatbelt-deny-probe-\(UUID().uuidString)")
+            ),
+            (
+                ".ssh",
+                hostHomeURL.appendingPathComponent(".ssh", isDirectory: true),
+                hostHomeURL.appendingPathComponent(".ssh/.github-runner-seatbelt-deny-probe-\(UUID().uuidString)")
+            )
+        ]
 
-        XCTAssertFalse(
-            denyProbeURL.standardizedFileURL.path.hasPrefix(fixture.layout.rootURL.standardizedFileURL.path + "/"),
-            "Deny probe path must be outside sandboxRoot"
-        )
+        for target in protectedTargets {
+            defer { try? fm.removeItem(at: target.probe) }
 
-        let denyResult = try await fixture.runInSandbox(
-            "/bin/sh",
-            arguments: [
-                "-c",
-                "printf 'should-be-denied\\n' > \"$1\"",
-                "--",
-                denyProbeURL.path
-            ]
-        )
-        XCTAssertNotEqual(
-            denyResult.exitCode,
-            0,
-            "Expected write to host $HOME (\(denyProbeURL.path)) to be denied by sandbox-exec, but it succeeded (stdout: \(denyResult.stdout), stderr: \(denyResult.stderr))"
-        )
-        XCTAssertFalse(
-            fm.fileExists(atPath: denyProbeURL.path),
-            "Expected deny probe file \(denyProbeURL.path) not to be created outside sandbox"
-        )
+            XCTAssertFalse(
+                target.probe.standardizedFileURL.path.hasPrefix(fixture.layout.rootURL.standardizedFileURL.path + "/"),
+                "Deny probe path for \(target.label) must be outside sandboxRoot"
+            )
+
+            let denyResult = try await fixture.runInSandbox(
+                "/bin/sh",
+                arguments: [
+                    "-c",
+                    "mkdir -p \"$1\" && printf 'should-be-denied\\n' > \"$2\"",
+                    "--",
+                    target.dir.path,
+                    target.probe.path
+                ]
+            )
+            XCTAssertNotEqual(
+                denyResult.exitCode,
+                0,
+                "Expected write to protected host directory \(target.label) (\(target.probe.path)) to be denied by sandbox-exec, but it succeeded (stdout: \(denyResult.stdout), stderr: \(denyResult.stderr))"
+            )
+            XCTAssertFalse(
+                fm.fileExists(atPath: target.probe.path),
+                "Expected deny probe file \(target.probe.path) not to be created in protected host directory \(target.label)"
+            )
+        }
     }
 
     func testRealSandboxExecAllowsOsascriptAndProbesFinderAutomation() async throws {

@@ -18,7 +18,7 @@ A native macOS (SwiftUI + AppKit, macOS 14+) application that lets you run macOS
 - **Sandboxed Execution & Disk Space Cleanup**
   - Isolated per-run ephemeral sandbox directories under `~/Library/Caches/GithubRunner/Sandboxes/<run-id>` (space-free path for full compatibility with `actions/runner` and Unix build tools).
   - Isolates `TMPDIR`, `SWIFTPM_CACHE_PATH`, `XDG_CACHE_HOME`, `CLANG_MODULE_CACHE_PATH`, and `DERIVED_DATA_PATH` inside each sandbox.
-  - Wraps runner execution with macOS Seatbelt (`sandbox-exec -f profile.sb`) allowing system/Xcode/toolchain reads while restricting writes to the per-run sandbox (with automatic fallback if restricted).
+  - Wraps runner execution with macOS Seatbelt (`sandbox-exec -f profile.sb`) using a permissive blacklist model that protects sensitive personal/credential directories (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Movies`, `~/Music`) and core OS directories (`/System`, `/usr`, `/bin`, `/sbin`, `/Applications`) while allowing macOS build/packaging tools to work out of the box and isolating build caches inside the per-run sandbox (with automatic fallback if restricted).
   - Automatic post-job cleanup (on by default) plus a **Storage & Sandbox** view with disk space breakdown and one-click safe cleanup that never disturbs active jobs.
 - **Native macOS UI**
   - `NavigationSplitView` main window, `MenuBarExtra` popover for quick ON/OFF toggling and cleanup, and native `Settings` window.

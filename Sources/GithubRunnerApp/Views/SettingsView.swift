@@ -19,7 +19,7 @@ struct SettingsView: View {
 
             Section {
                 Toggle("Wrap builds with macOS Seatbelt (`sandbox-exec`)", isOn: $appState.settings.useSandboxExec)
-                    .help("Restricts filesystem writes strictly to each job's per-run sandbox directory while allowing system and Xcode reads.")
+                    .help("Uses a permissive blacklist protecting ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/Desktop, ~/Documents, ~/Downloads, ~/Pictures, ~/Movies, ~/Music, and core OS directories while isolating build caches inside each per-run sandbox.")
 
                 Toggle("Auto-clean ephemeral sandbox after each job", isOn: $appState.settings.autoCleanupAfterJob)
                     .help("Automatically deletes the per-run work, tmp, SwiftPM cache, Clang cache, and DerivedData directories when a job completes.")
