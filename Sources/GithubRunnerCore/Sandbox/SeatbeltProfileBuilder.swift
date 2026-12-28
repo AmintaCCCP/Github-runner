@@ -83,8 +83,14 @@ public struct SeatbeltProfileBuilder: Sendable {
         lines.append("  (literal \"/dev/tty\")")
         lines.append("  (literal \"/dev/dtracehelper\")")
         lines.append("  (subpath \"/dev/fd\")")
-        lines.append("  ;; Apple's xcrun shim uses confstr(_CS_DARWIN_USER_TEMP_DIR) regardless of TMPDIR")
-        lines.append("  (regex #\"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db\")")
+        lines.append("  ;; Darwin per-user temp & cache dirs (confstr _CS_DARWIN_USER_TEMP_DIR / _CS_DARWIN_USER_CACHE_DIR)")
+        lines.append("  ;; Used by mktemp, xcrun, clang, codesign, hdiutil, rustup, and Runner.Worker regardless of TMPDIR")
+        lines.append("  (regex #\"^/private/var/folders/[^/]+/[^/]+/T(/|$)\")")
+        lines.append("  (regex #\"^/private/var/folders/[^/]+/[^/]+/C(/|$)\")")
+        lines.append("  ;; Shared ephemeral temp dir used by tools that hardcode /tmp instead of TMPDIR")
+        lines.append("  (subpath \"/private/tmp\")")
+        lines.append("  ;; Mounted DMG volume customization for hdiutil / tauri-bundler (Seatbelt resolves boot-volume symlinks to /)")
+        lines.append("  (subpath \"/Volumes\")")
 
         for extraWrite in config.extraWritePaths where !extraWrite.isEmpty {
             lines.append("  (subpath \"\(escapeSchemeString(extraWrite))\")")

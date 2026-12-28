@@ -172,14 +172,62 @@ final class SeatbeltAndSandboxTests: XCTestCase {
             layout.tmpURL.standardizedFileURL.path.hasPrefix(layout.rootURL.standardizedFileURL.path + "/")
         )
         XCTAssertTrue(
+            allowWriteBlock.contains("(regex #\"^/private/var/folders/[^/]+/[^/]+/T(/|$)\")"),
+            "Seatbelt file-write* block must allow Darwin per-user temp dir (/private/var/folders/.../T)"
+        )
+        XCTAssertTrue(
+            allowWriteBlock.contains("(regex #\"^/private/var/folders/[^/]+/[^/]+/C(/|$)\")"),
+            "Seatbelt file-write* block must allow Darwin per-user cache dir (/private/var/folders/.../C)"
+        )
+        XCTAssertFalse(
             allowWriteBlock.contains("xcrun_db"),
-            "Seatbelt file-write* block must allow Apple xcrun_db cache files"
+            "Narrow xcrun_db-only regex should be replaced by full Darwin T/C rules"
+        )
+        XCTAssertTrue(
+            allowWriteBlock.contains("(subpath \"/private/tmp\")"),
+            "Seatbelt file-write* block must allow /private/tmp for build tools that ignore TMPDIR"
+        )
+        XCTAssertTrue(
+            allowWriteBlock.contains("(subpath \"/Volumes\")"),
+            "Seatbelt file-write* block must allow /Volumes for hdiutil DMG mount customization"
         )
 
         // System and Homebrew toolchain reads must remain intact
         for readPath in ["/System", "/usr", "/Library", "/Applications", "/opt/homebrew", "/usr/local"] {
             XCTAssertTrue(profile.contains("(subpath \"\(readPath)\")"), "Missing read path \(readPath)")
         }
+
+        // Verify /Users/<user> and system/toolchain directories remain strictly write-protected
+        let userHomeProfile = seatbeltBuilder.buildProfile(
+            for: SeatbeltProfileConfiguration(
+                sandboxRoot: URL(fileURLWithPath: "/Users/dev/Library/Caches/GithubRunner/Sandboxes/run-1"),
+                runnerBinaryDirectory: URL(fileURLWithPath: "/Users/dev/Library/Caches/GithubRunner/Binaries/v2"),
+                allowNetwork: true
+            )
+        )
+        let userAllowWriteStart = try XCTUnwrap(userHomeProfile.range(of: "(allow file-write*"))
+        let userAllowWriteEnd = try XCTUnwrap(userHomeProfile[userAllowWriteStart.upperBound...].range(of: "\n)\n"))
+        let userAllowWriteSection = String(userHomeProfile[userAllowWriteStart.lowerBound..<userAllowWriteEnd.upperBound])
+
+        let protectedWritePaths = [
+            "/Users/dev",
+            "/Users",
+            "/Applications",
+            "/System",
+            "/usr",
+            "/Library",
+            "/opt/homebrew"
+        ]
+        for protectedPath in protectedWritePaths {
+            XCTAssertFalse(
+                userAllowWriteSection.contains("(subpath \"\(protectedPath)\")"),
+                "Seatbelt file-write* must keep \(protectedPath) write-protected"
+            )
+        }
+        XCTAssertTrue(
+            userAllowWriteSection.contains("(subpath \"/Users/dev/Library/Caches/GithubRunner/Sandboxes/run-1\")"),
+            "Seatbelt file-write* must allow only the per-run sandbox under /Users/dev"
+        )
     }
 
     func testSandboxEnvironmentAndSeatbeltHandlePathsWithSpacesSafely() throws {
