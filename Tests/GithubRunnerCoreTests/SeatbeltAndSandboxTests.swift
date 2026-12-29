@@ -169,13 +169,211 @@ final class SeatbeltAndSandboxTests: XCTestCase {
             )
         }
 
-        // Verify PATH puts sandbox tool bins first while preserving existing PATH and user ~/.cargo/bin
+        // Verify PATH puts sandbox shims and tool bins first while preserving existing PATH and user ~/.cargo/bin
         let pathEntries = (env["PATH"] ?? "").split(separator: ":").map(String.init)
-        XCTAssertEqual(pathEntries.first, layout.pnpmHomeURL.path)
+        XCTAssertEqual(pathEntries.first, layout.binURL.path)
+        XCTAssertTrue(pathEntries.contains(layout.pnpmHomeURL.path))
         XCTAssertTrue(pathEntries.contains(layout.cargoHomeURL.appendingPathComponent("bin").path))
         XCTAssertTrue(pathEntries.contains("/usr/bin"))
         XCTAssertTrue(pathEntries.contains("/bin"))
         XCTAssertTrue(pathEntries.contains(fakeRealCargoBin.path))
+        let binIndex = try XCTUnwrap(pathEntries.firstIndex(of: layout.binURL.path))
+        let usrBinIndex = try XCTUnwrap(pathEntries.firstIndex(of: "/usr/bin"))
+        XCTAssertLessThan(binIndex, usrBinIndex, "Expected sandbox bin directory to precede /usr/bin on PATH")
+
+        let hdiutilShimURL = layout.binURL.appendingPathComponent("hdiutil")
+        XCTAssertTrue(fm.fileExists(atPath: hdiutilShimURL.path), "Expected hdiutil shim to exist at \(hdiutilShimURL.path)")
+        XCTAssertTrue(fm.isExecutableFile(atPath: hdiutilShimURL.path), "Expected hdiutil shim to be executable")
+    }
+
+    func testHdiutilShimBehaviorAcrossPassThroughRetryForceAndNonBusyErrors() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerHdiutilShimTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let fm = FileManager.default
+        let sandboxesBase = tempBase.appendingPathComponent("sandboxes", isDirectory: true)
+        let sandboxBuilder = SandboxEnvironmentBuilder()
+        let layout = try sandboxBuilder.createSandbox(under: sandboxesBase, runID: "run-hdiutil-shim")
+        let shimURL = layout.binURL.appendingPathComponent("hdiutil")
+        XCTAssertTrue(fm.fileExists(atPath: shimURL.path))
+        XCTAssertTrue(fm.isExecutableFile(atPath: shimURL.path))
+
+        let baseEnv = sandboxBuilder.buildEnvironment(
+            for: layout,
+            baseEnvironment: ["PATH": "/usr/bin:/bin", "HOME": tempBase.path]
+        )
+        let pathEntries = (baseEnv["PATH"] ?? "").split(separator: ":").map(String.init)
+        XCTAssertEqual(pathEntries.first, layout.binURL.path)
+        let usrBinIndex = try XCTUnwrap(pathEntries.firstIndex(of: "/usr/bin"))
+        XCTAssertLessThan(0, usrBinIndex)
+
+        let fakeHdiutilURL = tempBase.appendingPathComponent("fake-hdiutil.sh")
+        let fakeScript = """
+        #!/bin/sh
+        count_file="$FAKE_COUNT_FILE"
+        log_file="$FAKE_LOG_FILE"
+        count=0
+        if [ -f "$count_file" ]; then
+          count="$(cat "$count_file")"
+        fi
+        count=$((count + 1))
+        printf '%s\\n' "$count" > "$count_file"
+        printf 'CALL %s:' "$count" >> "$log_file"
+        for a in "$@"; do
+          printf ' [%s]' "$a" >> "$log_file"
+        done
+        printf '\\n' >> "$log_file"
+
+        has_force=0
+        for a in "$@"; do
+          if [ "$a" = "-force" ]; then
+            has_force=1
+          fi
+        done
+
+        case "$FAKE_MODE" in
+          passthrough)
+            printf 'passthrough-stdout\\n'
+            printf 'passthrough-stderr\\n' >&2
+            exit 0
+            ;;
+          detach-ok)
+            printf '"disk5" ejected.\\n'
+            exit 0
+            ;;
+          detach-busy-once)
+            if [ "$count" -eq 1 ]; then
+              printf 'hdiutil: couldn'\\''t unmount "disk5" - Resource busy\\n' >&2
+              exit 16
+            fi
+            printf '"disk5" ejected.\\n'
+            exit 0
+            ;;
+          detach-busy-twice-then-force)
+            if [ "$has_force" -eq 1 ]; then
+              printf '"disk5" force ejected.\\n'
+              exit 0
+            fi
+            printf 'hdiutil: couldn'\\''t unmount "disk5" - Resource busy\\n' >&2
+            exit 16
+            ;;
+          detach-non-busy-error)
+            printf 'hdiutil: detach failed - No such file or directory\\n' >&2
+            exit 1
+            ;;
+          detach-already-forced-busy)
+            printf 'hdiutil: couldn'\\''t unmount "disk5" - Resource busy\\n' >&2
+            exit 16
+            ;;
+          *)
+            printf 'unexpected mode\\n' >&2
+            exit 99
+            ;;
+        esac
+        """
+        try Data((fakeScript + "\n").utf8).write(to: fakeHdiutilURL, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeHdiutilURL.path)
+
+        let runner = FoundationProcessRunner()
+
+        func runShimScenario(
+            name: String,
+            mode: String,
+            arguments: [String]
+        ) async throws -> (result: ProcessExecutionResult, calls: [String]) {
+            let scenarioDir = tempBase.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: scenarioDir, withIntermediateDirectories: true)
+            let countFile = scenarioDir.appendingPathComponent("count.txt")
+            let logFile = scenarioDir.appendingPathComponent("calls.log")
+
+            var env = baseEnv
+            env["GITHUB_RUNNER_REAL_HDIUTIL"] = fakeHdiutilURL.path
+            env["FAKE_MODE"] = mode
+            env["FAKE_COUNT_FILE"] = countFile.path
+            env["FAKE_LOG_FILE"] = logFile.path
+
+            let result = try await runner.run(
+                executablePath: shimURL.path,
+                arguments: arguments,
+                workingDirectory: layout.workURL,
+                environment: env
+            )
+            let logText = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
+            let calls = logText
+                .split(whereSeparator: \.isNewline)
+                .map(String.init)
+            return (result, calls)
+        }
+
+        // 1. Non-detach subcommands pass through directly
+        let passthrough = try await runShimScenario(
+            name: "passthrough",
+            mode: "passthrough",
+            arguments: ["create", "-volname", "Papr App", "out.dmg"]
+        )
+        XCTAssertEqual(passthrough.result.exitCode, 0)
+        XCTAssertEqual(passthrough.result.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "passthrough-stdout")
+        XCTAssertEqual(passthrough.result.stderr.trimmingCharacters(in: .whitespacesAndNewlines), "passthrough-stderr")
+        XCTAssertEqual(passthrough.calls, ["CALL 1: [create] [-volname] [Papr App] [out.dmg]"])
+
+        // 2. detach returning 0 exits immediately without retrying or adding -force
+        let detachOK = try await runShimScenario(
+            name: "detach-ok",
+            mode: "detach-ok",
+            arguments: ["detach", "/Volumes/Papr"]
+        )
+        XCTAssertEqual(detachOK.result.exitCode, 0)
+        XCTAssertTrue(detachOK.result.stdout.contains("ejected"))
+        XCTAssertEqual(detachOK.calls, ["CALL 1: [detach] [/Volumes/Papr]"])
+
+        // 3. detach failing once with Resource busy (exit 16) retries and succeeds without -force
+        let busyOnce = try await runShimScenario(
+            name: "detach-busy-once",
+            mode: "detach-busy-once",
+            arguments: ["detach", "/Volumes/Papr"]
+        )
+        XCTAssertEqual(busyOnce.result.exitCode, 0)
+        XCTAssertTrue(busyOnce.result.stdout.contains("ejected"))
+        XCTAssertTrue(busyOnce.result.stderr.contains("Resource busy"))
+        XCTAssertEqual(busyOnce.calls, [
+            "CALL 1: [detach] [/Volumes/Papr]",
+            "CALL 2: [detach] [/Volumes/Papr]"
+        ])
+
+        // 4. detach failing twice with Resource busy (exit 16) falls back to -force and succeeds
+        let busyTwice = try await runShimScenario(
+            name: "detach-busy-twice",
+            mode: "detach-busy-twice-then-force",
+            arguments: ["detach", "/Volumes/Papr"]
+        )
+        XCTAssertEqual(busyTwice.result.exitCode, 0)
+        XCTAssertTrue(busyTwice.result.stdout.contains("force ejected"))
+        XCTAssertTrue(busyTwice.result.stderr.contains("Resource busy"))
+        XCTAssertEqual(busyTwice.calls, [
+            "CALL 1: [detach] [/Volumes/Papr]",
+            "CALL 2: [detach] [/Volumes/Papr]",
+            "CALL 3: [detach] [/Volumes/Papr] [-force]"
+        ])
+
+        // 5. detach failing with a non-busy error does not retry or add -force
+        let nonBusy = try await runShimScenario(
+            name: "detach-non-busy",
+            mode: "detach-non-busy-error",
+            arguments: ["detach", "/Volumes/Missing"]
+        )
+        XCTAssertEqual(nonBusy.result.exitCode, 1)
+        XCTAssertTrue(nonBusy.result.stderr.contains("No such file"))
+        XCTAssertEqual(nonBusy.calls, ["CALL 1: [detach] [/Volumes/Missing]"])
+
+        // 6. detach already containing -force does not retry
+        let alreadyForced = try await runShimScenario(
+            name: "detach-already-forced",
+            mode: "detach-already-forced-busy",
+            arguments: ["detach", "/Volumes/Papr", "-force"]
+        )
+        XCTAssertEqual(alreadyForced.result.exitCode, 16)
+        XCTAssertEqual(alreadyForced.calls, ["CALL 1: [detach] [/Volumes/Papr] [-force]"])
     }
 
     func testSeatbeltProfileAllowsWriteUnderPerRunSandboxCoveringHomeAndTmp() throws {
@@ -915,6 +1113,128 @@ final class SeatbeltAndSandboxTests: XCTestCase {
                 )
             }
         }
+    }
+
+    func testRealMacOSHdiutilShimWorksEndToEndViaPath() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerHdiutilShimMacOS-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let fm = FileManager.default
+        let sandboxesBase = tempBase.appendingPathComponent("sandboxes", isDirectory: true)
+        let sandboxBuilder = SandboxEnvironmentBuilder()
+        let layout = try sandboxBuilder.createSandbox(under: sandboxesBase, runID: "macos-hdiutil-shim")
+        let env = sandboxBuilder.buildEnvironment(for: layout)
+        let runner = FoundationProcessRunner()
+
+        // 1. Confirm `hdiutil` on PATH resolves to the sandbox shim
+        let whichResult = try await runner.run(
+            executablePath: "/bin/sh",
+            arguments: ["-ec", "command -v hdiutil"],
+            workingDirectory: layout.workURL,
+            environment: env
+        )
+        XCTAssertEqual(whichResult.exitCode, 0, "command -v hdiutil failed: \(whichResult.stderr)")
+        XCTAssertEqual(
+            whichResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+            layout.binURL.appendingPathComponent("hdiutil").path
+        )
+
+        // 2. Verify non-detach pass-through with real `hdiutil info`
+        let infoResult = try await runner.run(
+            executablePath: "/bin/sh",
+            arguments: ["-ec", "hdiutil info"],
+            workingDirectory: layout.workURL,
+            environment: env
+        )
+        XCTAssertEqual(
+            infoResult.exitCode,
+            0,
+            "hdiutil info via shim failed (stdout: \(infoResult.stdout), stderr: \(infoResult.stderr))"
+        )
+
+        // 3. Real UDRW create -> attach -> detach via the shim on PATH
+        let srcDir = layout.workURL.appendingPathComponent("shim-dmg-src", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try Data("hello from hdiutil shim test\n".utf8)
+            .write(to: srcDir.appendingPathComponent("hello.txt"))
+
+        let rwDMG = layout.tmpURL.appendingPathComponent("shim-test-rw.dmg")
+        let volumeName = "ShimSmoke-\(String(UUID().uuidString.prefix(8)))"
+
+        var mountedVolumePath: String?
+        var detached = false
+        defer {
+            if !detached, let mountPoint = mountedVolumePath {
+                detachDiskImageIfNeeded(mountPoint: mountPoint)
+            }
+        }
+
+        let createResult = try await runner.run(
+            executablePath: "/bin/sh",
+            arguments: [
+                "-ec",
+                "hdiutil create -volname \"$1\" -srcfolder \"$2\" -ov -format UDRW \"$3\"",
+                "--",
+                volumeName,
+                srcDir.path,
+                rwDMG.path
+            ],
+            workingDirectory: layout.workURL,
+            environment: env
+        )
+        XCTAssertEqual(
+            createResult.exitCode,
+            0,
+            "hdiutil create via shim failed (stdout: \(createResult.stdout), stderr: \(createResult.stderr))"
+        )
+
+        let attachResult = try await runner.run(
+            executablePath: "/bin/sh",
+            arguments: [
+                "-ec",
+                "hdiutil attach -readwrite -noverify -noautoopen \"$1\"",
+                "--",
+                rwDMG.path
+            ],
+            workingDirectory: layout.workURL,
+            environment: env
+        )
+        XCTAssertEqual(
+            attachResult.exitCode,
+            0,
+            "hdiutil attach via shim failed (stdout: \(attachResult.stdout), stderr: \(attachResult.stderr))"
+        )
+
+        let mountPoint = try XCTUnwrap(
+            attachResult.stdout
+                .split(whereSeparator: \.isNewline)
+                .compactMap { line -> String? in
+                    guard let range = line.range(of: "/Volumes/") else { return nil }
+                    return String(line[range.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                .last,
+            "Failed to parse /Volumes/... mount point from hdiutil attach output: \(attachResult.stdout)"
+        )
+        mountedVolumePath = mountPoint
+
+        let detachResult = try await runner.run(
+            executablePath: "/bin/sh",
+            arguments: [
+                "-ec",
+                "hdiutil detach \"$1\"",
+                "--",
+                mountPoint
+            ],
+            workingDirectory: layout.workURL,
+            environment: env
+        )
+        XCTAssertEqual(
+            detachResult.exitCode,
+            0,
+            "hdiutil detach via shim failed (stdout: \(detachResult.stdout), stderr: \(detachResult.stderr))"
+        )
+        detached = detachResult.isSuccess
     }
     #endif
 }

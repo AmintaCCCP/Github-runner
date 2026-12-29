@@ -3,6 +3,7 @@ import Foundation
 public struct SandboxLayout: Equatable, Sendable {
     public let runID: String
     public let rootURL: URL
+    public let binURL: URL
     public let homeURL: URL
     public let workURL: URL
     public let tmpURL: URL
@@ -23,6 +24,7 @@ public struct SandboxLayout: Equatable, Sendable {
     public init(rootURL: URL, runID: String) {
         self.runID = runID
         self.rootURL = rootURL
+        self.binURL = rootURL.appendingPathComponent("bin", isDirectory: true)
         self.homeURL = rootURL.appendingPathComponent("home", isDirectory: true)
         self.workURL = rootURL.appendingPathComponent("work", isDirectory: true)
         self.tmpURL = rootURL.appendingPathComponent("tmp", isDirectory: true)
@@ -45,6 +47,7 @@ public struct SandboxLayout: Equatable, Sendable {
     public var allDirectories: [URL] {
         [
             rootURL,
+            binURL,
             homeURL,
             workURL,
             tmpURL,
@@ -68,6 +71,77 @@ public struct SandboxLayout: Equatable, Sendable {
 public struct SandboxEnvironmentBuilder: Sendable {
     public init() {}
 
+    static let hdiutilShimScript = """
+    #!/bin/sh
+    REAL_HDIUTIL="${GITHUB_RUNNER_REAL_HDIUTIL:-/usr/bin/hdiutil}"
+
+    if [ "${1:-}" != "detach" ]; then
+      exec "$REAL_HDIUTIL" "$@"
+    fi
+
+    tmp_base="${TMPDIR:-/tmp}"
+    tmp_base="${tmp_base%/}"
+    err_file="$(mktemp "${tmp_base}/hdiutil-detach.XXXXXX" 2>/dev/null)" || err_file=""
+    if [ -n "$err_file" ]; then
+      trap 'rm -f "$err_file"' EXIT HUP INT TERM
+    fi
+
+    run_detach() {
+      if [ -n "$err_file" ]; then
+        "$REAL_HDIUTIL" "$@" 2>"$err_file"
+        rc=$?
+        cat "$err_file" >&2
+      else
+        "$REAL_HDIUTIL" "$@"
+        rc=$?
+      fi
+      return "$rc"
+    }
+
+    is_resource_busy() {
+      if [ "$1" -eq 16 ]; then
+        return 0
+      fi
+      if [ -n "$err_file" ] && grep -qi "Resource busy" "$err_file"; then
+        return 0
+      fi
+      return 1
+    }
+
+    run_detach "$@"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      exit 0
+    fi
+
+    for arg in "$@"; do
+      if [ "$arg" = "-force" ]; then
+        exit "$rc"
+      fi
+    done
+
+    if ! is_resource_busy "$rc"; then
+      exit "$rc"
+    fi
+
+    sleep 1
+    run_detach "$@"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      exit 0
+    fi
+
+    if ! is_resource_busy "$rc"; then
+      exit "$rc"
+    fi
+
+    sleep 1
+    if [ -n "$err_file" ]; then
+      rm -f "$err_file"
+    fi
+    exec "$REAL_HDIUTIL" "$@" -force
+    """
+
     public func createSandbox(under sandboxesBaseURL: URL, runID: String) throws -> SandboxLayout {
         let rootURL = sandboxesBaseURL.appendingPathComponent(runID, isDirectory: true)
         let layout = SandboxLayout(rootURL: rootURL, runID: runID)
@@ -75,6 +149,9 @@ public struct SandboxEnvironmentBuilder: Sendable {
         for directory in layout.allDirectories {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         }
+        let hdiutilShimURL = layout.binURL.appendingPathComponent("hdiutil", isDirectory: false)
+        try Data((Self.hdiutilShimScript + "\n").utf8).write(to: hdiutilShimURL, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hdiutilShimURL.path)
         return layout
     }
 
@@ -145,6 +222,7 @@ public struct SandboxEnvironmentBuilder: Sendable {
             ordered.append(entry)
         }
 
+        appendIfNeeded(layout.binURL.path)
         appendIfNeeded(layout.pnpmHomeURL.path)
         appendIfNeeded(layout.cargoHomeURL.appendingPathComponent("bin", isDirectory: true).path)
 
