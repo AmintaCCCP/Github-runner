@@ -74,6 +74,7 @@ public struct ActiveRunnerSession: Identifiable, Equatable, Sendable {
     public var currentJobName: String?
     public var usingSandboxExec: Bool
     public var lastMessage: String?
+    public var isDraining: Bool
 
     public init(
         id: String,
@@ -84,7 +85,8 @@ public struct ActiveRunnerSession: Identifiable, Equatable, Sendable {
         state: RunnerSessionState = .preparing,
         currentJobName: String? = nil,
         usingSandboxExec: Bool = false,
-        lastMessage: String? = nil
+        lastMessage: String? = nil,
+        isDraining: Bool = false
     ) {
         self.id = id
         self.repositoryFullName = repositoryFullName
@@ -95,6 +97,142 @@ public struct ActiveRunnerSession: Identifiable, Equatable, Sendable {
         self.currentJobName = currentJobName
         self.usingSandboxExec = usingSandboxExec
         self.lastMessage = lastMessage
+        self.isDraining = isDraining
+    }
+}
+
+public enum RepositoryLifecycleState: String, Codable, Equatable, Sendable {
+    case active
+    case queued
+    case backingOff
+    case draining
+    case paused
+    case stopped
+}
+
+public enum RepositoryFailureKind: String, Codable, Equatable, Sendable {
+    case none
+    case authExpired
+    case repositoryPermissionOrNotFound
+    case rateLimited
+    case diskSpaceLow
+    case transient
+}
+
+public struct RepositoryHealthStatus: Identifiable, Codable, Equatable, Sendable {
+    public var id: String { repositoryFullName }
+    public let repositoryFullName: String
+    public var lifecycleState: RepositoryLifecycleState
+    public var consecutiveFailures: Int
+    public var lastFailureKind: RepositoryFailureKind
+    public var lastErrorMessage: String?
+    public var nextRetryAt: Date?
+    public var updatedAt: Date
+
+    public init(
+        repositoryFullName: String,
+        lifecycleState: RepositoryLifecycleState = .stopped,
+        consecutiveFailures: Int = 0,
+        lastFailureKind: RepositoryFailureKind = .none,
+        lastErrorMessage: String? = nil,
+        nextRetryAt: Date? = nil,
+        updatedAt: Date = Date()
+    ) {
+        self.repositoryFullName = repositoryFullName
+        self.lifecycleState = lifecycleState
+        self.consecutiveFailures = consecutiveFailures
+        self.lastFailureKind = lastFailureKind
+        self.lastErrorMessage = lastErrorMessage
+        self.nextRetryAt = nextRetryAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public enum CompletedJobStatus: String, Codable, Equatable, Sendable {
+    case succeeded
+    case failed
+    case cancelled
+}
+
+public struct CompletedJobRecord: Identifiable, Codable, Equatable, Sendable {
+    public var id: String { runID }
+    public let runID: String
+    public let repositoryFullName: String
+    public let runnerName: String
+    public let jobName: String?
+    public let status: CompletedJobStatus
+    public let startedAt: Date
+    public let finishedAt: Date
+    public let durationSeconds: TimeInterval
+    public let exitCode: Int32?
+    public let logFileName: String?
+    public let actionsURL: URL?
+    public let errorMessage: String?
+
+    public init(
+        runID: String,
+        repositoryFullName: String,
+        runnerName: String,
+        jobName: String? = nil,
+        status: CompletedJobStatus,
+        startedAt: Date,
+        finishedAt: Date = Date(),
+        durationSeconds: TimeInterval? = nil,
+        exitCode: Int32? = nil,
+        logFileName: String? = nil,
+        actionsURL: URL? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.runID = runID
+        self.repositoryFullName = repositoryFullName
+        self.runnerName = runnerName
+        self.jobName = jobName
+        self.status = status
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.durationSeconds = durationSeconds ?? max(0, finishedAt.timeIntervalSince(startedAt))
+        self.exitCode = exitCode
+        self.logFileName = logFileName
+        self.actionsURL = actionsURL
+        self.errorMessage = errorMessage
+    }
+}
+
+public struct RunnerRunManifestEntry: Codable, Equatable, Sendable {
+    public let runID: String
+    public let repositoryFullName: String
+    public let runnerName: String
+    public let processGroupID: Int32?
+    public let startedAt: Date
+
+    public init(
+        runID: String,
+        repositoryFullName: String,
+        runnerName: String,
+        processGroupID: Int32? = nil,
+        startedAt: Date = Date()
+    ) {
+        self.runID = runID
+        self.repositoryFullName = repositoryFullName
+        self.runnerName = runnerName
+        self.processGroupID = processGroupID
+        self.startedAt = startedAt
+    }
+}
+
+public struct RunnerRunManifest: Codable, Equatable, Sendable {
+    public var enabledRepositories: [String]
+    public var activeEntries: [RunnerRunManifestEntry]
+    public var updatedAt: Date
+
+    public init(
+        enabledRepositories: [String] = [],
+        activeEntries: [RunnerRunManifestEntry] = [],
+        updatedAt: Date = Date()
+    ) {
+        self.enabledRepositories = enabledRepositories
+        self.activeEntries = activeEntries
+        self.updatedAt = updatedAt
     }
 }
 
@@ -111,19 +249,22 @@ public struct RunnerLogEntry: Identifiable, Equatable, Sendable {
     public let level: LogLevel
     public let source: String
     public let message: String
+    public let runID: String?
 
     public init(
         id: UUID = UUID(),
         timestamp: Date = Date(),
         level: LogLevel,
         source: String,
-        message: String
+        message: String,
+        runID: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
         self.level = level
         self.source = source
         self.message = message
+        self.runID = runID
     }
 }
 
@@ -134,10 +275,24 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var extraReadPaths: [String]
     public var extraWritePaths: [String]
     public var sandboxExecDefaultMigrated: Bool
+    public var maxConcurrentRunners: Int
+    public var enabledRepoIDs: Set<Int>?
+    public var gracefulDrainByDefault: Bool
+    public var terminationGracePeriodSeconds: Int
+    public var minFreeDiskSpaceGB: Double
+    public var maxStorageBudgetGB: Double
+    public var sandboxRetentionDays: Int
+    public var retainedBinaryVersions: Int
 
     public static let defaultRunnerLabel = "local-mac-runner"
     public static let actionsVariableName = "LOCAL_RUNNER_ENABLED"
     public static let userDefaultsKey = "com.amintacccp.github-runner.settings"
+    public static let defaultMaxConcurrentRunners = 2
+    public static let defaultTerminationGracePeriodSeconds = 5
+    public static let defaultMinFreeDiskSpaceGB = 5.0
+    public static let defaultMaxStorageBudgetGB = 20.0
+    public static let defaultSandboxRetentionDays = 7
+    public static let defaultRetainedBinaryVersions = 2
 
     public init(
         runnerLabel: String = AppSettings.defaultRunnerLabel,
@@ -145,7 +300,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
         autoCleanupAfterJob: Bool = true,
         extraReadPaths: [String] = [],
         extraWritePaths: [String] = [],
-        sandboxExecDefaultMigrated: Bool = true
+        sandboxExecDefaultMigrated: Bool = true,
+        maxConcurrentRunners: Int = AppSettings.defaultMaxConcurrentRunners,
+        enabledRepoIDs: Set<Int>? = nil,
+        gracefulDrainByDefault: Bool = true,
+        terminationGracePeriodSeconds: Int = AppSettings.defaultTerminationGracePeriodSeconds,
+        minFreeDiskSpaceGB: Double = AppSettings.defaultMinFreeDiskSpaceGB,
+        maxStorageBudgetGB: Double = AppSettings.defaultMaxStorageBudgetGB,
+        sandboxRetentionDays: Int = AppSettings.defaultSandboxRetentionDays,
+        retainedBinaryVersions: Int = AppSettings.defaultRetainedBinaryVersions
     ) {
         self.runnerLabel = runnerLabel
         self.useSandboxExec = useSandboxExec
@@ -153,6 +316,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.extraReadPaths = extraReadPaths
         self.extraWritePaths = extraWritePaths
         self.sandboxExecDefaultMigrated = sandboxExecDefaultMigrated
+        self.maxConcurrentRunners = max(1, min(8, maxConcurrentRunners))
+        self.enabledRepoIDs = enabledRepoIDs
+        self.gracefulDrainByDefault = gracefulDrainByDefault
+        self.terminationGracePeriodSeconds = max(1, terminationGracePeriodSeconds)
+        self.minFreeDiskSpaceGB = max(0, minFreeDiskSpaceGB)
+        self.maxStorageBudgetGB = max(0, maxStorageBudgetGB)
+        self.sandboxRetentionDays = max(1, sandboxRetentionDays)
+        self.retainedBinaryVersions = max(1, retainedBinaryVersions)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -162,6 +333,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case extraReadPaths
         case extraWritePaths
         case sandboxExecDefaultMigrated
+        case maxConcurrentRunners
+        case enabledRepoIDs
+        case gracefulDrainByDefault
+        case terminationGracePeriodSeconds
+        case minFreeDiskSpaceGB
+        case maxStorageBudgetGB
+        case sandboxRetentionDays
+        case retainedBinaryVersions
     }
 
     public init(from decoder: Decoder) throws {
@@ -183,6 +362,37 @@ public struct AppSettings: Codable, Equatable, Sendable {
             self.useSandboxExec = decodedUseSandboxExec
             self.sandboxExecDefaultMigrated = true
         }
+
+        let decodedConcurrency = try container.decodeIfPresent(Int.self, forKey: .maxConcurrentRunners)
+            ?? AppSettings.defaultMaxConcurrentRunners
+        self.maxConcurrentRunners = max(1, min(8, decodedConcurrency))
+        self.enabledRepoIDs = try container.decodeIfPresent(Set<Int>.self, forKey: .enabledRepoIDs)
+        self.gracefulDrainByDefault = try container.decodeIfPresent(Bool.self, forKey: .gracefulDrainByDefault) ?? true
+        self.terminationGracePeriodSeconds = max(
+            1,
+            try container.decodeIfPresent(Int.self, forKey: .terminationGracePeriodSeconds)
+                ?? AppSettings.defaultTerminationGracePeriodSeconds
+        )
+        self.minFreeDiskSpaceGB = max(
+            0,
+            try container.decodeIfPresent(Double.self, forKey: .minFreeDiskSpaceGB)
+                ?? AppSettings.defaultMinFreeDiskSpaceGB
+        )
+        self.maxStorageBudgetGB = max(
+            0,
+            try container.decodeIfPresent(Double.self, forKey: .maxStorageBudgetGB)
+                ?? AppSettings.defaultMaxStorageBudgetGB
+        )
+        self.sandboxRetentionDays = max(
+            1,
+            try container.decodeIfPresent(Int.self, forKey: .sandboxRetentionDays)
+                ?? AppSettings.defaultSandboxRetentionDays
+        )
+        self.retainedBinaryVersions = max(
+            1,
+            try container.decodeIfPresent(Int.self, forKey: .retainedBinaryVersions)
+                ?? AppSettings.defaultRetainedBinaryVersions
+        )
     }
 
     public static func decodeWithMigration(from data: Data) throws -> (settings: AppSettings, didMigrate: Bool) {
@@ -242,6 +452,7 @@ public struct StorageBreakdown: Equatable, Sendable {
     public let reclaimableSandboxesBytes: Int64
     public let logsBytes: Int64
     public let sandboxes: [SandboxDirectoryInfo]
+    public let volumeAvailableBytes: Int64?
 
     public var totalBytes: Int64 {
         runnerBinariesBytes + activeSandboxesBytes + reclaimableSandboxesBytes + logsBytes
@@ -256,13 +467,15 @@ public struct StorageBreakdown: Equatable, Sendable {
         activeSandboxesBytes: Int64 = 0,
         reclaimableSandboxesBytes: Int64 = 0,
         logsBytes: Int64 = 0,
-        sandboxes: [SandboxDirectoryInfo] = []
+        sandboxes: [SandboxDirectoryInfo] = [],
+        volumeAvailableBytes: Int64? = nil
     ) {
         self.runnerBinariesBytes = runnerBinariesBytes
         self.activeSandboxesBytes = activeSandboxesBytes
         self.reclaimableSandboxesBytes = reclaimableSandboxesBytes
         self.logsBytes = logsBytes
         self.sandboxes = sandboxes
+        self.volumeAvailableBytes = volumeAvailableBytes
     }
 }
 
@@ -271,16 +484,19 @@ public struct CleanupResult: Equatable, Sendable {
     public let skippedActiveSandboxIDs: [String]
     public let reclaimedBytes: Int64
     public let errors: [String]
+    public let removedBinaryVersions: [String]
 
     public init(
         removedSandboxIDs: [String],
         skippedActiveSandboxIDs: [String],
         reclaimedBytes: Int64,
-        errors: [String] = []
+        errors: [String] = [],
+        removedBinaryVersions: [String] = []
     ) {
         self.removedSandboxIDs = removedSandboxIDs
         self.skippedActiveSandboxIDs = skippedActiveSandboxIDs
         self.reclaimedBytes = reclaimedBytes
         self.errors = errors
+        self.removedBinaryVersions = removedBinaryVersions
     }
 }

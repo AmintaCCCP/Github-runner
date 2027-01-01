@@ -560,7 +560,19 @@ final class SeatbeltAndSandboxTests: XCTestCase {
             .appendingPathComponent("GithubRunnerBinaryTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempBase) }
 
-        let fakeAPI = ChecksumReleaseAPIClient(expectedDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000")
+        let fakeAPI = ReleaseStubAPIClient(
+            release: GitHubRelease(
+                tagName: "v2.321.0",
+                assets: [
+                    GitHubReleaseAsset(
+                        name: "actions-runner-osx-arm64-2.321.0.tar.gz",
+                        browserDownloadURL: URL(string: "https://github.com/actions/runner/releases/download/v2.321.0/actions-runner-osx-arm64-2.321.0.tar.gz")!,
+                        size: 17,
+                        digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    )
+                ]
+            )
+        )
         let mockHTTP = MockHTTPClient(downloadData: Data("corrupted-tarball".utf8)) { _ in
             HTTPResponse(statusCode: 200)
         }
@@ -580,6 +592,288 @@ final class SeatbeltAndSandboxTests: XCTestCase {
                 XCTFail("Unexpected RunnerBinaryError: \(error)")
             }
         }
+    }
+
+    func testSeatbeltProfileHardensReadsWritesProcessInfoAndTamperProtection() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerSeatbeltHardeningTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let hostHome = tempBase.appendingPathComponent("host-home", isDirectory: true)
+        let binariesBase = tempBase.appendingPathComponent("Binaries", isDirectory: true)
+        let runnerDir = binariesBase.appendingPathComponent("actions-runner-2.321.0-arm64", isDirectory: true)
+        let sandboxesBase = tempBase.appendingPathComponent("Sandboxes", isDirectory: true)
+        try FileManager.default.createDirectory(at: hostHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: runnerDir, withIntermediateDirectories: true)
+
+        let layout = try SandboxEnvironmentBuilder().createSandbox(under: sandboxesBase, runID: "run-hardened")
+        let builder = SeatbeltProfileBuilder()
+        let profile = builder.buildProfile(
+            for: SeatbeltProfileConfiguration(
+                sandboxRoot: layout.rootURL,
+                runnerBinaryDirectory: runnerDir,
+                hostHomeDirectory: hostHome,
+                allowNetwork: true
+            )
+        )
+
+        // 1. 进程信息隔离
+        XCTAssertTrue(profile.contains("(deny process-info*)"))
+        XCTAssertTrue(profile.contains("(allow process-info* (target self))"))
+        XCTAssertTrue(profile.contains("(allow process-info* (target same-sandbox))"))
+
+        // 2. 敏感凭证读取拒绝块必须出现在 allow file-read* 之前
+        let denyReadRange = try XCTUnwrap(profile.range(of: "(deny file-read*"))
+        let allowReadRange = try XCTUnwrap(profile.range(of: "(allow file-read*"))
+        XCTAssertLessThan(denyReadRange.lowerBound, allowReadRange.lowerBound)
+        let denyReadBlock = String(profile[denyReadRange.lowerBound..<allowReadRange.lowerBound])
+        let hostHomePath = hostHome.standardizedFileURL.path
+        for relDir in [".ssh", ".gnupg", ".aws", ".kube", "Library/Keychains", ".config/gh", ".docker"] {
+            XCTAssertTrue(denyReadBlock.contains("(subpath \"\(hostHomePath)/\(relDir)\")"), "Missing read deny for \(relDir)")
+        }
+        for relFile in [".netrc", ".git-credentials", ".npmrc", ".pypirc"] {
+            XCTAssertTrue(denyReadBlock.contains("(literal \"\(hostHomePath)/\(relFile)\")"), "Missing read deny for \(relFile)")
+        }
+
+        // 3. 写入拒绝块必须覆盖共享二进制缓存、LaunchAgents、Shell 配置文件、Homebrew
+        let denyWriteRange = try XCTUnwrap(profile.range(of: "(deny file-write*"))
+        let allowWriteRange = try XCTUnwrap(profile.range(of: "(allow file-write*"))
+        XCTAssertLessThan(denyWriteRange.lowerBound, allowWriteRange.lowerBound)
+        let denyWriteBlock = String(profile[denyWriteRange.lowerBound..<allowWriteRange.lowerBound])
+        XCTAssertTrue(denyWriteBlock.contains("(subpath \"\(runnerDir.standardizedFileURL.path)\")"))
+        XCTAssertTrue(denyWriteBlock.contains("(subpath \"\(binariesBase.standardizedFileURL.path)\")"))
+        XCTAssertTrue(denyWriteBlock.contains("(subpath \"\(hostHomePath)/Library/LaunchAgents\")"))
+        for rc in [".zshrc", ".zshenv", ".bashrc", ".bash_profile", ".profile"] {
+            XCTAssertTrue(denyWriteBlock.contains("(literal \"\(hostHomePath)/\(rc)\")"), "Missing write deny for \(rc)")
+        }
+        XCTAssertTrue(denyWriteBlock.contains("(subpath \"/opt/homebrew\")"))
+        XCTAssertTrue(denyWriteBlock.contains("(subpath \"/usr/local\")"))
+
+        // 4. allow file-write* 之后必须包含防篡改 deny file-write* 块
+        let postAllowSegment = String(profile[allowWriteRange.upperBound...])
+        let tamperDenyRange = try XCTUnwrap(postAllowSegment.range(of: "(deny file-write*"))
+        let tamperBlock = String(postAllowSegment[tamperDenyRange.lowerBound...])
+        let rootPath = layout.rootURL.standardizedFileURL.path
+        for relFile in ["profile.sb", "runner/config.sh", "runner/run.sh", "runner/env.sh"] {
+            XCTAssertTrue(tamperBlock.contains("(literal \"\(rootPath)/\(relFile)\")"), "Missing tamper deny for \(relFile)")
+        }
+        for relDir in ["runner/bin", "runner/externals"] {
+            XCTAssertTrue(tamperBlock.contains("(subpath \"\(rootPath)/\(relDir)\")"), "Missing tamper deny for \(relDir)")
+        }
+    }
+
+    func testSandboxEnvironmentBuilderStripsSensitiveHostVariablesWithAllowlist() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerEnvAllowlistTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let builder = SandboxEnvironmentBuilder()
+        let layout = try builder.createSandbox(under: tempBase, runID: "run-env-allowlist")
+        let env = builder.buildEnvironment(
+            for: layout,
+            baseEnvironment: [
+                "HOME": "/Users/host-user",
+                "LANG": "en_US.UTF-8",
+                "DEVELOPER_DIR": "/Applications/Xcode.app/Contents/Developer",
+                "TERM": "xterm-256color",
+                "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
+                "SSH_AGENT_PID": "12345",
+                "GITHUB_TOKEN": "ghp_super_secret",
+                "GH_TOKEN": "gho_super_secret",
+                "AWS_ACCESS_KEY_ID": "AKIAEXAMPLE",
+                "AWS_SECRET_ACCESS_KEY": "aws_secret",
+                "NPM_TOKEN": "npm_secret",
+                "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+                "DYLD_LIBRARY_PATH": "/tmp/evil"
+            ]
+        )
+
+        // 允许的白名单变量与隔离覆盖变量应存在
+        XCTAssertEqual(env["LANG"], "en_US.UTF-8")
+        XCTAssertEqual(env["DEVELOPER_DIR"], "/Applications/Xcode.app/Contents/Developer")
+        XCTAssertEqual(env["TERM"], "xterm-256color")
+        XCTAssertEqual(env["HOME"], layout.homeURL.path)
+        XCTAssertEqual(env["TMPDIR"], layout.tmpURL.path)
+        XCTAssertTrue((env["PATH"] ?? "").contains("/usr/bin"))
+
+        // 敏感宿主机环境变量必须全部剥离
+        for forbidden in [
+            "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "NPM_TOKEN",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH"
+        ] {
+            XCTAssertNil(env[forbidden], "Sensitive variable \(forbidden) must be stripped from sandbox environment")
+        }
+    }
+
+    func testRunnerBinaryManagerRejectsPathTraversalInTagAndAssetName() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerBinaryTraversalTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let mockHTTP = MockHTTPClient(downloadData: Data("payload".utf8)) { _ in
+            XCTFail("Must not download when release metadata is invalid")
+            return HTTPResponse(statusCode: 500)
+        }
+
+        // 1. 恶意 tagName 包含路径穿越
+        let badTagAPI = ReleaseStubAPIClient(
+            release: GitHubRelease(
+                tagName: "../../evil",
+                assets: [
+                    GitHubReleaseAsset(
+                        name: "actions-runner-osx-arm64-2.321.0.tar.gz",
+                        browserDownloadURL: URL(string: "https://github.com/actions/runner/releases/download/v2.321.0/actions-runner-osx-arm64-2.321.0.tar.gz")!,
+                        size: 7,
+                        digest: "sha256:239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d589356a"
+                    )
+                ]
+            )
+        )
+        let manager1 = RunnerBinaryManager(apiClient: badTagAPI, httpClient: mockHTTP, storagePaths: AppStoragePaths(baseURL: tempBase))
+        do {
+            _ = try await manager1.ensureRunnerBinary(architecture: .arm64)
+            XCTFail("Expected invalidReleaseMetadata for traversal tagName")
+        } catch let error as RunnerBinaryError {
+            if case .invalidReleaseMetadata = error { } else { XCTFail("Unexpected error: \(error)") }
+        }
+
+        // 2. 恶意 asset.name 包含路径穿越
+        let badAssetAPI = ReleaseStubAPIClient(
+            release: GitHubRelease(
+                tagName: "v2.321.0",
+                assets: [
+                    GitHubReleaseAsset(
+                        name: "../evil-osx-arm64-2.321.0.tar.gz",
+                        browserDownloadURL: URL(string: "https://github.com/actions/runner/releases/download/v2.321.0/actions-runner-osx-arm64-2.321.0.tar.gz")!,
+                        size: 7,
+                        digest: "sha256:239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d589356a"
+                    )
+                ]
+            )
+        )
+        let manager2 = RunnerBinaryManager(apiClient: badAssetAPI, httpClient: mockHTTP, storagePaths: AppStoragePaths(baseURL: tempBase))
+        do {
+            _ = try await manager2.ensureRunnerBinary(architecture: .arm64)
+            XCTFail("Expected invalidReleaseMetadata for traversal asset.name")
+        } catch let error as RunnerBinaryError {
+            if case .invalidReleaseMetadata = error { } else { XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
+    func testRunnerBinaryManagerRejectsUntrustedDownloadURLAndMissingChecksum() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerBinaryTrustTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let mockHTTP = MockHTTPClient(downloadData: Data("payload".utf8)) { _ in
+            XCTFail("Must not download from untrusted URL or when checksum is missing")
+            return HTTPResponse(statusCode: 500)
+        }
+
+        // 1. 非 GitHub 域名拒绝
+        let untrustedAPI = ReleaseStubAPIClient(
+            release: GitHubRelease(
+                tagName: "v2.321.0",
+                assets: [
+                    GitHubReleaseAsset(
+                        name: "actions-runner-osx-arm64-2.321.0.tar.gz",
+                        browserDownloadURL: URL(string: "https://evil.example.com/actions-runner-osx-arm64-2.321.0.tar.gz")!,
+                        size: 7,
+                        digest: "sha256:239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d589356a"
+                    )
+                ]
+            )
+        )
+        let manager1 = RunnerBinaryManager(apiClient: untrustedAPI, httpClient: mockHTTP, storagePaths: AppStoragePaths(baseURL: tempBase))
+        do {
+            _ = try await manager1.ensureRunnerBinary(architecture: .arm64)
+            XCTFail("Expected untrustedDownloadURL error")
+        } catch let error as RunnerBinaryError {
+            if case .untrustedDownloadURL = error { } else { XCTFail("Unexpected error: \(error)") }
+        }
+
+        // 2. 缺失校验和时 fail-closed
+        let noChecksumAPI = ReleaseStubAPIClient(
+            release: GitHubRelease(
+                tagName: "v2.321.0",
+                body: "Release notes without any hash",
+                assets: [
+                    GitHubReleaseAsset(
+                        name: "actions-runner-osx-arm64-2.321.0.tar.gz",
+                        browserDownloadURL: URL(string: "https://objects.githubusercontent.com/actions-runner-osx-arm64-2.321.0.tar.gz")!,
+                        size: 7,
+                        digest: nil
+                    )
+                ]
+            )
+        )
+        let manager2 = RunnerBinaryManager(apiClient: noChecksumAPI, httpClient: mockHTTP, storagePaths: AppStoragePaths(baseURL: tempBase))
+        do {
+            _ = try await manager2.ensureRunnerBinary(architecture: .arm64)
+            XCTFail("Expected missingChecksum error")
+        } catch let error as RunnerBinaryError {
+            XCTAssertEqual(error, .missingChecksum)
+        }
+    }
+
+    func testRunnerBinaryManagerParsesBeginShaBlockAndSupportsOfflineFallbackAndPruning() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerBinaryFallbackTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fm = FileManager.default
+
+        // 1. 验证 <!-- BEGIN SHA osx-arm64 --> 校验和提取
+        let expectedHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let asset = GitHubReleaseAsset(
+            name: "actions-runner-osx-arm64-2.321.0.tar.gz",
+            browserDownloadURL: URL(string: "https://github.com/actions/runner/releases/download/v2.321.0/actions-runner-osx-arm64-2.321.0.tar.gz")!,
+            size: 3,
+            digest: nil
+        )
+        let body = """
+        ## Checksums
+        <!-- BEGIN SHA osx-arm64 -->\(expectedHash)<!-- END SHA osx-arm64 -->
+        """
+        let parserManager = RunnerBinaryManager(
+            apiClient: ReleaseStubAPIClient(error: GitHubAPIError.httpError(statusCode: 503, message: "offline")),
+            storagePaths: paths
+        )
+        XCTAssertEqual(parserManager.extractExpectedSHA256(asset: asset, releaseBody: body, architecture: .arm64), expectedHash)
+
+        // 2. 准备 3 个本地缓存版本，验证离线回退选择最高版本（2.321.0）并清理残留 .runner
+        for ver in ["2.319.0", "2.320.0", "2.321.0"] {
+            let dir = paths.binariesURL.appendingPathComponent("actions-runner-\(ver)-arm64", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data("#!/bin/sh\n".utf8).write(to: dir.appendingPathComponent("config.sh"))
+            try Data("#!/bin/sh\n".utf8).write(to: dir.appendingPathComponent("run.sh"))
+            if ver == "2.321.0" {
+                try Data("stale".utf8).write(to: dir.appendingPathComponent(".runner"))
+            }
+        }
+
+        let offlineBinary = try await parserManager.ensureRunnerBinary(architecture: .arm64)
+        XCTAssertEqual(offlineBinary.version, "2.321.0")
+        XCTAssertFalse(fm.fileExists(atPath: offlineBinary.directoryURL.appendingPathComponent(".runner").path))
+
+        // 3. 验证旧版本裁剪仅保留最近 2 个版本
+        let pruned = parserManager.pruneOldBinaries(
+            keepingDirectoryName: "actions-runner-2.321.0-arm64",
+            architecture: .arm64,
+            maxRetained: 2
+        )
+        XCTAssertEqual(pruned, ["actions-runner-2.319.0-arm64"])
+        XCTAssertTrue(fm.fileExists(atPath: paths.binariesURL.appendingPathComponent("actions-runner-2.321.0-arm64").path))
+        XCTAssertTrue(fm.fileExists(atPath: paths.binariesURL.appendingPathComponent("actions-runner-2.320.0-arm64").path))
     }
 
     func testRunnerBinaryManagerCleansResidualRuntimeStateFromCachedBinary() async throws {
@@ -621,7 +915,19 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         try Data("log".utf8).write(to: diagDir.appendingPathComponent("Runner.log"))
         try Data("checkout".utf8).write(to: workDir.appendingPathComponent("file.txt"))
 
-        let fakeAPI = ChecksumReleaseAPIClient(expectedDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000")
+        let fakeAPI = ReleaseStubAPIClient(
+            release: GitHubRelease(
+                tagName: "v2.321.0",
+                assets: [
+                    GitHubReleaseAsset(
+                        name: "actions-runner-osx-arm64-2.321.0.tar.gz",
+                        browserDownloadURL: URL(string: "https://github.com/actions/runner/releases/download/v2.321.0/actions-runner-osx-arm64-2.321.0.tar.gz")!,
+                        size: 17,
+                        digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    )
+                ]
+            )
+        )
         let mockHTTP = MockHTTPClient(downloadData: Data()) { _ in
             XCTFail("Should reuse cached binary without downloading")
             return HTTPResponse(statusCode: 500)
@@ -1052,6 +1358,37 @@ final class SeatbeltAndSandboxTests: XCTestCase {
                 "Expected deny probe file \(target.probe.path) not to be created in protected host directory \(target.label)"
             )
         }
+
+        // 4c. Attempting to write into shared runner binary cache or tamper with profile.sb must be denied by Seatbelt
+        let runnerCacheProbe = fixture.runnerDir.appendingPathComponent("tamper-\(UUID().uuidString).txt")
+        defer { try? fm.removeItem(at: runnerCacheProbe) }
+        let runnerCacheDeny = try await fixture.runInSandbox(
+            "/bin/sh",
+            arguments: ["-c", "printf 'tamper' > \"$1\"", "--", runnerCacheProbe.path]
+        )
+        XCTAssertNotEqual(runnerCacheDeny.exitCode, 0, "Expected write to shared runnerBinaryDirectory to be denied")
+        XCTAssertFalse(fm.fileExists(atPath: runnerCacheProbe.path))
+
+        let profileTamperDeny = try await fixture.runInSandbox(
+            "/bin/sh",
+            arguments: ["-c", "printf '(allow default)\\n' > \"$1\"", "--", fixture.layout.seatbeltProfileURL.path]
+        )
+        XCTAssertNotEqual(profileTamperDeny.exitCode, 0, "Expected tampering with profile.sb to be denied")
+
+        // 4d. Reading a sentinel file inside protected host Desktop directory must be denied by Seatbelt
+        let desktopDir = hostHomeURL.appendingPathComponent("Desktop", isDirectory: true)
+        if fm.fileExists(atPath: desktopDir.path) {
+            let sentinel = desktopDir.appendingPathComponent(".github-runner-read-deny-\(UUID().uuidString)")
+            if (try? Data("top-secret\n".utf8).write(to: sentinel)) != nil {
+                defer { try? fm.removeItem(at: sentinel) }
+                let readDeny = try await fixture.runInSandbox(
+                    "/bin/cat",
+                    arguments: [sentinel.path]
+                )
+                XCTAssertNotEqual(readDeny.exitCode, 0, "Expected read of host Desktop sentinel to be denied by sandbox-exec")
+                XCTAssertFalse(readDeny.stdout.contains("top-secret"))
+            }
+        }
     }
 
     func testRealSandboxExecAllowsOsascriptAndProbesFinderAutomation() async throws {
@@ -1239,40 +1576,42 @@ final class SeatbeltAndSandboxTests: XCTestCase {
     #endif
 }
 
-private final class ChecksumReleaseAPIClient: GitHubAPIClient, @unchecked Sendable {
-    let expectedDigest: String
-    init(expectedDigest: String) { self.expectedDigest = expectedDigest }
+internal protocol ForwardingGitHubAPIClient: GitHubAPIClient {
+    var baseClient: FakeGitHubAPIClient { get }
+}
 
-    func validateToken() async throws -> GitHubUser { GitHubUser(id: 1, login: "u") }
-    func listRepositories(page: Int, perPage: Int) async throws -> [Repository] { [] }
-    func listWorkflowFiles(owner: String, repo: String) async throws -> [GitHubContentItem] { [] }
-    func getFileContent(owner: String, repo: String, path: String, ref: String?) async throws -> GitHubContentItem {
-        GitHubContentItem(name: "", path: "", sha: "", type: "file")
+extension ForwardingGitHubAPIClient {
+    func validateToken() async throws -> GitHubUser { try await baseClient.validateToken() }
+    func listRepositories(page: Int, perPage: Int) async throws -> [Repository] { try await baseClient.listRepositories(page: page, perPage: perPage) }
+    func listWorkflowFiles(owner: String, repo: String) async throws -> [GitHubContentItem] { try await baseClient.listWorkflowFiles(owner: owner, repo: repo) }
+    func getFileContent(owner: String, repo: String, path: String, ref: String?) async throws -> GitHubContentItem { try await baseClient.getFileContent(owner: owner, repo: repo, path: path, ref: ref) }
+    func listOpenPullRequests(owner: String, repo: String) async throws -> [PullRequestSummary] { try await baseClient.listOpenPullRequests(owner: owner, repo: repo) }
+    func getActionsVariable(owner: String, repo: String, name: String) async throws -> ActionsVariable? { try await baseClient.getActionsVariable(owner: owner, repo: repo, name: name) }
+    func upsertActionsVariable(owner: String, repo: String, name: String, value: String) async throws { try await baseClient.upsertActionsVariable(owner: owner, repo: repo, name: name, value: value) }
+    func getBranchSHA(owner: String, repo: String, branch: String) async throws -> String { try await baseClient.getBranchSHA(owner: owner, repo: repo, branch: branch) }
+    func createBranch(owner: String, repo: String, branchName: String, fromSHA: String) async throws { try await baseClient.createBranch(owner: owner, repo: repo, branchName: branchName, fromSHA: fromSHA) }
+    func updateFile(owner: String, repo: String, path: String, content: String, sha: String, branch: String, message: String) async throws { try await baseClient.updateFile(owner: owner, repo: repo, path: path, content: content, sha: sha, branch: branch, message: message) }
+    func createPullRequest(owner: String, repo: String, title: String, body: String, head: String, base: String) async throws -> PullRequestSummary { try await baseClient.createPullRequest(owner: owner, repo: repo, title: title, body: body, head: head, base: base) }
+    func createRegistrationToken(owner: String, repo: String) async throws -> RunnerTokenResponse { try await baseClient.createRegistrationToken(owner: owner, repo: repo) }
+    func createRemoveToken(owner: String, repo: String) async throws -> RunnerTokenResponse { try await baseClient.createRemoveToken(owner: owner, repo: repo) }
+    func listSelfHostedRunners(owner: String, repo: String) async throws -> [SelfHostedRunner] { try await baseClient.listSelfHostedRunners(owner: owner, repo: repo) }
+    func deleteSelfHostedRunner(owner: String, repo: String, runnerID: Int) async throws { try await baseClient.deleteSelfHostedRunner(owner: owner, repo: repo, runnerID: runnerID) }
+    func latestActionsRunnerRelease() async throws -> GitHubRelease { try await baseClient.latestActionsRunnerRelease() }
+}
+
+private final class ReleaseStubAPIClient: ForwardingGitHubAPIClient, @unchecked Sendable {
+    let baseClient = FakeGitHubAPIClient()
+    private let result: Result<GitHubRelease, Error>
+
+    init(release: GitHubRelease) {
+        self.result = .success(release)
     }
-    func listOpenPullRequests(owner: String, repo: String) async throws -> [PullRequestSummary] { [] }
-    func getActionsVariable(owner: String, repo: String, name: String) async throws -> ActionsVariable? { nil }
-    func upsertActionsVariable(owner: String, repo: String, name: String, value: String) async throws {}
-    func getBranchSHA(owner: String, repo: String, branch: String) async throws -> String { "" }
-    func createBranch(owner: String, repo: String, branchName: String, fromSHA: String) async throws {}
-    func updateFile(owner: String, repo: String, path: String, content: String, sha: String, branch: String, message: String) async throws {}
-    func createPullRequest(owner: String, repo: String, title: String, body: String, head: String, base: String) async throws -> PullRequestSummary {
-        fatalError()
+
+    init(error: Error) {
+        self.result = .failure(error)
     }
-    func createRegistrationToken(owner: String, repo: String) async throws -> RunnerTokenResponse { RunnerTokenResponse(token: "") }
-    func createRemoveToken(owner: String, repo: String) async throws -> RunnerTokenResponse { RunnerTokenResponse(token: "") }
-    func listSelfHostedRunners(owner: String, repo: String) async throws -> [SelfHostedRunner] { [] }
-    func deleteSelfHostedRunner(owner: String, repo: String, runnerID: Int) async throws {}
+
     func latestActionsRunnerRelease() async throws -> GitHubRelease {
-        GitHubRelease(
-            tagName: "v2.321.0",
-            assets: [
-                GitHubReleaseAsset(
-                    name: "actions-runner-osx-arm64-2.321.0.tar.gz",
-                    browserDownloadURL: URL(string: "https://example.com/arm64.tar.gz")!,
-                    size: 17,
-                    digest: expectedDigest
-                )
-            ]
-        )
+        try result.get()
     }
 }
