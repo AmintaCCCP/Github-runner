@@ -6,26 +6,35 @@ set -euo pipefail
 # Provisioning Profile, or entitlements are required.
 #
 # Usage:
-#   ./scripts/build-dmg.sh [version] [--skip-app-build]
+#   ./scripts/build-dmg.sh [version] [--skip-app-build] [--checksum]
 
 APP_NAME="GithubRunner"
 VERSION="1.0.0"
 SKIP_APP_BUILD="false"
+WRITE_CHECKSUM="false"
 
 for arg in "$@"; do
     case "${arg}" in
         --skip-app-build)
             SKIP_APP_BUILD="true"
             ;;
+        --checksum)
+            WRITE_CHECKSUM="true"
+            ;;
         -h|--help)
-            echo "Usage: $0 [version] [--skip-app-build]"
+            echo "Usage: $0 [version] [--skip-app-build] [--checksum]"
             exit 0
             ;;
         *)
-            VERSION="${arg}"
+            VERSION="${arg#v}"
             ;;
     esac
 done
+
+if [[ -z "${VERSION}" ]]; then
+    echo "Error: version must not be empty." >&2
+    exit 1
+fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "Error: scripts/build-dmg.sh must be run on macOS." >&2
@@ -71,6 +80,15 @@ hdiutil create \
 
 echo "==> Verifying DMG image..."
 hdiutil verify "${DMG_PATH}"
+
+if [[ "${WRITE_CHECKSUM}" = "true" ]]; then
+    echo "==> Generating SHA-256 checksum for DMG..."
+    (
+        cd "${DIST_DIR}"
+        shasum -a 256 "$(basename "${DMG_PATH}")" > "$(basename "${DMG_PATH}").sha256"
+    )
+    echo "SHA-256 checksum written to: ${DMG_PATH}.sha256"
+fi
 
 echo ""
 echo "Successfully created macOS DMG installer: ${DMG_PATH}"

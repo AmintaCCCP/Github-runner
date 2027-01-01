@@ -12,9 +12,16 @@ cd "${ROOT_DIR}"
 APP_NAME="GithubRunner"
 PRODUCT_NAME="GithubRunnerApp"
 BUNDLE_ID="com.amintacccp.github-runner"
-VERSION="${1:-1.0.0}"
+RAW_VERSION="${1:-1.0.0}"
+VERSION="${RAW_VERSION#v}"
+BUILD_NUMBER="${2:-${BUILD_NUMBER:-1}}"
 DIST_DIR="${ROOT_DIR}/dist"
 APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
+
+if [[ -z "${VERSION}" ]]; then
+    echo "Error: version must not be empty." >&2
+    exit 1
+fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "Error: scripts/build-app.sh must be run on macOS." >&2
@@ -70,7 +77,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSAppleEventsUsageDescription</key>

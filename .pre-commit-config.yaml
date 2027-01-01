@@ -1,0 +1,29 @@
+# 本地预提交护栏配置（基于本机已安装工具，无需拉取外部第三方 Hook 仓库）
+# 安装方式：pip install pre-commit && pre-commit install
+
+repos:
+  - repo: local
+    hooks:
+      - id: shell-syntax
+        name: Shell 脚本语法检查 (bash -n)
+        entry: bash -n
+        language: system
+        files: ^scripts/.*\.sh$
+
+      - id: python-syntax
+        name: Python 脚本语法检查 (ast.parse)
+        entry: python3 -c "import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_text(encoding='utf-8')) for p in sys.argv[1:]]"
+        language: system
+        files: ^scripts/.*\.py$
+
+      - id: yaml-syntax
+        name: YAML 语法检查
+        entry: ruby -EUTF-8 -ryaml -e 'ARGV.each { |f| YAML.load_file(f) }'
+        language: system
+        files: ^(\.github/workflows/.*\.ya?ml|\.swiftlint\.yml|\.pre-commit-config\.yaml)$
+
+      - id: swiftlint-advisory
+        name: SwiftLint 静态检查（如本机已安装）
+        entry: bash -c 'if command -v swiftlint >/dev/null 2>&1; then swiftlint lint --config .swiftlint.yml "$@"; fi' --
+        language: system
+        files: ^(Sources|Tests)/.*\.swift$
