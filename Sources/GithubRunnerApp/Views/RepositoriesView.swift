@@ -3,27 +3,10 @@ import GithubRunnerCore
 
 struct RepositoriesView: View {
     @EnvironmentObject private var appState: AppState
-    @State private var selectedFilter: RepoFilter = .all
-
-    private enum RepoFilter: String, CaseIterable, Identifiable {
-        case all = "All"
-        case macOS = "macOS Workflows"
-        case managed = "Managed"
-
-        var id: String { rawValue }
-    }
-
-    private var displayedRepoStates: [RepositoryWorkflowState] {
-        appState.filteredRepoStates.filter { state in
-            switch selectedFilter {
-            case .all: return true
-            case .macOS: return state.hasMacOSWorkflows
-            case .managed: return state.hasManagedWorkflows
-            }
-        }
-    }
 
     var body: some View {
+        let displayedRepos = appState.filteredRepoStates
+
         VStack(spacing: 0) {
             filterHeaderBar
 
@@ -33,7 +16,17 @@ struct RepositoriesView: View {
                 InlineBanner(
                     message: error,
                     systemImage: "exclamationmark.triangle.fill",
-                    tint: .red
+                    tint: .red,
+                    actionTitle: "重新同步",
+                    actionDisabled: appState.isLoadingRepos,
+                    onAction: {
+                        Task { await appState.refreshRepositories() }
+                    },
+                    details: appState.repoErrorDetails,
+                    onDismiss: {
+                        appState.repoError = nil
+                        appState.repoErrorDetails = []
+                    }
                 )
                 .padding(.horizontal, 24)
                 .padding(.top, 16)
@@ -43,22 +36,22 @@ struct RepositoriesView: View {
                 VStack(spacing: 12) {
                     ProgressView()
                         .controlSize(.regular)
-                    Text("Discovering repositories and macOS workflows...")
+                    Text("正在发现 GitHub 仓库与 macOS 工作流…")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if displayedRepoStates.isEmpty {
+            } else if displayedRepos.isEmpty {
                 ContentUnavailableView(
-                    "No Matching Repositories",
+                    "未找到匹配的仓库",
                     systemImage: "magnifyingglass",
-                    description: Text("Try clearing the search query, changing the filter, or refreshing your GitHub repositories.")
+                    description: Text("请尝试清空搜索关键词、切换筛选条件或点击右上角刷新仓库列表。")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
-                        ForEach(displayedRepoStates) { state in
+                        ForEach(displayedRepos) { state in
                             repositoryCard(state)
                         }
                     }
@@ -68,20 +61,17 @@ struct RepositoriesView: View {
             }
         }
         .background(AppSurface.windowBackground)
-        .navigationTitle("Repositories & Workflows")
-        .searchable(text: $appState.searchQuery, prompt: "Filter repositories...")
+        .navigationTitle("仓库与工作流")
+        .searchable(text: $appState.searchQuery, prompt: "搜索仓库名称或简介…")
         .toolbar {
             ToolbarItem {
                 Button {
                     Task { await appState.refreshRepositories() }
                 } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                    Label("刷新", systemImage: "arrow.clockwise")
                 }
                 .disabled(appState.isLoadingRepos)
             }
-        }
-        .onChange(of: selectedFilter) { _, newValue in
-            appState.showOnlyMacOSRepos = (newValue == .macOS)
         }
     }
 
@@ -90,25 +80,26 @@ struct RepositoriesView: View {
         let macOSCount = appState.repoStates.filter(\.hasMacOSWorkflows).count
 
         return HStack(spacing: 12) {
-            Picker("Filter", selection: $selectedFilter) {
+            Picker("筛选仓库", selection: $appState.selectedRepoFilter) {
                 ForEach(RepoFilter.allCases) { filter in
                     Text(filter.rawValue).tag(filter)
                 }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .accessibilityLabel("仓库筛选")
             .frame(maxWidth: 320)
 
             Spacer(minLength: 8)
 
             HStack(spacing: 8) {
                 StatusPill(
-                    title: "\(managedCount) Managed",
+                    title: "已接管 \(managedCount)",
                     systemImage: "checkmark.circle.fill",
                     tint: .green
                 )
                 StatusPill(
-                    title: "\(macOSCount) macOS",
+                    title: "含 macOS \(macOSCount)",
                     systemImage: "desktopcomputer",
                     tint: .blue
                 )
@@ -153,7 +144,7 @@ struct RepositoriesView: View {
                 Divider()
 
                 if state.workflows.isEmpty {
-                    Text("No `.github/workflows/*.yml` files found.")
+                    Text("未在仓库中发现工作流配置文件（.github/workflows/*.yml）。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 16)
@@ -188,8 +179,8 @@ struct RepositoriesView: View {
                 if !workflow.macOSJobs.isEmpty {
                     let jobsSummary = workflow.macOSJobs
                         .map { "\($0.jobName) (\($0.originalRunsOn))" }
-                        .joined(separator: ", ")
-                    Text("macOS jobs: \(jobsSummary)")
+                        .joined(separator: "、")
+                    Text("macOS 作业：\(jobsSummary)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -218,27 +209,27 @@ struct RepositoriesView: View {
             Button {
                 appState.prepareTakeover(repository: repo, workflow: workflow)
             } label: {
-                Label("Take Over / 接管", systemImage: "arrow.triangle.pull")
+                Label("接管工作流", systemImage: "arrow.triangle.pull")
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
 
         case .prPending(let pr):
             Link(destination: pr.htmlURL) {
-                Label("Open PR #\(pr.number)", systemImage: "safari")
+                Label("查看 PR #\(pr.number)", systemImage: "safari")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
 
         case .managed:
             StatusPill(
-                title: "Ready",
+                title: "已就绪",
                 systemImage: "checkmark.circle.fill",
                 tint: .green
             )
 
         case .noMacOSJobs:
-            Text("Non-macOS")
+            Text("非 macOS")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }
@@ -247,13 +238,13 @@ struct RepositoriesView: View {
     private func statusBadge(_ status: WorkflowStatus) -> some View {
         switch status {
         case .unmanaged:
-            return StatusPill(title: "Unmanaged", tint: .orange)
-        case .prPending(let pr):
-            return StatusPill(title: "PR #\(pr.number) Pending", tint: .blue)
+            return StatusPill(title: SemanticCopy.workflowStatusBadgeTitle(status), tint: .orange)
+        case .prPending:
+            return StatusPill(title: SemanticCopy.workflowStatusBadgeTitle(status), tint: .blue)
         case .managed:
-            return StatusPill(title: "Managed", systemImage: "checkmark", tint: .green)
+            return StatusPill(title: SemanticCopy.workflowStatusBadgeTitle(status), systemImage: "checkmark", tint: .green)
         case .noMacOSJobs:
-            return StatusPill(title: "No macOS Jobs", tint: .secondary)
+            return StatusPill(title: SemanticCopy.workflowStatusBadgeTitle(status), tint: .secondary)
         }
     }
 
@@ -266,10 +257,11 @@ struct RepositoriesView: View {
         case .unknown: tint = .orange
         }
         return StatusPill(
-            title: state.displayTitle,
+            title: SemanticCopy.variableStateTitle(state),
             showDot: state == .enabled,
             tint: tint,
-            monospaced: true
+            monospaced: false
         )
+        .help(SemanticCopy.variableStateHelp(state))
     }
 }

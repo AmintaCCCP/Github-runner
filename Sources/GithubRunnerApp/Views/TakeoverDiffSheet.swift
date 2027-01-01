@@ -16,16 +16,16 @@ struct TakeoverDiffSheet: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 14) {
-                Text("This one-time Pull Request adds local-first runner routing with automatic GitHub cloud fallback via `vars.LOCAL_RUNNER_ENABLED`. After merging, switching local mode ON or OFF requires zero YAML edits.")
+                Text("此一次性 Pull Request 将为工作流接入“本地优先、云端自动回退”路由机制。合并后，在应用内开关本地运行器无需再修改任何 YAML 文件。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    SectionHeader("Unified Diff Preview") {
+                    SectionHeader("变更差异预览") {
                         if !preview.patchResult.patchedJobNames.isEmpty {
                             StatusPill(
-                                title: "\(preview.patchResult.patchedJobNames.count) job(s) patched",
+                                title: "将修改 \(preview.patchResult.patchedJobNames.count) 个作业",
                                 systemImage: "wand.and.stars",
                                 tint: .blue
                             )
@@ -56,13 +56,18 @@ struct TakeoverDiffSheet: View {
                     InlineBanner(
                         message: error,
                         systemImage: "exclamationmark.triangle.fill",
-                        tint: .red
+                        tint: .red,
+                        details: appState.takeoverErrorDetails,
+                        onDismiss: {
+                            appState.takeoverError = nil
+                            appState.takeoverErrorDetails = []
+                        }
                     )
                 }
 
                 if let pr = appState.lastCreatedPR {
                     InlineBanner(
-                        message: "Pull Request #\(pr.number) created successfully. Merge it on GitHub to activate local-first routing.",
+                        message: "已成功创建 Pull Request #\(pr.number)。请在 GitHub 上合并该 PR 以激活本地优先路由。",
                         systemImage: "checkmark.circle.fill",
                         tint: .green
                     )
@@ -91,7 +96,7 @@ struct TakeoverDiffSheet: View {
             )
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Take Over Workflow: \(preview.workflow.name)")
+                Text("接管工作流：\(preview.workflow.name)")
                     .font(.title3.weight(.semibold))
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -109,24 +114,24 @@ struct TakeoverDiffSheet: View {
     private var sheetFooter: some View {
         HStack(spacing: 10) {
             if let pr = appState.lastCreatedPR {
-                Text("PR #\(pr.number) is ready for review.")
+                Text("PR #\(pr.number) 已就绪，等待合并。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("Done") { dismiss() }
+                Button("完成") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Link(destination: pr.htmlURL) {
-                    Label("Open on GitHub", systemImage: "safari")
+                    Label("在 GitHub 查看", systemImage: "safari")
                 }
                 .buttonStyle(.borderedProminent)
             } else {
-                Text("Patched jobs: \(preview.patchResult.patchedJobNames.joined(separator: ", "))")
+                Text("涉及作业：\(preview.patchResult.patchedJobNames.joined(separator: "、"))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer()
-                Button("Cancel") { dismiss() }
+                Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button {
                     Task { await appState.confirmTakeoverPR() }
@@ -136,7 +141,7 @@ struct TakeoverDiffSheet: View {
                             .controlSize(.small)
                             .padding(.horizontal, 10)
                     } else {
-                        Label("Create Pull Request", systemImage: "arrow.triangle.pull")
+                        Label("创建 Pull Request", systemImage: "arrow.triangle.pull")
                     }
                 }
                 .buttonStyle(.borderedProminent)

@@ -4,6 +4,7 @@ import GithubRunnerCore
 
 struct StorageSandboxView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.openSettings) private var openSettings
     @State private var showSeatbeltPreview = false
 
     private let breakdownColumns = [
@@ -17,46 +18,100 @@ struct StorageSandboxView: View {
                 storageOverviewCard
 
                 if let cleanup = appState.lastCleanupResult {
-                    InlineBanner(
-                        message: "Reclaimed \(StorageManager.formatBytes(cleanup.reclaimedBytes)) across \(cleanup.removedSandboxIDs.count) sandbox(es). Active jobs untouched (\(cleanup.skippedActiveSandboxIDs.count)).",
-                        systemImage: "sparkles",
-                        tint: .green
-                    )
+                    cleanupResultBanner(cleanup)
                 }
 
                 sandboxesListSection
 
                 finderAutomationCard
 
-                seatbeltProfileSection
+                sandboxPolicySummaryCard
             }
             .padding(24)
         }
         .background(AppSurface.windowBackground)
         .transaction { $0.animation = nil }
-        .navigationTitle("Storage & Sandbox")
+        .navigationTitle("存储与沙箱")
         .toolbar {
             ToolbarItem {
                 Button {
                     appState.refreshStorage()
                     appState.refreshFinderAutomationStatus()
                 } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                    Label("刷新", systemImage: "arrow.clockwise")
                 }
             }
             ToolbarItem {
                 Button {
                     appState.runSafeCleanup(clearLogs: false)
                 } label: {
-                    Label("Clean Up Reclaimable Space", systemImage: "trash")
+                    if appState.isCleaningStorage {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("清理中…")
+                        }
+                    } else {
+                        Label("清理可回收空间", systemImage: "trash")
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(appState.storageBreakdown.reclaimableSandboxesBytes == 0)
+                .disabled(appState.isCleaningStorage || appState.storageBreakdown.reclaimableSandboxesBytes == 0)
             }
         }
         .onAppear {
             appState.refreshStorage()
             appState.refreshFinderAutomationStatus()
+        }
+    }
+
+    @ViewBuilder
+    private func cleanupResultBanner(_ cleanup: CleanupResult) -> some View {
+        let formattedReclaimed = StorageManager.formatBytes(cleanup.reclaimedBytes)
+        let removedCount = cleanup.removedSandboxIDs.count
+        let errorCount = cleanup.errors.count
+
+        if cleanup.errors.isEmpty {
+            InlineBanner(
+                message: "已释放 \(formattedReclaimed)（清理 \(removedCount) 个沙箱），活跃任务未受影响（跳过 \(cleanup.skippedActiveSandboxIDs.count) 个）。",
+                systemImage: "sparkles",
+                tint: .green,
+                onDismiss: {
+                    appState.lastCleanupResult = nil
+                }
+            )
+        } else if removedCount > 0 || cleanup.reclaimedBytes > 0 {
+            InlineBanner(
+                message: "已释放 \(formattedReclaimed)（清理 \(removedCount) 个沙箱），但有 \(errorCount) 项删除失败。活跃任务未受影响。",
+                systemImage: "exclamationmark.triangle.fill",
+                tint: .orange,
+                actionTitle: "重试清理",
+                actionDisabled: appState.isCleaningStorage,
+                onAction: {
+                    appState.runSafeCleanup(clearLogs: false)
+                },
+                details: cleanup.errors,
+                detailsExpandedByDefault: true,
+                onDismiss: {
+                    appState.lastCleanupResult = nil
+                }
+            )
+        } else {
+            InlineBanner(
+                message: "清理失败：共有 \(errorCount) 项未能删除。请检查是否有进程正在占用相关文件后重试。",
+                systemImage: "xmark.octagon.fill",
+                tint: .red,
+                actionTitle: "重试清理",
+                actionDisabled: appState.isCleaningStorage,
+                onAction: {
+                    appState.runSafeCleanup(clearLogs: false)
+                },
+                details: cleanup.errors,
+                detailsExpandedByDefault: true,
+                onDismiss: {
+                    appState.lastCleanupResult = nil
+                }
+            )
         }
     }
 
@@ -68,9 +123,9 @@ struct StorageSandboxView: View {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Local Runner Disk Usage")
+                        Text("本地运行器磁盘占用")
                             .font(.headline)
-                        Text("Cached binaries, isolated per-run sandboxes, and activity logs.")
+                        Text("包含缓存的运行器组件、独立临时沙箱与诊断日志。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Text(appState.storageBasePath)
@@ -118,26 +173,26 @@ struct StorageSandboxView: View {
 
                 LazyVGrid(columns: breakdownColumns, spacing: 10) {
                     categoryBreakdownTile(
-                        title: "actions/runner Binaries",
-                        subtitle: "Cached release archive",
+                        title: "运行器组件",
+                        subtitle: "已缓存的发行包",
                         bytes: breakdown.runnerBinariesBytes,
                         tint: .blue
                     )
                     categoryBreakdownTile(
-                        title: "Active Sandboxes",
-                        subtitle: "Protected while running",
+                        title: "活跃沙箱",
+                        subtitle: "构建运行期间受保护",
                         bytes: breakdown.activeSandboxesBytes,
                         tint: .green
                     )
                     categoryBreakdownTile(
-                        title: "Reclaimable Sandboxes",
-                        subtitle: "Safe to delete anytime",
+                        title: "可回收沙箱",
+                        subtitle: "随时可安全清理",
                         bytes: breakdown.reclaimableSandboxesBytes,
                         tint: .orange
                     )
                     categoryBreakdownTile(
-                        title: "Activity Logs",
-                        subtitle: "Diagnostic output",
+                        title: "活动日志",
+                        subtitle: "运行诊断记录",
                         bytes: breakdown.logsBytes,
                         tint: .purple
                     )
@@ -145,19 +200,9 @@ struct StorageSandboxView: View {
 
                 if breakdown.reclaimableSandboxesBytes > 0 {
                     Divider()
-                    HStack {
-                        Text("\(StorageManager.formatBytes(breakdown.reclaimableSandboxesBytes)) can be safely reclaimed without interrupting running jobs.")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button {
-                            appState.runSafeCleanup(clearLogs: false)
-                        } label: {
-                            Label("Reclaim Now", systemImage: "sparkles")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
+                    Text("当前有 \(StorageManager.formatBytes(breakdown.reclaimableSandboxesBytes)) 空间可安全回收，清理过程不会中断正在执行的本地作业。可点击右上角“清理可回收空间”执行。")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -204,12 +249,12 @@ struct StorageSandboxView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             SectionHeader(
-                "Per-Run Ephemeral Sandboxes",
-                subtitle: "Work directories, temporary files, SwiftPM/Clang caches, and DerivedData."
+                "单次任务独立沙箱",
+                subtitle: "包含工作目录、临时文件、构建缓存与 DerivedData。"
             ) {
                 if !sandboxes.isEmpty {
                     StatusPill(
-                        title: "\(sandboxes.count) on disk",
+                        title: "磁盘中 \(sandboxes.count) 个",
                         tint: .secondary
                     )
                 }
@@ -218,9 +263,9 @@ struct StorageSandboxView: View {
             SurfaceCard(padding: sandboxes.isEmpty ? 20 : 0) {
                 if sandboxes.isEmpty {
                     ContentUnavailableView(
-                        "No Sandboxes on Disk",
+                        "磁盘中暂无沙箱目录",
                         systemImage: "checkmark.seal",
-                        description: Text("All ephemeral run directories have been cleaned up.")
+                        description: Text("所有临时运行目录均已清理干净。")
                     )
                     .frame(maxWidth: .infinity, minHeight: 140)
                 } else {
@@ -253,7 +298,7 @@ struct StorageSandboxView: View {
                                 Spacer(minLength: 8)
 
                                 StatusPill(
-                                    title: sandbox.isActive ? "Protected" : "Reclaimable",
+                                    title: sandbox.isActive ? "受保护" : "可回收",
                                     showDot: sandbox.isActive,
                                     tint: sandbox.isActive ? .green : .orange
                                 )
@@ -275,27 +320,19 @@ struct StorageSandboxView: View {
 
     private var finderAutomationCard: some View {
         let status = appState.finderAutomationStatus
-        let tint: Color = {
-            switch status {
-            case .granted: return .green
-            case .notRequested: return .orange
-            case .denied: return .red
-            case .unknown, .unavailable: return .secondary
-            }
-        }()
 
         return SurfaceCard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "applescript")
-                        .foregroundStyle(tint)
-                    Text("Finder Automation (DMG Packaging)")
+                        .foregroundStyle(status.tint)
+                    Text("访达自动化权限（磁盘镜像打包）")
                         .font(.headline)
                     Spacer()
                     StatusPill(
                         title: status.label,
                         showDot: status.isGranted,
-                        tint: tint
+                        tint: status.tint
                     )
                 }
 
@@ -304,49 +341,59 @@ struct StorageSandboxView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if !status.isGranted {
-                    HStack(spacing: 10) {
-                        Button {
-                            appState.requestFinderAutomationPermission()
-                        } label: {
-                            if appState.isRequestingFinderAutomation {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Text("Request Permission")
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(appState.isRequestingFinderAutomation)
-
-                        Button("Open Privacy & Security → Automation") {
-                            appState.openAutomationPrivacySettings()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
+                if let diagnostic = status.diagnosticDetail {
+                    Text(diagnostic)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .textSelection(.enabled)
                 }
+
+                FinderAutomationActionButtons(
+                    status: status,
+                    isRequesting: appState.isRequestingFinderAutomation,
+                    controlSize: .small,
+                    hideWhenGranted: true,
+                    onRequestPermission: {
+                        appState.requestFinderAutomationPermission()
+                    },
+                    onOpenSettings: {
+                        appState.openAutomationPrivacySettings()
+                    }
+                )
             }
         }
     }
 
-    private var seatbeltProfileSection: some View {
+    private var sandboxPolicySummaryCard: some View {
         SurfaceCard(padding: 14) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.shield")
                         .foregroundStyle(appState.settings.useSandboxExec ? .blue : .secondary)
-                    Toggle("Seatbelt Sandbox (`sandbox-exec`)", isOn: $appState.settings.useSandboxExec)
+                    Text("隔离保护与清理策略")
                         .font(.headline)
                     Spacer()
                     StatusPill(
-                        title: appState.settings.useSandboxExec ? "Enabled" : "Off (Default)",
+                        title: appState.settings.useSandboxExec ? "写入保护已开启" : "写入保护已关闭",
                         tint: appState.settings.useSandboxExec ? .blue : .secondary
                     )
+                    StatusPill(
+                        title: appState.settings.autoCleanupAfterJob ? "作业后自动清理" : "手动清理",
+                        tint: appState.settings.autoCleanupAfterJob ? .green : .secondary
+                    )
+                    Button("管理设置") {
+                        openSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
 
-                Text("Per-run directory & cache isolation (HOME, TMPDIR, work, and tool caches) is always active. Enabling optional Seatbelt (`sandbox-exec`) blocks `osascript` / Finder AppleEvents used by `create-dmg` and Tauri `bundle_dmg.sh`.")
+                Text(SemanticCopy.sandboxSummaryDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text(SemanticCopy.sandboxBoundaryHonestNotice)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -355,16 +402,17 @@ struct StorageSandboxView: View {
 
                 DisclosureGroup(isExpanded: $showSeatbeltPreview) {
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("When enabled, uses a permissive blacklist protecting ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/Desktop, ~/Documents, ~/Downloads, ~/Pictures, ~/Movies, ~/Music, and core OS directories.")
+                        HStack(alignment: .top) {
+                            Text(SemanticCopy.sandboxTechnicalNote)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                             Spacer()
                             Button {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(appState.sampleSeatbeltProfile, forType: .string)
                             } label: {
-                                Label("Copy Profile", systemImage: "doc.on.doc")
+                                Label("复制策略", systemImage: "doc.on.doc")
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -389,7 +437,7 @@ struct StorageSandboxView: View {
                     }
                     .padding(.top, 10)
                 } label: {
-                    Text("Seatbelt (`sandbox-exec`) Profile Preview")
+                    Text(SemanticCopy.sandboxTechnicalDisclosureTitle)
                         .font(.subheadline.weight(.medium))
                 }
             }

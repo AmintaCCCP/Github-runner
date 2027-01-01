@@ -5,6 +5,7 @@ import GithubRunnerCore
 struct MenuBarView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         let snapshot = appState.coordinatorSnapshot
@@ -32,7 +33,7 @@ struct MenuBarView: View {
                 Spacer(minLength: 6)
 
                 if appState.isAuthenticated {
-                    Toggle("", isOn: Binding(
+                    Toggle("本地 Mac 运行器", isOn: Binding(
                         get: { snapshot.isGlobalSwitchEnabled },
                         set: { enabled in
                             Task { await appState.setGlobalSwitch(enabled) }
@@ -41,8 +42,59 @@ struct MenuBarView: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .labelsHidden()
+                    .accessibilityLabel("本地 Mac 运行器开关")
                     .disabled(snapshot.isTransitioning)
                 }
+            }
+
+            if let error = appState.globalSwitchError {
+                let hasNoManaged = appState.managedRepositories.isEmpty
+                InlineBanner(
+                    message: error,
+                    systemImage: "exclamationmark.triangle.fill",
+                    tint: .red,
+                    actionTitle: hasNoManaged ? "前往仓库接管" : "重试",
+                    actionDisabled: !hasNoManaged && snapshot.isTransitioning,
+                    onAction: {
+                        if hasNoManaged {
+                            appState.navigateToRepositories(filter: .macOS)
+                            NSApp.activate()
+                            openWindow(id: "main")
+                        } else {
+                            Task { await appState.setGlobalSwitch(true) }
+                        }
+                    },
+                    onDismiss: {
+                        appState.globalSwitchError = nil
+                        appState.globalSwitchErrorDetails = []
+                    },
+                    compact: true
+                )
+            } else if let pausedReason = appState.autoPausedReason {
+                InlineBanner(
+                    message: pausedReason,
+                    systemImage: "battery.25percent",
+                    tint: .orange,
+                    compact: true
+                )
+            }
+
+            if let cleanup = appState.lastCleanupResult, !cleanup.errors.isEmpty {
+                InlineBanner(
+                    message: "磁盘清理遇到 \(cleanup.errors.count) 项失败，请打开存储页面查看详情。",
+                    systemImage: "exclamationmark.triangle.fill",
+                    tint: .orange,
+                    actionTitle: "查看详情",
+                    onAction: {
+                        appState.navigateToStorage()
+                        NSApp.activate()
+                        openWindow(id: "main")
+                    },
+                    onDismiss: {
+                        appState.lastCleanupResult = nil
+                    },
+                    compact: true
+                )
             }
 
             Divider()
@@ -51,7 +103,7 @@ struct MenuBarView: View {
                 let listHeight = min(CGFloat(sessions.count) * 26, 120)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Active Runners")
+                        Text("活跃运行器")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -65,14 +117,14 @@ struct MenuBarView: View {
                             ForEach(sessions) { session in
                                 HStack(spacing: 8) {
                                     Circle()
-                                        .fill(session.state == .runningJob ? Color.orange : Color.green)
+                                        .fill(session.state.statusTint)
                                         .frame(width: 7, height: 7)
                                     Text(session.repositoryFullName)
                                         .font(.caption.weight(.medium))
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                     Spacer(minLength: 6)
-                                    Text(session.currentJobName ?? session.state.displayTitle)
+                                    Text(session.currentJobName ?? SemanticCopy.sessionStateTitle(session.state))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -90,7 +142,7 @@ struct MenuBarView: View {
                     Image(systemName: "moon.zzz")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text(appState.isAuthenticated ? "No local runners active (cloud fallback)" : "Sign in to enable local runners")
+                    Text(appState.isAuthenticated ? "暂无活跃本地运行器（云端回退中）" : "请先登录 GitHub 账号以启用本地运行器")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -106,7 +158,7 @@ struct MenuBarView: View {
                     Image(systemName: "internaldrive")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("Reclaimable Disk")
+                    Text("可回收磁盘")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -118,35 +170,51 @@ struct MenuBarView: View {
                 Button {
                     appState.runSafeCleanup()
                 } label: {
-                    Text("Clean")
-                        .font(.caption2.weight(.semibold))
+                    if appState.isCleaningStorage {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Text("清理")
+                            .font(.caption2.weight(.semibold))
+                    }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
-                .disabled(appState.storageBreakdown.reclaimableSandboxesBytes == 0)
+                .disabled(appState.isCleaningStorage || appState.storageBreakdown.reclaimableSandboxesBytes == 0)
             }
 
             Divider()
 
             HStack(spacing: 8) {
                 Button {
-                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.activate()
                     openWindow(id: "main")
                 } label: {
-                    Label("Open Window", systemImage: "macwindow")
+                    Label("打开窗口", systemImage: "macwindow")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
                 Button {
-                    NSApp.terminate(nil)
+                    NSApp.activate()
+                    openSettings()
                 } label: {
-                    Label("Quit", systemImage: "power")
+                    Image(systemName: "gearshape")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Quit GithubRunner and fall back to GitHub cloud runners")
+                .help("打开设置（⌘,）")
+                .accessibilityLabel("打开设置")
+
+                Button {
+                    NSApp.terminate(nil)
+                } label: {
+                    Label("退出", systemImage: "power")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("退出 GithubRunner 并切换回 GitHub 云端运行器")
             }
         }
         .padding(14)
@@ -156,14 +224,20 @@ struct MenuBarView: View {
 
     private var statusSubtitle: String {
         if !appState.isAuthenticated {
-            return "Not Connected"
+            return "未连接账号"
         }
         if appState.coordinatorSnapshot.isTransitioning {
-            return "Switching..."
+            return "状态切换中…"
         }
         if appState.coordinatorSnapshot.isGlobalSwitchEnabled {
-            return "Local-First Active (\(appState.managedRepositories.count) repos)"
+            if appState.isPreventingSleep {
+                return "本地构建中 • 防休眠已激活"
+            }
+            return "本地优先运行中（\(appState.managedRepositories.count) 个仓库）"
         }
-        return "Cloud Fallback Active"
+        if appState.autoPausedReason != nil {
+            return "已自动暂停（云端回退）"
+        }
+        return "云端回退模式"
     }
 }
