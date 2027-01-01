@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public struct SeatbeltProfileConfiguration: Equatable, Sendable {
     public let sandboxRoot: URL
@@ -205,9 +210,48 @@ public struct SeatbeltProfileBuilder: Sendable {
     }
 
     private func standardizedAndResolvedPaths(for url: URL) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+
+        func appendWithPrivateAlias(_ rawPath: String) {
+            let trimmed = rawPath.count > 1 && rawPath.hasSuffix("/")
+                ? String(rawPath.dropLast())
+                : rawPath
+            if seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+
+            // macOS Foundation 的 resolvingSymlinksInPath() 会移除 /var、/tmp、/etc 的 /private 前缀，
+            // 但 Seatbelt 内核按真实 vnode 路径（/private/var 等）匹配，必须同时生成两种形式。
+            for prefix in ["/var", "/tmp", "/etc"] {
+                if trimmed == prefix || trimmed.hasPrefix(prefix + "/") {
+                    let privateVariant = "/private" + trimmed
+                    if seen.insert(privateVariant).inserted {
+                        result.append(privateVariant)
+                    }
+                } else if trimmed == "/private" + prefix || trimmed.hasPrefix("/private" + prefix + "/") {
+                    let shortVariant = String(trimmed.dropFirst("/private".count))
+                    if seen.insert(shortVariant).inserted {
+                        result.append(shortVariant)
+                    }
+                }
+            }
+        }
+
         let standardized = url.standardizedFileURL.path
+        appendWithPrivateAlias(standardized)
+
         let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
-        return resolved == standardized ? [standardized] : [standardized, resolved]
+        appendWithPrivateAlias(resolved)
+
+        #if canImport(Darwin) || canImport(Glibc)
+        if let realCPath = realpath(standardized, nil) {
+            defer { free(realCPath) }
+            appendWithPrivateAlias(String(cString: realCPath))
+        }
+        #endif
+
+        return result
     }
 
     private func buildDeniedReadDirectories(hostHomeDirectory: URL) -> [String] {

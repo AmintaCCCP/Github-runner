@@ -838,7 +838,12 @@ final class RunnerCoordinatorTests: XCTestCase {
         let deadlineB = Date().addingTimeInterval(3.0)
         while Date() < deadlineB {
             let snap = await coordinatorB.snapshot()
-            if snap.completedJobs.contains(where: { $0.status == .succeeded }) { break }
+            let flakySucceeded = snap.completedJobs.contains {
+                $0.repositoryFullName == flakyRepo.fullName && $0.status == .succeeded
+            }
+            let flakyReset = snap.repositoryStatuses[flakyRepo.fullName]?.lifecycleState == .active
+                && snap.repositoryStatuses[flakyRepo.fullName]?.consecutiveFailures == 0
+            if flakySucceeded && flakyReset { break }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
 
