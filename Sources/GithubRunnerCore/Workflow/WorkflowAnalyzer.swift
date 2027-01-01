@@ -3,12 +3,20 @@ import Foundation
 public struct WorkflowAnalysisResult: Equatable, Sendable {
     public let isAlreadyManaged: Bool
     public let macOSJobs: [MacOSJobMatch]
+    public let hasResolverJob: Bool
 
     public var hasMacOSJobs: Bool { !macOSJobs.isEmpty }
+    public var unmanagedMacOSJobs: [MacOSJobMatch] { macOSJobs.filter { !$0.isManaged } }
+    public var hasUnmanagedMacOSJobs: Bool { !unmanagedMacOSJobs.isEmpty }
 
-    public init(isAlreadyManaged: Bool, macOSJobs: [MacOSJobMatch]) {
+    public init(
+        isAlreadyManaged: Bool,
+        macOSJobs: [MacOSJobMatch],
+        hasResolverJob: Bool = false
+    ) {
         self.isAlreadyManaged = isAlreadyManaged
         self.macOSJobs = macOSJobs
+        self.hasResolverJob = hasResolverJob
     }
 }
 
@@ -19,16 +27,21 @@ public struct WorkflowAnalyzer: Sendable {
     public init() {}
 
     public func analyze(yaml: String) -> WorkflowAnalysisResult {
-        let isManaged = yaml.contains(Self.managedMarker)
+        let hasFileManagedMarker = yaml.contains(Self.managedMarker)
             || yaml.contains("\(Self.resolverJobName):")
             || yaml.contains("vars.\(AppSettings.actionsVariableName)")
 
         let lines = yaml.components(separatedBy: .newlines)
         guard let jobsHeaderIndex = findTopLevelJobsIndex(in: lines) else {
-            return WorkflowAnalysisResult(isAlreadyManaged: isManaged, macOSJobs: [])
+            return WorkflowAnalysisResult(
+                isAlreadyManaged: hasFileManagedMarker,
+                macOSJobs: [],
+                hasResolverJob: false
+            )
         }
 
         let jobBlocks = parseJobBlocks(lines: lines, jobsHeaderIndex: jobsHeaderIndex)
+        let hasResolverJob = jobBlocks.contains { $0.name == Self.resolverJobName }
         var matches: [MacOSJobMatch] = []
 
         for block in jobBlocks {
@@ -40,7 +53,21 @@ public struct WorkflowAnalyzer: Sendable {
             }
         }
 
-        return WorkflowAnalysisResult(isAlreadyManaged: isManaged, macOSJobs: matches)
+        // 任务级接管判定：仅当不存在未接管 macOS 任务时才认为整个工作流已接管，
+        // 避免已有 resolve-macos-runner 后新增的 macOS 任务被误判为已接管。
+        let hasUnmanaged = matches.contains { !$0.isManaged }
+        let isManaged: Bool
+        if matches.isEmpty {
+            isManaged = hasFileManagedMarker || hasResolverJob
+        } else {
+            isManaged = !hasUnmanaged && (hasFileManagedMarker || hasResolverJob || matches.allSatisfy(\.isManaged))
+        }
+
+        return WorkflowAnalysisResult(
+            isAlreadyManaged: isManaged,
+            macOSJobs: matches,
+            hasResolverJob: hasResolverJob
+        )
     }
 
     // MARK: - Internal Parsing Helpers
@@ -146,6 +173,7 @@ public struct WorkflowAnalyzer: Sendable {
 
     private func analyzeJobBlock(_ block: JobBlock, allBlocks: [JobBlock], lines: [String]) -> MacOSJobMatch? {
         var runsOnValue: String?
+        var runsOnLineIndex: Int?
         let matrixHasMacOS = blockContainsMacOSMatrix(block, allBlocks: allBlocks, lines: lines)
 
         for i in block.startLineIndex..<block.endLineIndex {
@@ -157,11 +185,34 @@ public struct WorkflowAnalyzer: Sendable {
             if cleaned.hasPrefix("runs-on:") {
                 let rawValue = cleaned.dropFirst("runs-on:".count).trimmingCharacters(in: .whitespaces)
                 runsOnValue = rawValue
+                runsOnLineIndex = i
                 break
             }
         }
 
-        guard let value = runsOnValue, !value.isEmpty else { return nil }
+        guard let value = runsOnValue, let runsOnIdx = runsOnLineIndex else { return nil }
+
+        // 支持 YAML 多行块序列格式的 runs-on:
+        if value.isEmpty {
+            let labels = extractBlockSequenceItems(
+                startAfter: runsOnIdx,
+                blockEnd: block.endLineIndex,
+                propertyIndent: block.propertyIndent,
+                lines: lines
+            )
+            guard !labels.isEmpty, labels.contains(where: { isMacOSLabel($0) }) else {
+                return nil
+            }
+            let normalizedArray = "[\(labels.joined(separator: ", "))]"
+            return MacOSJobMatch(
+                jobName: block.name,
+                originalRunsOn: normalizedArray,
+                isMatrix: false,
+                matrixVariable: nil,
+                needsOutputExpression: nil,
+                isManaged: false
+            )
+        }
 
         // Already dynamic with LOCAL_RUNNER_ENABLED or resolve-macos-runner
         if value.contains("resolve-macos-runner") || value.contains(AppSettings.actionsVariableName) {
@@ -169,7 +220,8 @@ public struct WorkflowAnalyzer: Sendable {
                 jobName: block.name,
                 originalRunsOn: value,
                 isMatrix: value.contains("matrix."),
-                matrixVariable: extractMatrixVariable(from: value)
+                matrixVariable: extractMatrixVariable(from: value),
+                isManaged: true
             )
         }
 
@@ -183,7 +235,8 @@ public struct WorkflowAnalyzer: Sendable {
                     jobName: block.name,
                     originalRunsOn: value,
                     isMatrix: true,
-                    matrixVariable: matrixVar
+                    matrixVariable: matrixVar,
+                    isManaged: false
                 )
             }
             return nil
@@ -201,7 +254,8 @@ public struct WorkflowAnalyzer: Sendable {
                     originalRunsOn: value,
                     isMatrix: false,
                     matrixVariable: nil,
-                    needsOutputExpression: needsRef.fullExpression
+                    needsOutputExpression: needsRef.fullExpression,
+                    isManaged: false
                 )
             }
             return nil
@@ -214,11 +268,66 @@ public struct WorkflowAnalyzer: Sendable {
                 jobName: block.name,
                 originalRunsOn: value,
                 isMatrix: false,
-                matrixVariable: nil
+                matrixVariable: nil,
+                isManaged: false
             )
         }
 
         return nil
+    }
+
+    func findBlockSequenceRange(
+        startAfter headerLineIndex: Int,
+        blockEnd: Int,
+        propertyIndent: Int,
+        lines: [String]
+    ) -> ClosedRange<Int>? {
+        var lastItemIndex: Int?
+        for j in (headerLineIndex + 1)..<blockEnd {
+            let subLine = lines[j]
+            let subTrimmed = stripComment(subLine).trimmingCharacters(in: .whitespaces)
+            if subTrimmed.isEmpty {
+                continue
+            }
+            let subIndent = leadingSpaces(subLine)
+            if subIndent < propertyIndent || (subIndent == propertyIndent && !subTrimmed.hasPrefix("-")) {
+                break
+            }
+            if subTrimmed.hasPrefix("-") {
+                lastItemIndex = j
+            } else {
+                break
+            }
+        }
+        guard let lastItemIndex else { return nil }
+        return (headerLineIndex + 1)...lastItemIndex
+    }
+
+    private func extractBlockSequenceItems(
+        startAfter headerLineIndex: Int,
+        blockEnd: Int,
+        propertyIndent: Int,
+        lines: [String]
+    ) -> [String] {
+        guard let range = findBlockSequenceRange(
+            startAfter: headerLineIndex,
+            blockEnd: blockEnd,
+            propertyIndent: propertyIndent,
+            lines: lines
+        ) else {
+            return []
+        }
+
+        var items: [String] = []
+        for j in range {
+            let subTrimmed = stripComment(lines[j]).trimmingCharacters(in: .whitespaces)
+            guard subTrimmed.hasPrefix("-") else { continue }
+            let item = trimQuotes(String(subTrimmed.dropFirst()).trimmingCharacters(in: .whitespaces))
+            if !item.isEmpty {
+                items.append(item)
+            }
+        }
+        return items
     }
 
     private func blockContainsMacOSMatrix(_ block: JobBlock, allBlocks: [JobBlock], lines: [String]) -> Bool {
@@ -400,11 +509,24 @@ public struct WorkflowAnalyzer: Sendable {
         return lower.hasPrefix("macos-") || lower.hasPrefix("xcode-")
     }
 
-    func isMacOSInlineArray(_ raw: String) -> Bool {
+    /// 解析 YAML 行内数组（如 `[macos-15, "arm64"]` 或 `[]`）；非数组格式返回 `nil`。
+    func parseInlineArray(_ raw: String) -> [String]? {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        guard trimmed.hasPrefix("[") && trimmed.hasSuffix("]") else { return false }
-        let inner = trimmed.dropFirst().dropLast()
-        let parts = inner.split(separator: ",").map { trimQuotes(String($0).trimmingCharacters(in: .whitespaces)) }
+        guard trimmed.count >= 2, trimmed.hasPrefix("["), trimmed.hasSuffix("]") else {
+            return nil
+        }
+        let inner = trimmed.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
+        if inner.isEmpty {
+            return []
+        }
+        return inner
+            .split(separator: ",")
+            .map { trimQuotes(String($0).trimmingCharacters(in: .whitespaces)) }
+            .filter { !$0.isEmpty }
+    }
+
+    func isMacOSInlineArray(_ raw: String) -> Bool {
+        guard let parts = parseInlineArray(raw) else { return false }
         return parts.contains { isMacOSLabel($0) }
     }
 

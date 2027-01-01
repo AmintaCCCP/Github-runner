@@ -6,6 +6,7 @@ import FoundationNetworking
 public enum GitHubAPIError: Error, LocalizedError, Equatable, Sendable {
     case invalidURL(String)
     case unauthorized
+    case missingRequiredScopes([String])
     case notFound(String)
     case httpError(statusCode: Int, message: String)
     case decodingError(String)
@@ -16,6 +17,9 @@ public enum GitHubAPIError: Error, LocalizedError, Equatable, Sendable {
             return "Invalid GitHub API URL: \(path)"
         case .unauthorized:
             return "GitHub authentication failed. Verify your PAT has `repo` and `workflow` scopes."
+        case .missingRequiredScopes(let scopes):
+            let missingList = scopes.joined(separator: ", ")
+            return "GitHub 令牌缺少必需权限（\(missingList)）。请重新生成包含 `repo` 与 `workflow` 权限的 Personal Access Token。"
         case .notFound(let resource):
             return "GitHub resource not found: \(resource)"
         case .httpError(let statusCode, let message):
@@ -28,7 +32,10 @@ public enum GitHubAPIError: Error, LocalizedError, Equatable, Sendable {
 
 public protocol GitHubAPIClient: Sendable {
     func validateToken() async throws -> GitHubUser
+    func validateTokenWithScopes() async throws -> TokenValidationResult
     func listRepositories(page: Int, perPage: Int) async throws -> [Repository]
+    func listRepositoriesPage(page: Int, perPage: Int) async throws -> RepositoryPage
+    func getRepository(owner: String, repo: String) async throws -> Repository
     func listWorkflowFiles(owner: String, repo: String) async throws -> [GitHubContentItem]
     func getFileContent(owner: String, repo: String, path: String, ref: String?) async throws -> GitHubContentItem
     func listOpenPullRequests(owner: String, repo: String) async throws -> [PullRequestSummary]
@@ -61,8 +68,28 @@ public protocol GitHubAPIClient: Sendable {
 }
 
 public extension GitHubAPIClient {
+    func validateTokenWithScopes() async throws -> TokenValidationResult {
+        let user = try await validateToken()
+        return TokenValidationResult(user: user, scopes: nil, missingRequiredScopes: [])
+    }
+
     func listRepositories() async throws -> [Repository] {
         try await listRepositories(page: 1, perPage: 100)
+    }
+
+    func listRepositoriesPage(page: Int = 1, perPage: Int = 40) async throws -> RepositoryPage {
+        let repos = try await listRepositories(page: page, perPage: perPage)
+        return RepositoryPage(
+            repositories: repos,
+            page: page,
+            perPage: perPage,
+            nextPage: nil,
+            lastPage: nil
+        )
+    }
+
+    func getRepository(owner: String, repo: String) async throws -> Repository {
+        throw GitHubAPIError.notFound("\(owner)/\(repo)")
     }
 
     func getFileContent(owner: String, repo: String, path: String) async throws -> GitHubContentItem {
@@ -89,12 +116,46 @@ public final class DefaultGitHubAPIClient: GitHubAPIClient, Sendable {
         self.decoder = dec
     }
 
+    public static let requiredOAuthScopes: [String] = ["repo", "workflow"]
+
     public func validateToken() async throws -> GitHubUser {
-        try await requestJSON(method: "GET", path: "/user")
+        let result = try await validateTokenWithScopes()
+        if !result.missingRequiredScopes.isEmpty {
+            throw GitHubAPIError.missingRequiredScopes(result.missingRequiredScopes)
+        }
+        return result.user
+    }
+
+    public func validateTokenWithScopes() async throws -> TokenValidationResult {
+        let response = try await sendRaw(method: "GET", path: "/user")
+        let user: GitHubUser
+        do {
+            user = try decoder.decode(GitHubUser.self, from: response.body)
+        } catch {
+            throw GitHubAPIError.decodingError("\(error)")
+        }
+
+        // 仅当响应包含 X-OAuth-Scopes 头时（经典 PAT / OAuth Token）解析并校验所需权限范围；
+        // 细粒度 PAT 不会返回该响应头，返回 scopes = nil 以避免误阻断。
+        guard let rawScopes = response.headerValue(for: "X-OAuth-Scopes") else {
+            return TokenValidationResult(user: user, scopes: nil, missingRequiredScopes: [])
+        }
+
+        let parsedScopes = Self.parseOAuthScopes(rawScopes)
+        let missing = Self.requiredOAuthScopes.filter { !parsedScopes.contains($0) }
+        return TokenValidationResult(
+            user: user,
+            scopes: parsedScopes,
+            missingRequiredScopes: missing
+        )
     }
 
     public func listRepositories(page: Int = 1, perPage: Int = 100) async throws -> [Repository] {
-        try await requestJSON(
+        try await listRepositoriesPage(page: page, perPage: perPage).repositories
+    }
+
+    public func listRepositoriesPage(page: Int = 1, perPage: Int = 40) async throws -> RepositoryPage {
+        let response = try await sendRaw(
             method: "GET",
             path: "/user/repos",
             queryItems: [
@@ -104,6 +165,27 @@ public final class DefaultGitHubAPIClient: GitHubAPIClient, Sendable {
                 URLQueryItem(name: "per_page", value: String(perPage)),
                 URLQueryItem(name: "page", value: String(page))
             ]
+        )
+        let repositories: [Repository]
+        do {
+            repositories = try decoder.decode([Repository].self, from: response.body)
+        } catch {
+            throw GitHubAPIError.decodingError("\(error)")
+        }
+        let pagination = Self.parseLinkPagination(response.headerValue(for: "Link"))
+        return RepositoryPage(
+            repositories: repositories,
+            page: page,
+            perPage: perPage,
+            nextPage: pagination.nextPage,
+            lastPage: pagination.lastPage
+        )
+    }
+
+    public func getRepository(owner: String, repo: String) async throws -> Repository {
+        try await requestJSON(
+            method: "GET",
+            path: "/repos/\(owner)/\(repo)"
         )
     }
 
@@ -346,5 +428,44 @@ public final class DefaultGitHubAPIClient: GitHubAPIClient, Sendable {
     private func extractGitHubErrorMessage(from data: Data) -> String? {
         struct ErrorPayload: Decodable { let message: String? }
         return try? JSONDecoder().decode(ErrorPayload.self, from: data).message
+    }
+
+    static func parseOAuthScopes(_ headerValue: String) -> Set<String> {
+        let parts = headerValue
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        return Set(parts)
+    }
+
+    static func parseLinkPagination(_ linkHeader: String?) -> (nextPage: Int?, lastPage: Int?) {
+        guard let linkHeader, !linkHeader.isEmpty else {
+            return (nil, nil)
+        }
+        var nextPage: Int?
+        var lastPage: Int?
+
+        for segment in linkHeader.split(separator: ",") {
+            let parts = segment.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard let urlPart = parts.first,
+                  urlPart.hasPrefix("<"),
+                  urlPart.hasSuffix(">") else {
+                continue
+            }
+            let urlString = String(urlPart.dropFirst().dropLast())
+            guard let components = URLComponents(string: urlString),
+                  let pageValue = components.queryItems?.first(where: { $0.name == "page" })?.value,
+                  let pageNumber = Int(pageValue) else {
+                continue
+            }
+            for param in parts.dropFirst() {
+                if param == #"rel="next""# || param == "rel=next" {
+                    nextPage = pageNumber
+                } else if param == #"rel="last""# || param == "rel=last" {
+                    lastPage = pageNumber
+                }
+            }
+        }
+        return (nextPage, lastPage)
     }
 }

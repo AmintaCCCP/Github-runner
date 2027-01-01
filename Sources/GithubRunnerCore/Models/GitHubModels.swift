@@ -345,19 +345,22 @@ public struct MacOSJobMatch: Equatable, Sendable, Identifiable {
     public let isMatrix: Bool
     public let matrixVariable: String?
     public let needsOutputExpression: String?
+    public let isManaged: Bool
 
     public init(
         jobName: String,
         originalRunsOn: String,
         isMatrix: Bool = false,
         matrixVariable: String? = nil,
-        needsOutputExpression: String? = nil
+        needsOutputExpression: String? = nil,
+        isManaged: Bool = false
     ) {
         self.jobName = jobName
         self.originalRunsOn = originalRunsOn
         self.isMatrix = isMatrix
         self.matrixVariable = matrixVariable
         self.needsOutputExpression = needsOutputExpression
+        self.isManaged = isManaged
     }
 }
 
@@ -398,6 +401,8 @@ public struct RepositoryWorkflowState: Identifiable, Equatable, Sendable {
     public let repository: Repository
     public let workflows: [DiscoveredWorkflow]
     public let variableState: LocalRunnerVariableState
+    public let inspectionWarnings: [String]
+    public let inspectionError: String?
 
     public var hasManagedWorkflows: Bool {
         workflows.contains { $0.status == .managed }
@@ -410,10 +415,97 @@ public struct RepositoryWorkflowState: Identifiable, Equatable, Sendable {
     public init(
         repository: Repository,
         workflows: [DiscoveredWorkflow],
-        variableState: LocalRunnerVariableState
+        variableState: LocalRunnerVariableState,
+        inspectionWarnings: [String] = [],
+        inspectionError: String? = nil
     ) {
         self.repository = repository
         self.workflows = workflows
         self.variableState = variableState
+        self.inspectionWarnings = inspectionWarnings
+        self.inspectionError = inspectionError
+    }
+}
+
+public struct RepositoryPage: Equatable, Sendable {
+    public let repositories: [Repository]
+    public let page: Int
+    public let perPage: Int
+    public let nextPage: Int?
+    public let lastPage: Int?
+
+    public var hasNextPage: Bool { nextPage != nil }
+
+    public init(
+        repositories: [Repository],
+        page: Int = 1,
+        perPage: Int = 40,
+        nextPage: Int? = nil,
+        lastPage: Int? = nil
+    ) {
+        self.repositories = repositories
+        self.page = page
+        self.perPage = perPage
+        self.nextPage = nextPage
+        self.lastPage = lastPage
+    }
+}
+
+public struct TokenValidationResult: Equatable, Sendable {
+    public let user: GitHubUser
+    /// 经典 PAT 或 OAuth Token 返回的权限集合；细粒度 PAT 无 `X-OAuth-Scopes` 响应头时为 `nil`。
+    public let scopes: Set<String>?
+    public let missingRequiredScopes: [String]
+
+    public var hasRequiredScopes: Bool {
+        missingRequiredScopes.isEmpty
+    }
+
+    public init(
+        user: GitHubUser,
+        scopes: Set<String>? = nil,
+        missingRequiredScopes: [String] = []
+    ) {
+        self.user = user
+        self.scopes = scopes
+        self.missingRequiredScopes = missingRequiredScopes
+    }
+}
+
+public struct RepositoryInspectionFailure: Equatable, Sendable, Identifiable {
+    public var id: Int { repository.id }
+    public let repository: Repository
+    public let errorDescription: String
+    public let statusCode: Int?
+    public let isRateLimited: Bool
+    public let isUnauthorized: Bool
+
+    public init(
+        repository: Repository,
+        errorDescription: String,
+        statusCode: Int? = nil,
+        isRateLimited: Bool = false,
+        isUnauthorized: Bool = false
+    ) {
+        self.repository = repository
+        self.errorDescription = errorDescription
+        self.statusCode = statusCode
+        self.isRateLimited = isRateLimited
+        self.isUnauthorized = isUnauthorized
+    }
+}
+
+public struct BatchRepositoryInspectionResult: Equatable, Sendable {
+    public let states: [RepositoryWorkflowState]
+    public let failures: [RepositoryInspectionFailure]
+
+    public var hasFailures: Bool { !failures.isEmpty }
+
+    public init(
+        states: [RepositoryWorkflowState],
+        failures: [RepositoryInspectionFailure] = []
+    ) {
+        self.states = states
+        self.failures = failures
     }
 }
