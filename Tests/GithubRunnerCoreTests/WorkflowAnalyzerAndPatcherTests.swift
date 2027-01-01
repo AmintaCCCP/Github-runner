@@ -651,7 +651,7 @@ final class WorkflowAnalyzerAndPatcherTests: XCTestCase {
         XCTAssertTrue(resolver.contains("if [ \"${IS_FORK}\" = \"true\" ] || [ -z \"${HEAD_REPO}\" ] || [ \"${HEAD_REPO}\" != \"${BASE_REPO}\" ]; then"))
 
         // 外部 Fork 检查必须在 CHECK_TOKEN 检查之前执行
-        let forkCheckRange = resolver.range(of: "EVENT_NAME\" = \"pull_request\"")
+        let forkCheckRange = resolver.range(of: "${EVENT_NAME}\" = \"pull_request\"")
         let tokenCheckRange = resolver.range(of: "if [ -n \"${CHECK_TOKEN}\" ]")
         XCTAssertNotNil(forkCheckRange)
         XCTAssertNotNil(tokenCheckRange)
