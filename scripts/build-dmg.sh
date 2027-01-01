@@ -67,11 +67,48 @@ echo "==> Staging DMG contents in ${STAGING_DIR}..."
 cp -R "${APP_BUNDLE}" "${STAGING_DIR}/${APP_NAME}.app"
 ln -s /Applications "${STAGING_DIR}/Applications"
 
+run_with_retry() {
+    local description="$1"
+    local cleanup_dmg="$2"
+    shift 2
+
+    local -a retry_delays=(2 3 5 8)
+    local max_attempts=$(( ${#retry_delays[@]} + 1 ))
+    local attempt=1
+    local status=0
+    local delay=0
+
+    while true; do
+        if [[ "${cleanup_dmg}" = "true" ]]; then
+            rm -f "${DMG_PATH}"
+        fi
+
+        if "$@"; then
+            return 0
+        else
+            status=$?
+        fi
+
+        if (( attempt >= max_attempts )); then
+            if [[ "${cleanup_dmg}" = "true" ]]; then
+                rm -f "${DMG_PATH}"
+            fi
+            echo "Error: ${description} failed after ${max_attempts} attempts (exit code ${status})." >&2
+            return "${status}"
+        fi
+
+        delay="${retry_delays[$((attempt - 1))]}"
+        echo "Warning: ${description} failed on attempt ${attempt}/${max_attempts} (exit code ${status}); retrying in ${delay}s..." >&2
+        sleep "${delay}"
+        attempt=$((attempt + 1))
+    done
+}
+
 mkdir -p "${DIST_DIR}"
-rm -f "${DMG_PATH}"
 
 echo "==> Creating compressed DMG installer at ${DMG_PATH}..."
-hdiutil create \
+run_with_retry "hdiutil create" "true" \
+    hdiutil create \
     -volname "${APP_NAME}" \
     -srcfolder "${STAGING_DIR}" \
     -ov \
@@ -79,7 +116,9 @@ hdiutil create \
     "${DMG_PATH}"
 
 echo "==> Verifying DMG image..."
-hdiutil verify "${DMG_PATH}"
+sleep 1
+run_with_retry "hdiutil verify" "false" \
+    hdiutil verify "${DMG_PATH}"
 
 if [[ "${WRITE_CHECKSUM}" = "true" ]]; then
     echo "==> Generating SHA-256 checksum for DMG..."
