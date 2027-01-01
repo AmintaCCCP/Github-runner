@@ -5,67 +5,157 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 顶层最小权限：默认仅授予仓库只读权限
+permissions:
+  contents: read
+
+# 并发控制：仅对 pull_request 取消被新提交取代的旧运行，保留默认分支 push 与手动触发不被中断
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # managed-by: github-local-runner
   resolve-macos-runner:
+    name: Resolve macOS Runner
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
     outputs:
       use_local: ${{ steps.check.outputs.use_local }}
       runners: ${{ steps.check.outputs.runners }}
     steps:
       - id: check
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
           LOCAL_RUNNER_ENABLED: ${{ vars.LOCAL_RUNNER_ENABLED }}
           CHECK_TOKEN: ${{ secrets.LOCAL_RUNNER_CHECK_TOKEN }}
         run: |
+          set -euo pipefail
           USE_LOCAL="false"
-          if [ "${LOCAL_RUNNER_ENABLED}" = "true" ]; then
+
+          # 外部 Fork PR 安全拦截：严禁将外部 Fork PR 路由至本地 self-hosted Runner
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ "${HEAD_REPO}" != "${BASE_REPO}" ]; then
+            echo "检测到外部 Fork PR（${HEAD_REPO:-unknown} -> ${BASE_REPO}），强制回退至云端托管 Runner。"
+          elif [ "${LOCAL_RUNNER_ENABLED}" = "true" ]; then
             if [ -n "${CHECK_TOKEN}" ]; then
               ONLINE=$(curl -fsSL \
                 -H "Authorization: Bearer ${CHECK_TOKEN}" \
                 -H "Accept: application/vnd.github+json" \
-                "https://api.github.com/repos/${{ github.repository }}/actions/runners" \
+                "https://api.github.com/repos/${BASE_REPO}/actions/runners" \
                 | jq '[.runners[] | select(.status == "online" and (.labels | map(.name) | index("local-mac-runner")))] | length' 2>/dev/null || echo "0")
-              if [ "${ONLINE}" -gt 0 ]; then
+              if [[ "${ONLINE}" =~ ^[0-9]+$ ]] && [ "${ONLINE}" -gt 0 ]; then
                 USE_LOCAL="true"
               fi
             else
               USE_LOCAL="true"
             fi
           fi
+
           echo "use_local=${USE_LOCAL}" >> "$GITHUB_OUTPUT"
           if [ "${USE_LOCAL}" = "true" ]; then
             echo 'runners=["local"]' >> "$GITHUB_OUTPUT"
           else
-            echo 'runners=["macos-26", "macos-15"]' >> "$GITHUB_OUTPUT"
+            echo 'runners=["macos-15", "macos-26"]' >> "$GITHUB_OUTPUT"
           fi
 
-  build-and-test:
-    name: Build, Test & Package (${{ matrix.runner }})
-    needs: resolve-macos-runner
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: ${{ fromJSON(needs.resolve-macos-runner.outputs.runners) }}
-    runs-on: ${{ matrix.runner == 'local' && fromJSON('["self-hosted", "macOS", "local-mac-runner"]') || matrix.runner }}
+  lint:
+    name: Static Checks (Scripts & Workflows)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate Shell Scripts
+        run: |
+          set -euo pipefail
+          bash -n scripts/build-app.sh scripts/build-dmg.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S warning scripts/build-app.sh scripts/build-dmg.sh
+          fi
+
+      - name: Validate Python Scripts
+        run: |
+          set -euo pipefail
+          python3 -c "import ast, pathlib; ast.parse(pathlib.Path('scripts/generate-icon.py').read_text(encoding='utf-8'))"
+
+      - name: Validate YAML & Local Runner Contract
+        run: |
+          set -euo pipefail
+          ruby -EUTF-8 -KU -ryaml -e '
+            files = Dir.glob(".github/workflows/*.yml") + [".swiftlint.yml", ".pre-commit-config.yaml"].select { |f| File.exist?(f) }
+            files.each do |file|
+              doc = YAML.load_file(file)
+              raise "YAML 解析为空: #{file}" unless doc.is_a?(Hash)
+              puts "YAML 校验通过: #{file}"
+            end
+
+            ci_raw = File.read(".github/workflows/ci.yml")
+            raise "缺少 # managed-by: github-local-runner 标记" unless ci_raw.include?("# managed-by: github-local-runner")
+
+            ci = YAML.load_file(".github/workflows/ci.yml")
+            resolver = ci.dig("jobs", "resolve-macos-runner")
+            raise "缺少 resolve-macos-runner 作业" unless resolver.is_a?(Hash)
+            uses_steps = (resolver["steps"] || []).select { |s| s.is_a?(Hash) && s.key?("uses") }
+            raise "resolve-macos-runner 不允许包含 uses: 步骤" unless uses_steps.empty?
+            puts "resolve-macos-runner 零 uses: 校验通过"
+          '
+
+  # 本地自托管 Runner 构建路径（仅在本地 Runner 启用且在线、且非外部 Fork PR 时触发）
+  build-and-test-local:
+    name: Build, Test & Package (local)
+    needs: resolve-macos-runner
+    if: needs.resolve-macos-runner.outputs.use_local == 'true'
+    runs-on: [self-hosted, macOS, local-mac-runner]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Show Swift Version
-        run: swift --version
+        id: swift-version
+        run: |
+          set -euo pipefail
+          swift --version
+          SWIFT_HASH="$(swift --version | head -n 1 | shasum -a 256 | awk '{print $1}')"
+          echo "version=${SWIFT_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SwiftPM Build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: ${{ runner.os }}-local-swift-${{ steps.swift-version.outputs.version }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-local-swift-${{ steps.swift-version.outputs.version }}-
 
       - name: Build
         run: swift build
 
       - name: Run Unit Tests
         run: |
-          set -o pipefail
-          if ! swift test 2>&1 | tee /tmp/swift-test.log; then
-            grep -E '(error:|failed|XCTAssert)' /tmp/swift-test.log | head -n 30 | while IFS= read -r line; do
+          set -euo pipefail
+          LOG_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/swift-test.XXXXXX.log")"
+          trap 'rm -f "${LOG_FILE}"' EXIT
+          if ! swift test 2>&1 | tee "${LOG_FILE}"; then
+            grep -E '(error:|failed|XCTAssert)' "${LOG_FILE}" | head -n 30 | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit 1
+          fi
+
+      - name: SwiftLint (Advisory)
+        run: |
+          if command -v swiftlint >/dev/null 2>&1; then
+            swiftlint lint --config .swiftlint.yml || echo "::warning::SwiftLint 发现代码风格建议，请运行 make lint 查看详情"
+          else
+            echo "当前环境未安装 swiftlint，跳过 SwiftLint 建议检查。"
           fi
 
       - name: Build Ad-hoc Signed .app & Package .dmg
@@ -75,6 +165,7 @@ jobs:
 
       - name: Verify App Icon, Info.plist & Ad-hoc Code Signature
         run: |
+          set -euo pipefail
           test -s dist/GithubRunner.app/Contents/Resources/AppIcon.icns
           plutil -lint dist/GithubRunner.app/Contents/Info.plist
           ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' dist/GithubRunner.app/Contents/Info.plist)"
@@ -88,15 +179,311 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent dist/GithubRunner.app dist/GithubRunner.app.zip
 
       - name: Upload macOS DMG Installer Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: GithubRunner-macOS-dmg-${{ matrix.runner }}
+          name: GithubRunner-macOS-dmg-local
           path: dist/*.dmg
           if-no-files-found: error
 
       - name: Upload macOS App Bundle Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: GithubRunner-macOS-app-${{ matrix.runner }}
+          name: GithubRunner-macOS-app-local
           path: dist/GithubRunner.app.zip
           if-no-files-found: error
+
+  # 云端竞速路径 A：macos-15
+  build-and-test-macos15:
+    name: Build, Test & Package (macos-15)
+    needs: resolve-macos-runner
+    if: needs.resolve-macos-runner.outputs.use_local != 'true'
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check Sibling Cloud Runner Status
+        id: race-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SIBLING_JOB_NAME: Build, Test & Package (macos-26)
+        run: |
+          set -euo pipefail
+          SKIP="false"
+          SIBLING_PASSED=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+            | jq --arg name "${SIBLING_JOB_NAME}" '[.jobs[] | select(.name == $name and .status == "completed" and .conclusion == "success")] | length' 2>/dev/null || echo "0")
+          if [[ "${SIBLING_PASSED}" =~ ^[0-9]+$ ]] && [ "${SIBLING_PASSED}" -gt 0 ]; then
+            echo "同级云端分支（${SIBLING_JOB_NAME}）已完整通过，当前分支提前退出以节省 Runner 分钟数。"
+            SKIP="true"
+          fi
+          echo "skip=${SKIP}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        if: steps.race-check.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Show Swift Version
+        id: swift-version
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          swift --version
+          SWIFT_HASH="$(swift --version | head -n 1 | shasum -a 256 | awk '{print $1}')"
+          echo "version=${SWIFT_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SwiftPM Build
+        if: steps.race-check.outputs.skip != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: ${{ runner.os }}-macos-15-swift-${{ steps.swift-version.outputs.version }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-macos-15-swift-${{ steps.swift-version.outputs.version }}-
+
+      - name: Build
+        if: steps.race-check.outputs.skip != 'true'
+        run: swift build
+
+      - name: Run Unit Tests
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          LOG_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/swift-test.XXXXXX.log")"
+          trap 'rm -f "${LOG_FILE}"' EXIT
+          if ! swift test 2>&1 | tee "${LOG_FILE}"; then
+            grep -E '(error:|failed|XCTAssert)' "${LOG_FILE}" | head -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
+
+      - name: SwiftLint (Advisory)
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          if command -v swiftlint >/dev/null 2>&1; then
+            swiftlint lint --config .swiftlint.yml || echo "::warning::SwiftLint 发现代码风格建议，请运行 make lint 查看详情"
+          else
+            echo "当前环境未安装 swiftlint，跳过 SwiftLint 建议检查。"
+          fi
+
+      - name: Build Ad-hoc Signed .app & Package .dmg
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          chmod +x scripts/build-app.sh scripts/build-dmg.sh
+          ./scripts/build-dmg.sh
+
+      - name: Verify App Icon, Info.plist & Ad-hoc Code Signature
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          test -s dist/GithubRunner.app/Contents/Resources/AppIcon.icns
+          plutil -lint dist/GithubRunner.app/Contents/Info.plist
+          ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' dist/GithubRunner.app/Contents/Info.plist)"
+          test "${ICON_FILE}" = "AppIcon"
+          AE_USAGE="$(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' dist/GithubRunner.app/Contents/Info.plist)"
+          test -n "${AE_USAGE}"
+          codesign --verify --deep --strict dist/GithubRunner.app
+
+      - name: Archive .app Bundle as ZIP
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent dist/GithubRunner.app dist/GithubRunner.app.zip
+
+      - name: Upload macOS DMG Installer Artifact
+        if: steps.race-check.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GithubRunner-macOS-dmg-macos-15
+          path: dist/*.dmg
+          if-no-files-found: error
+
+      - name: Upload macOS App Bundle Artifact
+        if: steps.race-check.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GithubRunner-macOS-app-macos-15
+          path: dist/GithubRunner.app.zip
+          if-no-files-found: error
+
+  # 云端竞速路径 B：macos-26
+  build-and-test-macos26:
+    name: Build, Test & Package (macos-26)
+    needs: resolve-macos-runner
+    if: needs.resolve-macos-runner.outputs.use_local != 'true'
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check Sibling Cloud Runner Status
+        id: race-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SIBLING_JOB_NAME: Build, Test & Package (macos-15)
+        run: |
+          set -euo pipefail
+          SKIP="false"
+          SIBLING_PASSED=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+            | jq --arg name "${SIBLING_JOB_NAME}" '[.jobs[] | select(.name == $name and .status == "completed" and .conclusion == "success")] | length' 2>/dev/null || echo "0")
+          if [[ "${SIBLING_PASSED}" =~ ^[0-9]+$ ]] && [ "${SIBLING_PASSED}" -gt 0 ]; then
+            echo "同级云端分支（${SIBLING_JOB_NAME}）已完整通过，当前分支提前退出以节省 Runner 分钟数。"
+            SKIP="true"
+          fi
+          echo "skip=${SKIP}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        if: steps.race-check.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Show Swift Version
+        id: swift-version
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          swift --version
+          SWIFT_HASH="$(swift --version | head -n 1 | shasum -a 256 | awk '{print $1}')"
+          echo "version=${SWIFT_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SwiftPM Build
+        if: steps.race-check.outputs.skip != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: ${{ runner.os }}-macos-26-swift-${{ steps.swift-version.outputs.version }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-macos-26-swift-${{ steps.swift-version.outputs.version }}-
+
+      - name: Build
+        if: steps.race-check.outputs.skip != 'true'
+        run: swift build
+
+      - name: Run Unit Tests
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          LOG_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/swift-test.XXXXXX.log")"
+          trap 'rm -f "${LOG_FILE}"' EXIT
+          if ! swift test 2>&1 | tee "${LOG_FILE}"; then
+            grep -E '(error:|failed|XCTAssert)' "${LOG_FILE}" | head -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
+
+      - name: SwiftLint (Advisory)
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          if command -v swiftlint >/dev/null 2>&1; then
+            swiftlint lint --config .swiftlint.yml || echo "::warning::SwiftLint 发现代码风格建议，请运行 make lint 查看详情"
+          else
+            echo "当前环境未安装 swiftlint，跳过 SwiftLint 建议检查。"
+          fi
+
+      - name: Build Ad-hoc Signed .app & Package .dmg
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          chmod +x scripts/build-app.sh scripts/build-dmg.sh
+          ./scripts/build-dmg.sh
+
+      - name: Verify App Icon, Info.plist & Ad-hoc Code Signature
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          test -s dist/GithubRunner.app/Contents/Resources/AppIcon.icns
+          plutil -lint dist/GithubRunner.app/Contents/Info.plist
+          ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' dist/GithubRunner.app/Contents/Info.plist)"
+          test "${ICON_FILE}" = "AppIcon"
+          AE_USAGE="$(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' dist/GithubRunner.app/Contents/Info.plist)"
+          test -n "${AE_USAGE}"
+          codesign --verify --deep --strict dist/GithubRunner.app
+
+      - name: Archive .app Bundle as ZIP
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent dist/GithubRunner.app dist/GithubRunner.app.zip
+
+      - name: Upload macOS DMG Installer Artifact
+        if: steps.race-check.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GithubRunner-macOS-dmg-macos-26
+          path: dist/*.dmg
+          if-no-files-found: error
+
+      - name: Upload macOS App Bundle Artifact
+        if: steps.race-check.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GithubRunner-macOS-app-macos-26
+          path: dist/GithubRunner.app.zip
+          if-no-files-found: error
+
+  # 必需汇聚门禁：分支保护应将 CI Gate 设为必需状态检查
+  ci-gate:
+    name: CI Gate
+    needs:
+      - resolve-macos-runner
+      - lint
+      - build-and-test-local
+      - build-and-test-macos15
+      - build-and-test-macos26
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Evaluate CI Results
+        env:
+          RESOLVE_RESULT: ${{ needs.resolve-macos-runner.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          USE_LOCAL: ${{ needs.resolve-macos-runner.outputs.use_local }}
+          LOCAL_RESULT: ${{ needs.build-and-test-local.result }}
+          MACOS15_RESULT: ${{ needs.build-and-test-macos15.result }}
+          MACOS26_RESULT: ${{ needs.build-and-test-macos26.result }}
+        run: |
+          set -euo pipefail
+          echo "resolve-macos-runner: ${RESOLVE_RESULT}"
+          echo "lint:                 ${LINT_RESULT}"
+          echo "use_local:            ${USE_LOCAL}"
+          echo "build-and-test-local: ${LOCAL_RESULT}"
+          echo "build-and-test-15:    ${MACOS15_RESULT}"
+          echo "build-and-test-26:    ${MACOS26_RESULT}"
+
+          if [ "${RESOLVE_RESULT}" != "success" ]; then
+            echo "::error::resolve-macos-runner 未成功（${RESOLVE_RESULT}）"
+            exit 1
+          fi
+
+          if [ "${LINT_RESULT}" != "success" ]; then
+            echo "::error::静态检查 lint 未通过（${LINT_RESULT}）"
+            exit 1
+          fi
+
+          if [ "${USE_LOCAL}" = "true" ]; then
+            if [ "${LOCAL_RESULT}" = "success" ]; then
+              echo "本地 macOS Runner 构建与测试通过。"
+              exit 0
+            fi
+            echo "::error::本地 macOS Runner 构建或测试失败（${LOCAL_RESULT}）"
+            exit 1
+          fi
+
+          if [ "${MACOS15_RESULT}" = "success" ] || [ "${MACOS26_RESULT}" = "success" ]; then
+            echo "至少一个云端 macOS Runner 分支完整通过验证，门禁放行。"
+            exit 0
+          fi
+
+          echo "::error::所有云端 macOS Runner 分支均未成功（macos-15=${MACOS15_RESULT}, macos-26=${MACOS26_RESULT}）"
+          exit 1
