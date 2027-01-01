@@ -115,6 +115,102 @@ final class GitHubAPIClientTests: XCTestCase {
         XCTAssertEqual(reg.token, "REG_123")
         XCTAssertEqual(rem.token, "REM_456")
     }
+
+    func testValidateTokenChecksOAuthScopesCaseInsensitively() async throws {
+        let userJSON = Data(#"{"id": 7, "login": "octocat"}"#.utf8)
+
+        // 1. 完整权限（含大小写混合响应头）通过校验
+        let fullScopeHTTP = MockHTTPClient { _ in
+            HTTPResponse(statusCode: 200, headers: ["x-oauth-scopes": "repo, workflow, read:org"], body: userJSON)
+        }
+        let fullClient = DefaultGitHubAPIClient(token: "tok", httpClient: fullScopeHTTP)
+        let user = try await fullClient.validateToken()
+        XCTAssertEqual(user.login, "octocat")
+
+        let detail = try await fullClient.validateTokenWithScopes()
+        XCTAssertEqual(detail.scopes, Set(["repo", "workflow", "read:org"]))
+        XCTAssertTrue(detail.hasRequiredScopes)
+
+        // 2. 缺少 workflow 权限时抛出 missingRequiredScopes
+        let missingWorkflowHTTP = MockHTTPClient { _ in
+            HTTPResponse(statusCode: 200, headers: ["X-OAuth-Scopes": "repo"], body: userJSON)
+        }
+        let missingWorkflowClient = DefaultGitHubAPIClient(token: "tok", httpClient: missingWorkflowHTTP)
+        do {
+            _ = try await missingWorkflowClient.validateToken()
+            XCTFail("Expected missingRequiredScopes")
+        } catch let error as GitHubAPIError {
+            XCTAssertEqual(error, .missingRequiredScopes(["workflow"]))
+        }
+
+        // 3. 空 X-OAuth-Scopes 头时提示同时缺少 repo 与 workflow
+        let emptyScopeHTTP = MockHTTPClient { _ in
+            HTTPResponse(statusCode: 200, headers: ["X-OAuth-Scopes": ""], body: userJSON)
+        }
+        let emptyScopeClient = DefaultGitHubAPIClient(token: "tok", httpClient: emptyScopeHTTP)
+        do {
+            _ = try await emptyScopeClient.validateToken()
+            XCTFail("Expected missingRequiredScopes")
+        } catch let error as GitHubAPIError {
+            XCTAssertEqual(error, .missingRequiredScopes(["repo", "workflow"]))
+        }
+
+        // 4. Fine-grained PAT 无 X-OAuth-Scopes 响应头时放行
+        let fineGrainedHTTP = MockHTTPClient { _ in
+            HTTPResponse(statusCode: 200, headers: [:], body: userJSON)
+        }
+        let fineGrainedClient = DefaultGitHubAPIClient(token: "github_pat_xxx", httpClient: fineGrainedHTTP)
+        let fineGrainedDetail = try await fineGrainedClient.validateTokenWithScopes()
+        XCTAssertNil(fineGrainedDetail.scopes)
+        XCTAssertTrue(fineGrainedDetail.hasRequiredScopes)
+    }
+
+    func testListRepositoriesPageParsesLinkPaginationAndGetRepositoryDecodesMetadata() async throws {
+        let repoJSON = """
+        {
+          "id": 101,
+          "name": "demo",
+          "full_name": "acme/demo",
+          "owner": {"login": "acme"},
+          "private": false,
+          "default_branch": "main",
+          "html_url": "https://github.com/acme/demo",
+          "description": "Demo repository"
+        }
+        """
+
+        let mockHTTP = MockHTTPClient { request in
+            if request.url?.path == "/user/repos" {
+                let query = request.url?.query ?? ""
+                XCTAssertTrue(query.contains("per_page=40"))
+                XCTAssertTrue(query.contains("page=1"))
+                let linkHeader = """
+                <https://api.github.com/user/repos?sort=updated&per_page=40&page=2>; rel="next", <https://api.github.com/user/repos?sort=updated&per_page=40&page=5>; rel="last"
+                """
+                return HTTPResponse(
+                    statusCode: 200,
+                    headers: ["Link": linkHeader],
+                    body: Data("[\(repoJSON)]".utf8)
+                )
+            }
+            if request.url?.path == "/repos/acme/demo" {
+                return HTTPResponse(statusCode: 200, body: Data(repoJSON.utf8))
+            }
+            return HTTPResponse(statusCode: 404, body: Data())
+        }
+
+        let client = DefaultGitHubAPIClient(token: "tok", httpClient: mockHTTP)
+        let page = try await client.listRepositoriesPage(page: 1, perPage: 40)
+        XCTAssertEqual(page.repositories.count, 1)
+        XCTAssertEqual(page.repositories[0].fullName, "acme/demo")
+        XCTAssertEqual(page.nextPage, 2)
+        XCTAssertEqual(page.lastPage, 5)
+        XCTAssertTrue(page.hasNextPage)
+
+        let single = try await client.getRepository(owner: "acme", repo: "demo")
+        XCTAssertEqual(single.id, 101)
+        XCTAssertEqual(single.description, "Demo repository")
+    }
 }
 
 final class MockHTTPClient: HTTPClient, @unchecked Sendable {

@@ -13,6 +13,18 @@ public struct HTTPResponse: Equatable, Sendable {
         self.headers = headers
         self.body = body
     }
+
+    /// 大小写不敏感地读取 HTTP 响应头值。
+    public func headerValue(for name: String) -> String? {
+        if let exact = headers[name] {
+            return exact
+        }
+        let target = name.lowercased()
+        for (key, value) in headers where key.lowercased() == target {
+            return value
+        }
+        return nil
+    }
 }
 
 public protocol HTTPClient: Sendable {

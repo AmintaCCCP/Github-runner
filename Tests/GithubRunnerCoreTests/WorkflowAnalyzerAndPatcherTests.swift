@@ -279,7 +279,7 @@ final class WorkflowAnalyzerAndPatcherTests: XCTestCase {
         XCTAssertTrue(patchResult.patchedContent.contains("needs: [resolve-macos-runner, scope]"))
         XCTAssertTrue(
             patchResult.patchedContent.contains(
-                "runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && fromJSON('[\"self-hosted\", \"macOS\", \"local-mac-runner\"]') || needs.scope.outputs.macos_primary }}"
+                "runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('[\"self-hosted\", \"macOS\", \"local-mac-runner\"]') || needs.scope.outputs.macos_primary }}"
             )
         )
         // Fallback job must remain untouched as a cloud-fallback safety net
@@ -565,7 +565,7 @@ final class WorkflowAnalyzerAndPatcherTests: XCTestCase {
         XCTAssertTrue(patchResult.changed)
         XCTAssertEqual(patchResult.patchedJobNames, ["build-macos"])
         XCTAssertTrue(patchResult.patchedContent.contains("needs: [resolve-macos-runner, scope]"))
-        XCTAssertTrue(patchResult.patchedContent.contains("runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && fromJSON('[\"self-hosted\", \"macOS\", \"local-mac-runner\"]') || needs.scope.outputs.macos_primary }}"))
+        XCTAssertTrue(patchResult.patchedContent.contains("runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('[\"self-hosted\", \"macOS\", \"local-mac-runner\"]') || needs.scope.outputs.macos_primary }}"))
         XCTAssertTrue(patchResult.patchedContent.contains("  build-macos-fallback:\n    needs: [scope, web, build-macos]\n    if: >-\n      always()\n      && !cancelled()\n      && needs.scope.outputs.desktop == 'true'\n      && needs.web.result == 'success'\n      && needs.build-macos.outputs.succeeded != 'true'\n      && needs.scope.outputs.macos_fallback != ''\n    runs-on: ${{ needs.scope.outputs.macos_fallback }}"))
         XCTAssertTrue(patchResult.patchedContent.contains("  desktop-status:\n    needs: [scope, web, build, build-macos, build-macos-fallback]\n    if: always() && !cancelled()"))
         XCTAssertTrue(patchResult.patchedContent.contains("  release:\n    needs: [scope, web, build, build-macos, build-macos-fallback]"))
@@ -626,6 +626,191 @@ final class WorkflowAnalyzerAndPatcherTests: XCTestCase {
         XCTAssertEqual(fakeAPI.updatedFiles.count, 1)
         XCTAssertTrue(fakeAPI.updatedFiles[0].content.contains("resolve-macos-runner:"))
     }
+
+    func testForkPRSecurityGuardInResolverAndRunsOnExpression() {
+        let yaml = """
+        name: CI
+        on: [push, pull_request]
+        jobs:
+          build-mac:
+            runs-on: macos-15
+            steps:
+              - run: swift test
+        """
+
+        let result = patcher.patch(yaml: yaml, workflowPath: ".github/workflows/ci.yml")
+        XCTAssertTrue(result.changed)
+
+        let resolver = resolverJobSnippet(from: result.patchedContent)
+        XCTAssertFalse(resolver.contains("uses:"))
+        XCTAssertTrue(resolver.contains("EVENT_NAME: ${{ github.event_name }}"))
+        XCTAssertTrue(resolver.contains("HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}"))
+        XCTAssertTrue(resolver.contains("BASE_REPO: ${{ github.repository }}"))
+        XCTAssertTrue(resolver.contains("IS_FORK: ${{ github.event.pull_request.head.repo.fork }}"))
+        XCTAssertTrue(resolver.contains("if [ \"${EVENT_NAME}\" = \"pull_request\" ] || [ \"${EVENT_NAME}\" = \"pull_request_target\" ]; then"))
+        XCTAssertTrue(resolver.contains("if [ \"${IS_FORK}\" = \"true\" ] || [ -z \"${HEAD_REPO}\" ] || [ \"${HEAD_REPO}\" != \"${BASE_REPO}\" ]; then"))
+
+        // 外部 Fork 检查必须在 CHECK_TOKEN 检查之前执行
+        let forkCheckRange = resolver.range(of: "EVENT_NAME\" = \"pull_request\"")
+        let tokenCheckRange = resolver.range(of: "if [ -n \"${CHECK_TOKEN}\" ]")
+        XCTAssertNotNil(forkCheckRange)
+        XCTAssertNotNil(tokenCheckRange)
+        if let forkStart = forkCheckRange?.lowerBound, let tokenStart = tokenCheckRange?.lowerBound {
+            XCTAssertLessThan(forkStart, tokenStart)
+        }
+
+        // runs-on 表达式包含纵深防御条件
+        XCTAssertTrue(result.patchedContent.contains("github.event.pull_request.head.repo.full_name == github.repository"))
+    }
+
+    func testParseInlineArrayHandlesQuotesSpacesEmptyAndMalformedInputs() {
+        XCTAssertEqual(analyzer.parseInlineArray("[macos-15, 'arm64', \"self-hosted\"]"), ["macos-15", "arm64", "self-hosted"])
+        XCTAssertEqual(analyzer.parseInlineArray("  [  macos-14 ,  xcode-16  ]  "), ["macos-14", "xcode-16"])
+        XCTAssertEqual(analyzer.parseInlineArray("[]"), [])
+        XCTAssertEqual(analyzer.parseInlineArray("[   ]"), [])
+        XCTAssertNil(analyzer.parseInlineArray("macos-15"))
+        XCTAssertNil(analyzer.parseInlineArray("["))
+        XCTAssertNil(analyzer.parseInlineArray("[macos-15"))
+        XCTAssertNil(analyzer.parseInlineArray("macos-15]"))
+
+        XCTAssertFalse(analyzer.isMacOSInlineArray("[]"))
+        XCTAssertTrue(analyzer.isMacOSInlineArray("['macos-15', 'arm64']"))
+    }
+
+    func testDetectsAndPatchesMultilineRunsOnBlockSequenceIdempotently() {
+        let yaml = """
+        name: Multiline Runner
+        on: [push, pull_request]
+        jobs:
+          build-mac:
+            runs-on:
+              - "macos-15" # primary macOS label
+              # extra capability label
+              - arm64
+            needs: []
+            steps:
+              - run: swift test
+        """
+
+        let analysis = analyzer.analyze(yaml: yaml)
+        XCTAssertFalse(analysis.isAlreadyManaged)
+        XCTAssertEqual(analysis.macOSJobs.count, 1)
+        XCTAssertEqual(analysis.macOSJobs[0].jobName, "build-mac")
+        XCTAssertFalse(analysis.macOSJobs[0].isManaged)
+
+        let patchResult = patcher.patch(yaml: yaml, workflowPath: ".github/workflows/multiline.yml")
+        XCTAssertTrue(patchResult.changed)
+        XCTAssertEqual(patchResult.patchedJobNames, ["build-mac"])
+        XCTAssertTrue(patchResult.patchedContent.contains("fromJSON('[\"macos-15\", \"arm64\"]')"))
+        XCTAssertTrue(patchResult.patchedContent.contains("needs: [resolve-macos-runner]"))
+        XCTAssertFalse(patchResult.patchedContent.contains("- \"macos-15\""))
+        XCTAssertFalse(patchResult.patchedContent.contains("- arm64"))
+
+        // 二次执行完全幂等
+        let secondPass = patcher.patch(yaml: patchResult.patchedContent, workflowPath: ".github/workflows/multiline.yml")
+        XCTAssertFalse(secondPass.changed)
+        XCTAssertEqual(secondPass.patchedContent, patchResult.patchedContent)
+        XCTAssertTrue(analyzer.analyze(yaml: patchResult.patchedContent).isAlreadyManaged)
+    }
+
+    func testIncrementalTakeoverPatchesOnlyNewlyAddedUnmanagedMacOSJob() {
+        let initialYAML = """
+        name: Incremental CI
+        on: [push, pull_request]
+        jobs:
+          build-mac:
+            runs-on: macos-15
+            steps:
+              - run: swift build
+        """
+
+        let firstPatch = patcher.patch(yaml: initialYAML, workflowPath: ".github/workflows/ci.yml")
+        XCTAssertTrue(firstPatch.changed)
+
+        // 用户在已接管工作流中新增了一个未接管 macOS 任务
+        let withNewJob = firstPatch.patchedContent + """
+
+          test-mac-new:
+            runs-on:
+              - macos-14
+            steps:
+              - run: swift test
+        """
+
+        let analysis = analyzer.analyze(yaml: withNewJob)
+        XCTAssertFalse(analysis.isAlreadyManaged)
+        XCTAssertTrue(analysis.hasResolverJob)
+        XCTAssertEqual(analysis.macOSJobs.map(\.jobName), ["build-mac", "test-mac-new"])
+        XCTAssertEqual(analysis.unmanagedMacOSJobs.map(\.jobName), ["test-mac-new"])
+
+        let incrementalPatch = patcher.patch(yaml: withNewJob, workflowPath: ".github/workflows/ci.yml")
+        XCTAssertTrue(incrementalPatch.changed)
+        XCTAssertEqual(incrementalPatch.patchedJobNames, ["test-mac-new"])
+        // 不应重复插入 resolve-macos-runner
+        let resolverCount = incrementalPatch.patchedContent.components(separatedBy: "resolve-macos-runner:").count - 1
+        XCTAssertEqual(resolverCount, 1)
+        XCTAssertTrue(incrementalPatch.patchedContent.contains("fromJSON('[\"macos-14\"]')"))
+
+        let postAnalysis = analyzer.analyze(yaml: incrementalPatch.patchedContent)
+        XCTAssertTrue(postAnalysis.isAlreadyManaged)
+        XCTAssertTrue(postAnalysis.unmanagedMacOSJobs.isEmpty)
+    }
+
+    func testPatchWithIncludeDiffFalseSkipsDiffButProducesIdenticalContent() {
+        let yaml = """
+        name: CI
+        on: push
+        jobs:
+          build:
+            runs-on: macos-15
+            steps:
+              - run: swift test
+        """
+
+        let withDiff = patcher.patch(yaml: yaml, workflowPath: ".github/workflows/ci.yml", includeDiff: true)
+        let withoutDiff = patcher.patch(yaml: yaml, workflowPath: ".github/workflows/ci.yml", includeDiff: false)
+
+        XCTAssertTrue(withDiff.changed)
+        XCTAssertFalse(withDiff.diff.isEmpty)
+        XCTAssertEqual(withoutDiff.changed, withDiff.changed)
+        XCTAssertEqual(withoutDiff.patchedContent, withDiff.patchedContent)
+        XCTAssertEqual(withoutDiff.patchedJobNames, withDiff.patchedJobNames)
+        XCTAssertEqual(withoutDiff.diff, "")
+    }
+
+    func testUnifiedDiffGeneratorHandlesEdgeCasesAndLargeSparseFiles() {
+        // 1. 无差异
+        XCTAssertEqual(UnifiedDiffGenerator.generate(original: "a\nb", modified: "a\nb", path: "f.yml"), "")
+
+        // 2. 重叠公共前后缀（重复行）
+        let overlapDiff = UnifiedDiffGenerator.generate(original: "a\na", modified: "a\na\na", path: "f.yml")
+        XCTAssertTrue(overlapDiff.contains("+a"))
+
+        // 3. 中间替换按先 delete 后 insert 输出
+        let replaceDiff = UnifiedDiffGenerator.generate(original: "head\nold1\nold2\ntail", modified: "head\nnew1\ntail", path: "f.yml")
+        let lines = replaceDiff.components(separatedBy: .newlines)
+        if let delIdx = lines.firstIndex(of: "-old1"), let insIdx = lines.firstIndex(of: "+new1") {
+            XCTAssertLessThan(delIdx, insIdx)
+        } else {
+            XCTFail("Expected -old1 and +new1 in diff")
+        }
+
+        // 4. 大文件稀疏改动（3000 行仅改动中间 2 行）应保持线性开销并输出正确差异
+        let largeOld = (0..<3000).map { "line-\($0)" }
+        var largeNew = largeOld
+        largeNew[1500] = "runs-on: dynamic-local"
+        largeNew.insert("needs: resolve-macos-runner", at: 1500)
+
+        let largeDiff = UnifiedDiffGenerator.generate(
+            original: largeOld.joined(separator: "\n"),
+            modified: largeNew.joined(separator: "\n"),
+            path: ".github/workflows/large.yml"
+        )
+        XCTAssertTrue(largeDiff.contains("--- a/.github/workflows/large.yml"))
+        XCTAssertTrue(largeDiff.contains("-line-1500"))
+        XCTAssertTrue(largeDiff.contains("+needs: resolve-macos-runner"))
+        XCTAssertTrue(largeDiff.contains("+runs-on: dynamic-local"))
+    }
 }
 
 final class FakeGitHubAPIClient: GitHubAPIClient, @unchecked Sendable {
@@ -635,6 +820,8 @@ final class FakeGitHubAPIClient: GitHubAPIClient, @unchecked Sendable {
     var registrationTokenRequests = 0
     var removeTokenRequests = 0
     var deletedRunnerIDs: [Int] = []
+    var releaseOverride: GitHubRelease?
+    var releaseAssetDigest: String?
 
     func validateToken() async throws -> GitHubUser {
         GitHubUser(id: 1, login: "acme")
@@ -714,18 +901,23 @@ final class FakeGitHubAPIClient: GitHubAPIClient, @unchecked Sendable {
     }
 
     func latestActionsRunnerRelease() async throws -> GitHubRelease {
-        GitHubRelease(
+        if let releaseOverride {
+            return releaseOverride
+        }
+        return GitHubRelease(
             tagName: "v2.321.0",
             assets: [
                 GitHubReleaseAsset(
                     name: "actions-runner-osx-arm64-2.321.0.tar.gz",
                     browserDownloadURL: URL(string: "https://example.com/arm64.tar.gz")!,
-                    size: 1024
+                    size: 1024,
+                    digest: releaseAssetDigest
                 ),
                 GitHubReleaseAsset(
                     name: "actions-runner-osx-x64-2.321.0.tar.gz",
                     browserDownloadURL: URL(string: "https://example.com/x64.tar.gz")!,
-                    size: 1024
+                    size: 1024,
+                    digest: releaseAssetDigest
                 )
             ]
         )
