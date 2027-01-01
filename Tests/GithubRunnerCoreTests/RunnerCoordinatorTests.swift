@@ -254,7 +254,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         try fm.createDirectory(at: fakeBinaryDir.appendingPathComponent("_diag"), withIntermediateDirectories: true)
         try fm.createDirectory(at: fakeBinaryDir.appendingPathComponent("_work"), withIntermediateDirectories: true)
 
-        let api = FakeGitHubAPIClient()
+        let api = ConfigurableGitHubAPIClient()
         let binaryManager = StubBinaryManager(
             binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)
         )

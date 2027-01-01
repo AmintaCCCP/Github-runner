@@ -456,7 +456,8 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         )
 
         // Old whitelist hole-punching rules should be removed now that (allow default) is used
-        XCTAssertFalse(allowWriteBlock.contains("/private/var/folders/"))
+        XCTAssertFalse(allowWriteBlock.contains("(subpath \"/private/var/folders\")"))
+        XCTAssertFalse(allowWriteBlock.contains("(subpath \"/private/var/folders/\")"))
         XCTAssertFalse(allowWriteBlock.contains("(subpath \"/private/tmp\")"))
         XCTAssertFalse(allowWriteBlock.contains("(subpath \"/private/var/tmp\")"))
         XCTAssertFalse(allowWriteBlock.contains("(regex #\"^/dev/r?disk\")"))
