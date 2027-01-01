@@ -909,7 +909,8 @@ final class RunnerCoordinatorTests: XCTestCase {
             if await coordinatorNet.snapshot().isNetworkOffline { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        XCTAssertTrue(await coordinatorNet.snapshot().isNetworkOffline)
+        let offlineSnap = await coordinatorNet.snapshot()
+        XCTAssertTrue(offlineSnap.isNetworkOffline)
         XCTAssertEqual(apiNet.registrationTokenCalls, 0)
 
         monitor.setSatisfied(true)
@@ -919,7 +920,8 @@ final class RunnerCoordinatorTests: XCTestCase {
             if !snap.isNetworkOffline && snap.completedJobs.contains(where: { $0.status == .succeeded }) { break }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
-        XCTAssertFalse(await coordinatorNet.snapshot().isNetworkOffline)
+        let onlineSnap = await coordinatorNet.snapshot()
+        XCTAssertFalse(onlineSnap.isNetworkOffline)
         XCTAssertGreaterThanOrEqual(apiNet.registrationTokenCalls, 1)
         await coordinatorNet.disableGlobalSwitch()
 
@@ -979,7 +981,8 @@ final class RunnerCoordinatorTests: XCTestCase {
             if await coordinatorCap.snapshot().completedJobs.count >= 4 { break }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
-        XCTAssertEqual(await coordinatorCap.snapshot().completedJobs.count, 4)
+        let capSnap = await coordinatorCap.snapshot()
+        XCTAssertEqual(capSnap.completedJobs.count, 4)
         XCTAssertLessThanOrEqual(concurrencyRunner.maxObservedConcurrency, 2)
         await coordinatorCap.disableGlobalSwitch()
 
@@ -1098,7 +1101,8 @@ final class RunnerCoordinatorTests: XCTestCase {
             if !((await coordinator.snapshot()).completedJobs.isEmpty) { break }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
-        let completed = try XCTUnwrap((await coordinator.snapshot()).completedJobs.first)
+        let afterRunSnap = await coordinator.snapshot()
+        let completed = try XCTUnwrap(afterRunSnap.completedJobs.first)
         XCTAssertEqual(completed.status, .succeeded)
         XCTAssertEqual(completed.jobName, "build-mac")
 
