@@ -988,7 +988,7 @@ public actor RunnerCoordinator {
     private func classifyFailure(_ error: Error, sanitizedMessage: String) -> EphemeralCycleOutcome {
         if let apiError = error as? GitHubAPIError {
             switch apiError {
-            case .unauthorized:
+            case .unauthorized, .missingRequiredScopes:
                 return .authExpired(sanitizedMessage)
             case .notFound:
                 return .repositoryFatal(sanitizedMessage)

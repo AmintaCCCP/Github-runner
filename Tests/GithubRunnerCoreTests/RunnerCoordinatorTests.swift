@@ -882,6 +882,61 @@ final class RunnerCoordinatorTests: XCTestCase {
         await coordinatorC.disableGlobalSwitch()
     }
 
+    func testMissingRequiredScopesTriggersGlobalAuthCircuitBreakerWithoutRetry() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerMissingScopesTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+
+        // 模拟 PAT 缺少必需的 workflow 权限范围，应立即触发全局鉴权熔断且不进入无意义重试退避
+        let sleepRecorder = SleepRecorder()
+        let api = ConfigurableGitHubAPIClient()
+        api.registrationTokenOverride = { _, _ in
+            .failure(GitHubAPIError.missingRequiredScopes(["workflow"]))
+        }
+
+        let repoA = makeRepo(id: 511, name: "scope-repo-a")
+        let repoB = makeRepo(id: 512, name: "scope-repo-b")
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(),
+            architecture: .arm64,
+            maxCyclesPerRepo: 3,
+            outputFlushIntervalNanoseconds: 0,
+            sleepNanoseconds: { ns in sleepRecorder.record(ns) }
+        )
+
+        try await coordinator.enableGlobalSwitch(managedRepositories: [repoA, repoB])
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            let snap = await coordinator.snapshot()
+            let allPaused = snap.repositoryStatuses[repoA.fullName]?.lifecycleState == .paused
+                && snap.repositoryStatuses[repoB.fullName]?.lifecycleState == .paused
+            if snap.globalAlertMessage != nil && allPaused { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let snap = await coordinator.snapshot()
+        let alertMessage = try XCTUnwrap(snap.globalAlertMessage)
+        XCTAssertTrue(alertMessage.contains("workflow"))
+        XCTAssertEqual(snap.repositoryStatuses[repoA.fullName]?.lifecycleState, .paused)
+        XCTAssertEqual(snap.repositoryStatuses[repoB.fullName]?.lifecycleState, .paused)
+        XCTAssertEqual(snap.repositoryStatuses[repoA.fullName]?.lastFailureKind, .authExpired)
+        XCTAssertEqual(snap.repositoryStatuses[repoB.fullName]?.lastFailureKind, .authExpired)
+        XCTAssertNil(snap.repositoryStatuses[repoA.fullName]?.nextRetryAt)
+        XCTAssertNil(snap.repositoryStatuses[repoB.fullName]?.nextRetryAt)
+        XCTAssertLessThanOrEqual(api.registrationTokenCalls, 2)
+        XCTAssertTrue(sleepRecorder.recorded.isEmpty)
+
+        await coordinator.disableGlobalSwitch()
+    }
+
     func testNetworkOfflinePausesPollingAndDiskPreflightBlocksSandboxCreation() async throws {
         let tempBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("GithubRunnerNetDiskTests-\(UUID().uuidString)", isDirectory: true)
