@@ -18,7 +18,7 @@ struct OnboardingAuthView: View {
                 Text("GithubRunner for macOS")
                     .font(.largeTitle.weight(.bold))
 
-                Text("Run macOS GitHub Actions jobs locally on your Mac with automatic zero-touch fallback to GitHub cloud runners.")
+                Text("在本地 Mac 上高速执行 macOS GitHub Actions 构建任务，闲置或离线时自动无缝回退至 GitHub 云端运行器。")
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -28,11 +28,11 @@ struct OnboardingAuthView: View {
             SurfaceCard(padding: 20) {
                 VStack(alignment: .leading, spacing: 14) {
                     SectionHeader(
-                        "Connect with GitHub",
-                        subtitle: "Stored securely in your macOS Keychain."
+                        "连接 GitHub 账号",
+                        subtitle: "访问令牌将安全保存在 macOS 登录钥匙串中。"
                     )
 
-                    SecureField("Paste GitHub Personal Access Token (ghp_...)", text: $tokenInput)
+                    SecureField("粘贴 GitHub 个人访问令牌（ghp_...）", text: $tokenInput)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit {
                             Task { await appState.authenticate(token: tokenInput) }
@@ -43,7 +43,7 @@ struct OnboardingAuthView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.top, 1)
-                        Text("Required classic PAT scopes: `repo` and `workflow`. Or import directly from your local `gh` CLI session.")
+                        Text("经典 PAT 需包含 repo 与 workflow 权限；也可直接从本机已登录的 GitHub CLI（gh）一键导入。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -53,7 +53,12 @@ struct OnboardingAuthView: View {
                         InlineBanner(
                             message: error,
                             systemImage: "exclamationmark.triangle.fill",
-                            tint: .red
+                            tint: .red,
+                            details: appState.authErrorDetails,
+                            onDismiss: {
+                                appState.authError = nil
+                                appState.authErrorDetails = []
+                            }
                         )
                     }
 
@@ -63,7 +68,7 @@ struct OnboardingAuthView: View {
                         Button {
                             Task { await appState.importFromGHCLI() }
                         } label: {
-                            Label("Import from `gh` CLI", systemImage: "terminal")
+                            Label("从 gh CLI 导入", systemImage: "terminal")
                         }
                         .buttonStyle(.bordered)
                         .disabled(appState.isAuthenticating)
@@ -78,7 +83,7 @@ struct OnboardingAuthView: View {
                                     .controlSize(.small)
                                     .padding(.horizontal, 12)
                             } else {
-                                Text("Connect")
+                                Text("连接账号")
                                     .padding(.horizontal, 8)
                             }
                         }
@@ -91,9 +96,9 @@ struct OnboardingAuthView: View {
             .frame(maxWidth: 520)
 
             HStack(spacing: 14) {
-                stepBadge(number: "1", title: "Authenticate", subtitle: "PAT or gh CLI")
-                stepBadge(number: "2", title: "Take Over", subtitle: "One-time workflow PR")
-                stepBadge(number: "3", title: "Flip Switch", subtitle: "Local-first + fallback")
+                stepBadge(number: "1", title: "连接账号", subtitle: "PAT 或 gh CLI")
+                stepBadge(number: "2", title: "接管工作流", subtitle: "一次性路由 PR")
+                stepBadge(number: "3", title: "开启开关", subtitle: "本地优先 + 云端回退")
             }
             .frame(maxWidth: 520)
         }

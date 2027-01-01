@@ -6,6 +6,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var appState: AppState?
     private var isShuttingDown = false
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard let appState else { return }
+        Task { @MainActor in
+            await appState.restoreSessionOnLaunch()
+        }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let appState, !isShuttingDown else {
             return .terminateNow
@@ -17,7 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 group.addTask {
                     await appState.shutdownForAppTermination()
                 }
-                // Safety timeout so app termination never hangs indefinitely
+                // 退出安全超时，防止网络异常导致应用长时间挂起
                 group.addTask {
                     try? await Task.sleep(nanoseconds: 10_000_000_000)
                 }
@@ -33,7 +40,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct GithubRunnerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var appState = AppState()
+    @StateObject private var appState: AppState
+
+    init() {
+        let state = AppState()
+        _appState = StateObject(wrappedValue: state)
+        // 启动阶段即触发会话恢复，避免仅以菜单栏模式启动时无法恢复登录态
+        Task { @MainActor in
+            await state.restoreSessionOnLaunch()
+        }
+    }
 
     var body: some Scene {
         WindowGroup("GithubRunner", id: "main") {
@@ -44,9 +60,6 @@ struct GithubRunnerApp: App {
                 .onAppear {
                     appDelegate.appState = appState
                 }
-                .task {
-                    await appState.restoreSessionOnLaunch()
-                }
         }
         .defaultSize(width: 1040, height: 700)
         .windowResizability(.contentMinSize)
@@ -54,6 +67,9 @@ struct GithubRunnerApp: App {
         MenuBarExtra {
             MenuBarView()
                 .environmentObject(appState)
+                .onAppear {
+                    appDelegate.appState = appState
+                }
         } label: {
             Label("GithubRunner", systemImage: menuBarSymbolName)
         }
@@ -62,6 +78,9 @@ struct GithubRunnerApp: App {
         Settings {
             SettingsView()
                 .environmentObject(appState)
+                .onAppear {
+                    appDelegate.appState = appState
+                }
         }
     }
 

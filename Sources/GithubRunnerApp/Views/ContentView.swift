@@ -1,33 +1,18 @@
 import SwiftUI
 import GithubRunnerCore
 
-enum SidebarItem: String, CaseIterable, Identifiable {
-    case dashboard = "Dashboard"
-    case repositories = "Repositories"
-    case storage = "Storage & Sandbox"
-    case logs = "Activity & Logs"
-
-    var id: String { rawValue }
-
-    var systemImage: String {
-        switch self {
-        case .dashboard: return "gauge.with.dots.needle.33percent"
-        case .repositories: return "folder.badge.gearshape"
-        case .storage: return "internaldrive"
-        case .logs: return "terminal"
-        }
-    }
-}
-
 struct ContentView: View {
     @EnvironmentObject private var appState: AppState
-    @State private var selectedSection: SidebarItem? = .dashboard
+    @Environment(\.openSettings) private var openSettings
+    @State private var showSignOutConfirmation = false
 
     var body: some View {
         Group {
-            if appState.isAuthenticated {
+            if appState.isRestoringSession {
+                sessionRestoringView
+            } else if appState.isAuthenticated {
                 NavigationSplitView {
-                    List(SidebarItem.allCases, selection: $selectedSection) { item in
+                    List(SidebarItem.allCases, selection: $appState.selectedSection) { item in
                         HStack(spacing: 8) {
                             Label(item.rawValue, systemImage: item.systemImage)
                                 .lineLimit(1)
@@ -44,7 +29,7 @@ struct ContentView: View {
                         sidebarAccountFooter
                     }
                 } detail: {
-                    switch selectedSection ?? .dashboard {
+                    switch appState.selectedSection ?? .dashboard {
                     case .dashboard:
                         DashboardView()
                     case .repositories:
@@ -63,6 +48,32 @@ struct ContentView: View {
                 OnboardingAuthView()
             }
         }
+        .alert("确认退出登录？", isPresented: $showSignOutConfirmation) {
+            Button("取消", role: .cancel) {}
+            Button("退出并停用本地运行器", role: .destructive) {
+                Task { await appState.signOut() }
+            }
+        } message: {
+            Text(signOutWarningMessage)
+        }
+    }
+
+    private var sessionRestoringView: some View {
+        VStack(spacing: 14) {
+            IconBadge(
+                systemImage: "bolt.horizontal.circle.fill",
+                tint: .indigo,
+                size: 52,
+                iconSize: 24
+            )
+            ProgressView()
+                .controlSize(.regular)
+            Text("正在恢复 GitHub 会话…")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AppSurface.windowBackground)
     }
 
     @ViewBuilder
@@ -102,11 +113,12 @@ struct ContentView: View {
         let isLocalActive = appState.coordinatorSnapshot.isGlobalSwitchEnabled
         return VStack(spacing: 0) {
             Divider()
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Image(systemName: "person.crop.circle.fill")
                     .font(.system(size: 24))
                     .foregroundStyle(.secondary)
                     .frame(width: 26, height: 26)
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(appState.currentUser.map { "@\($0.login)" } ?? "")
@@ -119,7 +131,7 @@ struct ContentView: View {
                         Circle()
                             .fill(isLocalActive ? Color.green : Color.secondary.opacity(0.55))
                             .frame(width: 6, height: 6)
-                        Text(isLocalActive ? "Local Runner ON" : "Cloud Fallback")
+                        Text(isLocalActive ? "本地运行已开启" : "云端回退模式")
                             .font(.caption2)
                             .foregroundStyle(isLocalActive ? Color.green : Color.secondary)
                             .lineLimit(1)
@@ -131,18 +143,42 @@ struct ContentView: View {
                 Spacer(minLength: 4)
 
                 Button {
-                    Task { await appState.signOut() }
+                    openSettings()
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("打开设置（⌘,）")
+                .accessibilityLabel("打开设置")
+
+                Button {
+                    showSignOutConfirmation = true
                 } label: {
                     Image(systemName: "rectangle.portrait.and.arrow.right")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .help("Sign Out")
+                .help("退出登录")
+                .accessibilityLabel("退出登录")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .background(.bar)
         }
+    }
+
+    private var signOutWarningMessage: String {
+        let snapshot = appState.coordinatorSnapshot
+        let activeCount = snapshot.activeSessions.count
+        if snapshot.isGlobalSwitchEnabled && activeCount > 0 {
+            return "当前本地运行器已开启，并有 \(activeCount) 个活跃会话。退出登录将立即停止所有本地运行器、将托管仓库切回 GitHub 云端运行器，并从钥匙串移除访问令牌。"
+        }
+        if snapshot.isGlobalSwitchEnabled {
+            return "当前本地运行器已开启。退出登录将关闭本地接管、切回 GitHub 云端运行器，并从钥匙串移除访问令牌。"
+        }
+        return "退出登录将从 macOS 钥匙串移除已保存的 GitHub 访问令牌并清空当前会话数据。"
     }
 }

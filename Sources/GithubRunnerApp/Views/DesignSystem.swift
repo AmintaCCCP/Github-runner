@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import GithubRunnerCore
 
 enum AppSurface {
     static let cardFill = Color(nsColor: .controlBackgroundColor)
@@ -7,6 +8,43 @@ enum AppSurface {
     static let consoleBackground = Color(nsColor: .textBackgroundColor)
     static let border = Color(nsColor: .separatorColor)
 }
+
+// MARK: - 共享状态颜色映射
+
+extension FinderAutomationStatus {
+    var tint: Color {
+        switch self {
+        case .granted:
+            return .green
+        case .notRequested:
+            return .orange
+        case .denied:
+            return .red
+        case .unknown, .unavailable:
+            return .secondary
+        }
+    }
+}
+
+extension RunnerSessionState {
+    /// 仪表盘与菜单栏共用的 5 色会话状态映射，确保圆点与徽章配色完全一致。
+    var statusTint: Color {
+        switch self {
+        case .runningJob:
+            return .orange
+        case .listening:
+            return .green
+        case .failed:
+            return .red
+        case .preparing, .registering, .cleaningUp, .stopping:
+            return .blue
+        case .stopped:
+            return .secondary
+        }
+    }
+}
+
+// MARK: - 基础表面与徽章组件
 
 struct SurfaceCard<Content: View>: View {
     var padding: CGFloat = 16
@@ -98,25 +136,127 @@ extension SectionHeader where Accessory == EmptyView {
     }
 }
 
+// MARK: - 可操作内联横幅（支持重试/跳转、可展开明细与关闭）
+
 struct InlineBanner: View {
     let message: String
     let systemImage: String
     let tint: Color
+    var actionTitle: String?
+    var actionDisabled: Bool
+    var onAction: (() -> Void)?
+    var details: [String]
+    var onDismiss: (() -> Void)?
+    var compact: Bool
+
+    @State private var isShowingDetails: Bool
+
+    init(
+        message: String,
+        systemImage: String,
+        tint: Color,
+        actionTitle: String? = nil,
+        actionDisabled: Bool = false,
+        onAction: (() -> Void)? = nil,
+        details: [String] = [],
+        detailsExpandedByDefault: Bool = false,
+        onDismiss: (() -> Void)? = nil,
+        compact: Bool = false
+    ) {
+        self.message = message
+        self.systemImage = systemImage
+        self.tint = tint
+        self.actionTitle = actionTitle
+        self.actionDisabled = actionDisabled
+        self.onAction = onAction
+        self.details = details
+        self.onDismiss = onDismiss
+        self.compact = compact
+        self._isShowingDetails = State(initialValue: detailsExpandedByDefault)
+    }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: systemImage)
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(tint)
-                .padding(.top, 1)
-            Text(message)
-                .font(.callout)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
+            HStack(alignment: .top, spacing: compact ? 8 : 10) {
+                Image(systemName: systemImage)
+                    .font((compact ? Font.caption : Font.callout).weight(.semibold))
+                    .foregroundStyle(tint)
+                    .padding(.top, 1)
+
+                Text(message)
+                    .font(compact ? .caption : .callout)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 4)
+
+                if !compact, let actionTitle, let onAction {
+                    Button(actionTitle, action: onAction)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(actionDisabled)
+                }
+
+                if let onDismiss {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: compact ? 10 : 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("关闭提示")
+                    .accessibilityLabel("关闭提示")
+                }
+            }
+
+            if compact, let actionTitle, let onAction {
+                HStack(spacing: 8) {
+                    Button(actionTitle, action: onAction)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(actionDisabled)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 20)
+            }
+
+            if !details.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    if isShowingDetails {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(Array(details.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.primary.opacity(0.85))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(AppSurface.cardFill.opacity(0.75))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(tint.opacity(0.20), lineWidth: 0.75)
+                        )
+                    }
+
+                    Button {
+                        isShowingDetails.toggle()
+                    } label: {
+                        Text(isShowingDetails ? "收起详情" : "展开详情（\(details.count) 项）")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(tint)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, compact ? 10 : 12)
+        .padding(.vertical, compact ? 8 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -126,6 +266,39 @@ struct InlineBanner: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(tint.opacity(0.28), lineWidth: 1)
         )
+    }
+}
+
+// MARK: - 共享访达自动化权限操作按钮组
+
+struct FinderAutomationActionButtons: View {
+    let status: FinderAutomationStatus
+    let isRequesting: Bool
+    var controlSize: ControlSize = .regular
+    var hideWhenGranted: Bool = false
+    let onRequestPermission: () -> Void
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        if !(hideWhenGranted && status.isGranted) {
+            HStack(spacing: 10) {
+                Button(action: onRequestPermission) {
+                    if isRequesting {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("申请权限")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(controlSize)
+                .disabled(isRequesting || status.isGranted)
+
+                Button("打开隐私与安全性 → 自动化", action: onOpenSettings)
+                    .buttonStyle(.bordered)
+                    .controlSize(controlSize)
+            }
+        }
     }
 }
 

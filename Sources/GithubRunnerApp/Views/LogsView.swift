@@ -1,21 +1,25 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import GithubRunnerCore
 
 struct LogsView: View {
-    @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var logStore: LogStore
     @State private var filterText = ""
     @State private var selectedLevel: LevelFilter = .all
     @State private var autoScroll = true
+    @State private var isPinnedToBottom = true
+    @State private var showClearConfirmation = false
+    @State private var copiedFeedback = false
 
     private let bottomAnchorID = "logs-bottom-anchor"
 
     private enum LevelFilter: String, CaseIterable, Identifiable {
-        case all = "All"
-        case runner = "Runner"
-        case info = "Info"
-        case warning = "Warning"
-        case error = "Error"
+        case all = "全部"
+        case runner = "运行器"
+        case info = "信息"
+        case warning = "警告"
+        case error = "错误"
 
         var id: String { rawValue }
 
@@ -30,7 +34,7 @@ struct LogsView: View {
         }
     }
 
-    private var filteredLogs: [RunnerLogEntry] {
+    private func computeFilteredLogs() -> [RunnerLogEntry] {
         let logs = logStore.entries
         let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
         return logs.filter { entry in
@@ -42,18 +46,37 @@ struct LogsView: View {
     }
 
     var body: some View {
+        // 单次渲染仅计算 1 次过滤结果，避免四重 O(N) 扫描。
+        let visibleLogs = computeFilteredLogs()
+        let hasActiveFilter = selectedLevel != .all || !filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
         VStack(spacing: 0) {
-            consoleFilterBar
+            consoleFilterBar(visibleCount: visibleLogs.count, totalCount: logStore.entries.count)
 
             Divider()
 
             Group {
-                if filteredLogs.isEmpty {
+                if logStore.entries.isEmpty {
                     ContentUnavailableView(
-                        "No Activity Logs",
+                        "暂无活动日志",
                         systemImage: "terminal",
-                        description: Text("Runner lifecycle events, sandbox logs, and GitHub Actions job output will appear here.")
+                        description: Text("运行器生命周期事件、沙箱隔离日志与 GitHub Actions 作业输出将在此实时显示。")
                     )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if visibleLogs.isEmpty {
+                    ContentUnavailableView {
+                        Label("没有匹配的日志", systemImage: "line.3.horizontal.decrease.circle")
+                    } description: {
+                        Text("当前共有 \(logStore.entries.count) 条日志，但没有符合当前筛选条件的内容。")
+                    } actions: {
+                        if hasActiveFilter {
+                            Button("清除筛选条件") {
+                                filterText = ""
+                                selectedLevel = .all
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     SurfaceCard(padding: 0, fill: AppSurface.consoleBackground) {
@@ -61,31 +84,57 @@ struct LogsView: View {
                             consoleColumnHeader
                             Divider()
                             ScrollViewReader { proxy in
-                                ScrollView {
-                                    LazyVStack(alignment: .leading, spacing: 0) {
-                                        ForEach(filteredLogs) { entry in
-                                            logRow(entry)
-                                            Divider()
-                                                .opacity(0.28)
+                                ZStack(alignment: .bottomTrailing) {
+                                    ScrollView {
+                                        LazyVStack(alignment: .leading, spacing: 0) {
+                                            ForEach(visibleLogs) { entry in
+                                                logRow(entry)
+                                                Divider()
+                                                    .opacity(0.28)
+                                            }
+                                            Color.clear
+                                                .frame(height: 1)
+                                                .id(bottomAnchorID)
+                                                .onAppear {
+                                                    isPinnedToBottom = true
+                                                }
+                                                .onDisappear {
+                                                    isPinnedToBottom = false
+                                                }
                                         }
-                                        Color.clear
-                                            .frame(height: 1)
-                                            .id(bottomAnchorID)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
                                     }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                }
-                                .transaction { $0.animation = nil }
-                                .onAppear {
-                                    scrollToBottomWithoutAnimation(using: proxy)
-                                }
-                                .onChange(of: filteredLogs.last?.id) { _, newID in
-                                    guard autoScroll, newID != nil else { return }
-                                    scrollToBottomWithoutAnimation(using: proxy)
-                                }
-                                .onChange(of: autoScroll) { _, isEnabled in
-                                    guard isEnabled else { return }
-                                    scrollToBottomWithoutAnimation(using: proxy)
+                                    .transaction { $0.animation = nil }
+                                    .onAppear {
+                                        if autoScroll {
+                                            isPinnedToBottom = true
+                                            scrollToBottomWithoutAnimation(using: proxy)
+                                        }
+                                    }
+                                    .onChange(of: visibleLogs.last?.id) { _, newID in
+                                        guard autoScroll, isPinnedToBottom, newID != nil else { return }
+                                        scrollToBottomWithoutAnimation(using: proxy)
+                                    }
+                                    .onChange(of: autoScroll) { _, isEnabled in
+                                        guard isEnabled else { return }
+                                        isPinnedToBottom = true
+                                        scrollToBottomWithoutAnimation(using: proxy)
+                                    }
+
+                                    if !isPinnedToBottom {
+                                        Button {
+                                            isPinnedToBottom = true
+                                            scrollToBottomWithoutAnimation(using: proxy)
+                                        } label: {
+                                            Label("跳至最新", systemImage: "arrow.down.to.line")
+                                                .font(.caption.weight(.medium))
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .padding(12)
+                                        .accessibilityLabel("滚动到最新日志")
+                                    }
                                 }
                             }
                         }
@@ -96,42 +145,76 @@ struct LogsView: View {
         }
         .background(AppSurface.windowBackground)
         .transaction { $0.animation = nil }
-        .navigationTitle("Activity & Logs")
-        .searchable(text: $filterText, prompt: "Filter logs...")
+        .navigationTitle("活动日志")
+        .searchable(text: $filterText, prompt: "搜索日志来源或内容…")
         .toolbar {
             ToolbarItem {
-                Toggle("Auto-scroll", isOn: $autoScroll)
+                Toggle("自动滚底", isOn: $autoScroll)
                     .toggleStyle(.checkbox)
             }
             ToolbarItem {
                 Button {
-                    Task { await appState.clearLogs() }
+                    copyLogsToPasteboard(visibleLogs)
                 } label: {
-                    Label("Clear Logs", systemImage: "trash")
+                    Label(copiedFeedback ? "已复制" : "复制日志", systemImage: copiedFeedback ? "checkmark" : "doc.on.doc")
+                }
+                .disabled(visibleLogs.isEmpty)
+                .help("复制当前显示的全部日志行")
+            }
+            ToolbarItem {
+                Button {
+                    exportLogsToFile(visibleLogs)
+                } label: {
+                    Label("导出日志", systemImage: "square.and.arrow.up")
+                }
+                .disabled(visibleLogs.isEmpty)
+                .help("将当前显示的日志导出为 .log 文件")
+            }
+            ToolbarItem {
+                Button(role: .destructive) {
+                    showClearConfirmation = true
+                } label: {
+                    Label("清空日志", systemImage: "trash")
                 }
                 .disabled(logStore.entries.isEmpty)
+                .help("清空活动日志")
             }
+        }
+        .alert("确认清空活动日志？", isPresented: $showClearConfirmation) {
+            Button("取消", role: .cancel) {}
+            Button("清空日志", role: .destructive) {
+                Task { await logStore.requestClear() }
+            }
+        } message: {
+            Text("将清空当前共 \(logStore.entries.count) 条运行器与作业活动日志，此操作不可撤销。")
         }
     }
 
-    private var consoleFilterBar: some View {
+    private func consoleFilterBar(visibleCount: Int, totalCount: Int) -> some View {
         HStack(spacing: 12) {
-            Picker("Level", selection: $selectedLevel) {
+            Picker("日志级别", selection: $selectedLevel) {
                 ForEach(LevelFilter.allCases) { level in
                     Text(level.rawValue).tag(level)
                 }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .accessibilityLabel("按日志级别筛选")
             .frame(maxWidth: 340)
 
             Spacer(minLength: 8)
 
-            Text("\(filteredLogs.count) lines")
+            if !isPinnedToBottom && autoScroll && visibleCount > 0 {
+                Text("已暂停自动滚底")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+
+            Text(visibleCount == totalCount ? "共 \(visibleCount) 行" : "显示 \(visibleCount) / \(totalCount) 行")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(minWidth: 68, alignment: .trailing)
+                .frame(minWidth: 88, alignment: .trailing)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
@@ -140,14 +223,14 @@ struct LogsView: View {
 
     private var consoleColumnHeader: some View {
         HStack(spacing: 10) {
-            Text("TIME")
+            Text("时间")
                 .frame(width: 72, alignment: .leading)
-            Text("SOURCE")
+            Text("来源")
                 .frame(width: 148, alignment: .leading)
-            Text("MESSAGE")
+            Text("内容")
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(.caption2.weight(.semibold).monospaced())
+        .font(.caption2.weight(.semibold))
         .foregroundStyle(.secondary)
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -182,6 +265,30 @@ struct LogsView: View {
                 .textSelection(.enabled)
         }
         .padding(.vertical, 4)
+    }
+
+    private func copyLogsToPasteboard(_ entries: [RunnerLogEntry]) {
+        let formatted = SemanticCopy.formatLogsForExport(entries)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(formatted, forType: .string)
+        copiedFeedback = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            copiedFeedback = false
+        }
+    }
+
+    private func exportLogsToFile(_ entries: [RunnerLogEntry]) {
+        let formatted = SemanticCopy.formatLogsForExport(entries)
+        let panel = NSSavePanel()
+        panel.title = "导出活动日志"
+        panel.nameFieldStringValue = "github-runner-logs.log"
+        panel.allowedContentTypes = [.plainText]
+        panel.canCreateDirectories = true
+
+        if panel.runModal() == .OK, let url = panel.url {
+            try? formatted.write(to: url, atomically: true, encoding: .utf8)
+        }
     }
 
     private func scrollToBottomWithoutAnimation(using proxy: ScrollViewProxy) {
