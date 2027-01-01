@@ -155,11 +155,38 @@ public struct SandboxEnvironmentBuilder: Sendable {
         return layout
     }
 
+    /// 允许透传到沙箱的基础宿主机环境变量白名单（严禁包含 SSH_AUTH_SOCK、云凭据、各类 Token 或 DYLD_*）。
+    public static let allowedBaseEnvironmentKeys: Set<String> = [
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "COLORTERM",
+        "DEVELOPER_DIR",
+        "SDKROOT",
+        "TOOLCHAIN_DIR",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "XPC_FLAGS",
+        "XPC_SERVICE_NAME",
+        "__CF_USER_TEXT_ENCODING",
+        "COMMAND_MODE",
+        "TZ",
+        "CI"
+    ]
+
     public func buildEnvironment(
         for layout: SandboxLayout,
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String: String] {
-        var env = baseEnvironment
+        var env: [String: String] = [:]
+        for key in Self.allowedBaseEnvironmentKeys {
+            if let value = baseEnvironment[key], !value.isEmpty {
+                env[key] = value
+            }
+        }
         let originalHome = baseEnvironment["HOME"]
 
         // Isolate HOME so actions (e.g. pnpm/action-setup defaulting to ~/setup-pnpm)
@@ -226,9 +253,13 @@ public struct SandboxEnvironmentBuilder: Sendable {
         appendIfNeeded(layout.pnpmHomeURL.path)
         appendIfNeeded(layout.cargoHomeURL.appendingPathComponent("bin", isDirectory: true).path)
 
-        if let existingPath {
+        if let existingPath, !existingPath.isEmpty {
             for component in existingPath.split(separator: ":").map(String.init) {
                 appendIfNeeded(component)
+            }
+        } else {
+            for fallback in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+                appendIfNeeded(fallback)
             }
         }
 

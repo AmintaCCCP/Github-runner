@@ -31,16 +31,28 @@ final class StorageManagerTests: XCTestCase {
         let activeIDs: Set<String> = ["run-active-1"]
 
         let before = manager.computeStorageBreakdown(activeRunIDs: activeIDs)
-        XCTAssertEqual(before.runnerBinariesBytes, 200)
-        XCTAssertEqual(before.activeSandboxesBytes, 300)
-        XCTAssertEqual(before.reclaimableSandboxesBytes, 500)
-        XCTAssertEqual(before.logsBytes, 100)
-        XCTAssertEqual(before.totalBytes, 1100)
+        let expectedBinaryBytes = manager.directorySize(at: paths.binariesURL)
+        let expectedActiveBytes = manager.directorySize(at: activeSandbox)
+        let expectedOldBytes = manager.directorySize(at: oldSandbox)
+        let expectedLogBytes = manager.directorySize(at: paths.logsURL)
+
+        XCTAssertGreaterThanOrEqual(before.runnerBinariesBytes, 200)
+        XCTAssertGreaterThanOrEqual(before.activeSandboxesBytes, 300)
+        XCTAssertGreaterThanOrEqual(before.reclaimableSandboxesBytes, 500)
+        XCTAssertGreaterThanOrEqual(before.logsBytes, 100)
+        XCTAssertEqual(before.runnerBinariesBytes, expectedBinaryBytes)
+        XCTAssertEqual(before.activeSandboxesBytes, expectedActiveBytes)
+        XCTAssertEqual(before.reclaimableSandboxesBytes, expectedOldBytes)
+        XCTAssertEqual(before.logsBytes, expectedLogBytes)
+        XCTAssertEqual(
+            before.totalBytes,
+            expectedBinaryBytes + expectedActiveBytes + expectedOldBytes + expectedLogBytes
+        )
 
         let cleanup = manager.cleanupInactiveSandboxes(activeRunIDs: activeIDs, clearLogs: false)
         XCTAssertEqual(cleanup.removedSandboxIDs, ["run-old-2"])
         XCTAssertEqual(cleanup.skippedActiveSandboxIDs, ["run-active-1"])
-        XCTAssertEqual(cleanup.reclaimedBytes, 500)
+        XCTAssertEqual(cleanup.reclaimedBytes, expectedOldBytes)
         XCTAssertTrue(cleanup.errors.isEmpty)
 
         // Active sandbox still exists; old sandbox is gone
@@ -49,8 +61,182 @@ final class StorageManagerTests: XCTestCase {
 
         let after = manager.computeStorageBreakdown(activeRunIDs: activeIDs)
         XCTAssertEqual(after.reclaimableSandboxesBytes, 0)
-        XCTAssertEqual(after.activeSandboxesBytes, 300)
-        XCTAssertEqual(after.runnerBinariesBytes, 200)
+        XCTAssertEqual(after.activeSandboxesBytes, expectedActiveBytes)
+        XCTAssertEqual(after.runnerBinariesBytes, expectedBinaryBytes)
+    }
+
+    func testAPFSAllocatedSizeAccountingIgnoresSymlinks() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerStorageAPFSTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+
+        let dir = paths.sandboxesURL.appendingPathComponent("run-apfs", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let dataFile = dir.appendingPathComponent("payload.bin")
+        try Data(repeating: 0x11, count: 8192).write(to: dataFile)
+
+        // 创建指向同一文件的符号链接，不应被重复统计
+        let symlink = dir.appendingPathComponent("payload-link.bin")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: dataFile)
+
+        let manager = StorageManager(paths: paths)
+        let singleFileSize = manager.directorySize(at: dataFile)
+        let dirSize = manager.directorySize(at: dir)
+        XCTAssertGreaterThanOrEqual(singleFileSize, 8192)
+        XCTAssertEqual(dirSize, singleFileSize)
+    }
+
+    func testPreflightDiskSpaceAutoReclaimsAndReportsResult() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerStoragePreflightTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+
+        let inactiveSandbox = paths.sandboxesURL.appendingPathComponent("run-stale-1", isDirectory: true)
+        try FileManager.default.createDirectory(at: inactiveSandbox, withIntermediateDirectories: true)
+        try Data(repeating: 0xAB, count: 1024).write(to: inactiveSandbox.appendingPathComponent("data.bin"))
+
+        let activeSandbox = paths.sandboxesURL.appendingPathComponent("run-active-1", isDirectory: true)
+        try FileManager.default.createDirectory(at: activeSandbox, withIntermediateDirectories: true)
+        try Data(repeating: 0xCD, count: 1024).write(to: activeSandbox.appendingPathComponent("data.bin"))
+
+        // 模拟初始空间不足，回收后仍不足
+        let lowManager = StorageManager(paths: paths, volumeAvailableBytesProvider: { 100 * 1_048_576 })
+        let lowResult = lowManager.preflightDiskSpace(
+            minFreeBytes: StorageManager.defaultMinFreeDiskSpaceBytes,
+            activeRunIDs: ["run-active-1"]
+        )
+        XCTAssertFalse(lowResult.isSufficient)
+        XCTAssertEqual(lowResult.cleanupResult?.removedSandboxIDs, ["run-stale-1"])
+        XCTAssertEqual(lowResult.cleanupResult?.skippedActiveSandboxIDs, ["run-active-1"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inactiveSandbox.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeSandbox.path))
+
+        // 模拟磁盘空间充足：不应触发回收
+        let okManager = StorageManager(paths: paths, volumeAvailableBytesProvider: { 20 * StorageManager.bytesPerGiB })
+        let okResult = okManager.preflightDiskSpace(
+            minFreeBytes: StorageManager.defaultMinFreeDiskSpaceBytes,
+            activeRunIDs: ["run-active-1"]
+        )
+        XCTAssertTrue(okResult.isSufficient)
+        XCTAssertNil(okResult.cleanupResult)
+    }
+
+    func testReclaimByPolicyEvictsExpiredThenLRUWhileProtectingActiveSandboxes() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerStoragePolicyTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fm = FileManager.default
+        let now = Date()
+
+        func makeSandbox(_ id: String, bytes: Int, daysAgo: Double) throws -> URL {
+            let url = paths.sandboxesURL.appendingPathComponent(id, isDirectory: true)
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data(repeating: 0xEE, count: bytes).write(to: url.appendingPathComponent("blob.bin"))
+            let mtime = now.addingTimeInterval(-daysAgo * 86_400)
+            try fm.setAttributes([.modificationDate: mtime], ofItemAtPath: url.path)
+            return url
+        }
+
+        let expiredURL = try makeSandbox("run-expired", bytes: 4096, daysAgo: 10)
+        let olderURL = try makeSandbox("run-older", bytes: 16_384, daysAgo: 3)
+        let newestURL = try makeSandbox("run-newest", bytes: 4096, daysAgo: 1)
+        let activeURL = try makeSandbox("run-active", bytes: 4096, daysAgo: 20)
+
+        let manager = StorageManager(paths: paths)
+        let activeSize = manager.directorySize(at: activeURL)
+        let newestSize = manager.directorySize(at: newestURL)
+
+        // 配额仅容得下 active + newest，保留天数 7 天
+        let result = manager.reclaimByPolicy(
+            activeRunIDs: ["run-active"],
+            maxBudgetBytes: activeSize + newestSize,
+            retentionDays: 7,
+            now: now
+        )
+
+        XCTAssertEqual(result.removedSandboxIDs, ["run-expired", "run-older"])
+        XCTAssertEqual(result.skippedActiveSandboxIDs, ["run-active"])
+        XCTAssertFalse(fm.fileExists(atPath: expiredURL.path))
+        XCTAssertFalse(fm.fileExists(atPath: olderURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: newestURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: activeURL.path))
+    }
+
+    func testPruneOldBinaryDirectoriesKeepsLatestTwoPerArchitecture() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerStoragePruneTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fm = FileManager.default
+
+        for version in ["2.318.0", "2.319.0", "2.320.0", "2.321.0"] {
+            let dir = paths.binariesURL.appendingPathComponent("actions-runner-\(version)-arm64", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(repeating: 0x01, count: 512).write(to: dir.appendingPathComponent("config.sh"))
+        }
+
+        let manager = StorageManager(paths: paths)
+        let result = manager.pruneOldBinaryDirectories(
+            keepingDirectoryName: "actions-runner-2.321.0-arm64",
+            maxRetainedPerArchitecture: 2
+        )
+
+        XCTAssertEqual(
+            result.removedNames,
+            ["actions-runner-2.318.0-arm64", "actions-runner-2.319.0-arm64"]
+        )
+        XCTAssertTrue(fm.fileExists(atPath: paths.binariesURL.appendingPathComponent("actions-runner-2.321.0-arm64").path))
+        XCTAssertTrue(fm.fileExists(atPath: paths.binariesURL.appendingPathComponent("actions-runner-2.320.0-arm64").path))
+    }
+
+    func testRotateLogFilesAndAsyncCleanupHelpers() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerStorageAsyncTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fm = FileManager.default
+        let now = Date()
+
+        for index in 1...4 {
+            let file = paths.logsURL.appendingPathComponent("run-\(index).log")
+            try Data("log-\(index)\n".utf8).write(to: file)
+            try fm.setAttributes(
+                [.modificationDate: now.addingTimeInterval(Double(index) * 60)],
+                ofItemAtPath: file.path
+            )
+        }
+
+        let manager = StorageManager(paths: paths)
+        let removedLogs = manager.rotateLogFiles(activeRunIDs: ["run-1"], maxFiles: 2, maxTotalBytes: 1_000_000)
+        // run-1 活跃受保护，因此淘汰最旧的非活跃日志 run-2 和 run-3
+        XCTAssertEqual(removedLogs, ["run-2.log", "run-3.log"])
+        XCTAssertTrue(fm.fileExists(atPath: paths.logsURL.appendingPathComponent("run-1.log").path))
+        XCTAssertTrue(fm.fileExists(atPath: paths.logsURL.appendingPathComponent("run-4.log").path))
+
+        let sandbox = paths.sandboxesURL.appendingPathComponent("run-async-1", isDirectory: true)
+        try fm.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        try Data(repeating: 0xAA, count: 1024).write(to: sandbox.appendingPathComponent("file.dat"))
+
+        let breakdown = await manager.computeStorageBreakdownAsync(activeRunIDs: [])
+        XCTAssertGreaterThanOrEqual(breakdown.reclaimableSandboxesBytes, 1024)
+
+        let cleanup = await manager.cleanupInactiveSandboxesAsync(activeRunIDs: [], clearLogs: false)
+        XCTAssertEqual(cleanup.removedSandboxIDs, ["run-async-1"])
+        XCTAssertFalse(fm.fileExists(atPath: sandbox.path))
     }
 
     func testDefaultMacOSPathsContainNoSpacesAndUseCachesDirectory() {

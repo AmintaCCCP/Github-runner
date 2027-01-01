@@ -27,11 +27,67 @@ public struct AppStoragePaths: Equatable, Sendable {
     }
 }
 
-public final class StorageManager: Sendable {
-    public let paths: AppStoragePaths
+public struct DiskSpacePreflightResult: Equatable, Sendable {
+    public let isSufficient: Bool
+    public let availableBytes: Int64?
+    public let requiredBytes: Int64
+    public let cleanupResult: CleanupResult?
 
-    public init(paths: AppStoragePaths = .defaultMacOSPaths()) {
+    public init(
+        isSufficient: Bool,
+        availableBytes: Int64?,
+        requiredBytes: Int64,
+        cleanupResult: CleanupResult? = nil
+    ) {
+        self.isSufficient = isSufficient
+        self.availableBytes = availableBytes
+        self.requiredBytes = requiredBytes
+        self.cleanupResult = cleanupResult
+    }
+}
+
+public final class StorageManager: Sendable {
+    public static let bytesPerGiB: Int64 = 1_073_741_824
+    public static let defaultMinFreeDiskSpaceBytes: Int64 = 5 * bytesPerGiB
+
+    public let paths: AppStoragePaths
+    private let volumeAvailableBytesProvider: (@Sendable () -> Int64?)?
+
+    public init(
+        paths: AppStoragePaths = .defaultMacOSPaths(),
+        volumeAvailableBytesProvider: (@Sendable () -> Int64?)? = nil
+    ) {
         self.paths = paths
+        self.volumeAvailableBytesProvider = volumeAvailableBytesProvider
+    }
+
+    public func volumeAvailableBytes() -> Int64? {
+        if let volumeAvailableBytesProvider {
+            return volumeAvailableBytesProvider()
+        }
+        let fm = FileManager.default
+        var candidate = paths.baseURL
+        while !fm.fileExists(atPath: candidate.path) {
+            let parent = candidate.deletingLastPathComponent()
+            if parent.path == candidate.path { break }
+            candidate = parent
+        }
+        #if os(macOS)
+        if let values = try? candidate.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+                return important
+            }
+            if let capacity = values.volumeAvailableCapacity {
+                return Int64(capacity)
+            }
+        }
+        #else
+        if let values = try? candidate.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+           let capacity = values.volumeAvailableCapacity {
+            return Int64(capacity)
+        }
+        #endif
+        return nil
     }
 
     public func computeStorageBreakdown(activeRunIDs: Set<String> = []) -> StorageBreakdown {
@@ -78,8 +134,227 @@ public final class StorageManager: Sendable {
             activeSandboxesBytes: activeBytes,
             reclaimableSandboxesBytes: reclaimableBytes,
             logsBytes: logsBytes,
-            sandboxes: sandboxes
+            sandboxes: sandboxes,
+            volumeAvailableBytes: volumeAvailableBytes()
         )
+    }
+
+    /// 启动前磁盘空间预检：当剩余空间低于阈值（默认 5 GB）时先尝试自动回收非活跃沙箱与旧版本二进制。
+    public func preflightDiskSpace(
+        minFreeBytes: Int64 = StorageManager.defaultMinFreeDiskSpaceBytes,
+        activeRunIDs: Set<String> = [],
+        currentBinaryDirectoryName: String? = nil,
+        retainedBinaryVersions: Int = AppSettings.defaultRetainedBinaryVersions
+    ) -> DiskSpacePreflightResult {
+        guard minFreeBytes > 0 else {
+            return DiskSpacePreflightResult(
+                isSufficient: true,
+                availableBytes: volumeAvailableBytes(),
+                requiredBytes: minFreeBytes
+            )
+        }
+        guard let initialAvailable = volumeAvailableBytes() else {
+            return DiskSpacePreflightResult(
+                isSufficient: true,
+                availableBytes: nil,
+                requiredBytes: minFreeBytes
+            )
+        }
+        if initialAvailable >= minFreeBytes {
+            return DiskSpacePreflightResult(
+                isSufficient: true,
+                availableBytes: initialAvailable,
+                requiredBytes: minFreeBytes
+            )
+        }
+
+        // 先按 LRU 回收所有非活跃沙箱并裁剪旧版本二进制
+        let cleanup = reclaimByPolicy(
+            activeRunIDs: activeRunIDs,
+            maxBudgetBytes: 0,
+            retentionDays: 0,
+            currentBinaryDirectoryName: currentBinaryDirectoryName,
+            retainedBinaryVersions: retainedBinaryVersions
+        )
+        let afterAvailable = volumeAvailableBytes()
+        let sufficient = (afterAvailable ?? 0) >= minFreeBytes
+        return DiskSpacePreflightResult(
+            isSufficient: sufficient,
+            availableBytes: afterAvailable,
+            requiredBytes: minFreeBytes,
+            cleanupResult: cleanup
+        )
+    }
+
+    /// 按保留天数与空间配额上限自动回收非活跃沙箱（LRU：优先淘汰最旧的非活跃沙箱），并裁剪旧版二进制目录。
+    @discardableResult
+    public func reclaimByPolicy(
+        activeRunIDs: Set<String> = [],
+        maxBudgetBytes: Int64,
+        retentionDays: Int,
+        currentBinaryDirectoryName: String? = nil,
+        retainedBinaryVersions: Int = AppSettings.defaultRetainedBinaryVersions,
+        now: Date = Date()
+    ) -> CleanupResult {
+        let fm = FileManager.default
+        var removedSandboxes: [String] = []
+        var skippedActive: [String] = []
+        var removedBinaries: [String] = []
+        var reclaimed: Int64 = 0
+        var errors: [String] = []
+
+        // 1. 裁剪旧版 actions/runner 二进制目录（保护当前使用版本及最近 N 个版本）
+        let pruned = pruneOldBinaryDirectories(
+            keepingDirectoryName: currentBinaryDirectoryName,
+            maxRetainedPerArchitecture: max(1, retainedBinaryVersions)
+        )
+        removedBinaries.append(contentsOf: pruned.removedNames)
+        reclaimed += pruned.reclaimedBytes
+        errors.append(contentsOf: pruned.errors)
+
+        // 2. 收集全部沙箱并区分活跃与非活跃
+        let breakdown = computeStorageBreakdown(activeRunIDs: activeRunIDs)
+        var inactiveSandboxes: [SandboxDirectoryInfo] = []
+        for sb in breakdown.sandboxes {
+            if sb.isActive {
+                skippedActive.append(sb.runID)
+            } else {
+                inactiveSandboxes.append(sb)
+            }
+        }
+        // 按修改时间升序（最旧优先，LRU）
+        inactiveSandboxes.sort { ($0.modifiedAt ?? .distantPast) < ($1.modifiedAt ?? .distantPast) }
+
+        var remainingTotal = breakdown.totalBytes - pruned.reclaimedBytes
+        let cutoffDate: Date? = retentionDays > 0
+            ? now.addingTimeInterval(-TimeInterval(retentionDays) * 86_400)
+            : nil
+
+        // 3. 先清理超出保留天数的非活跃沙箱
+        var survivors: [SandboxDirectoryInfo] = []
+        for sb in inactiveSandboxes {
+            let isExpired: Bool
+            if retentionDays <= 0 {
+                isExpired = true
+            } else if let cutoffDate, let modifiedAt = sb.modifiedAt {
+                isExpired = modifiedAt < cutoffDate
+            } else {
+                isExpired = false
+            }
+
+            if isExpired {
+                do {
+                    try fm.removeItem(at: sb.url)
+                    removedSandboxes.append(sb.runID)
+                    reclaimed += sb.sizeBytes
+                    remainingTotal = max(0, remainingTotal - sb.sizeBytes)
+                } catch {
+                    errors.append("Failed to remove expired sandbox \(sb.runID): \(error.localizedDescription)")
+                    survivors.append(sb)
+                }
+            } else {
+                survivors.append(sb)
+            }
+        }
+
+        // 4. 若仍超出 GB 配额上限，按 LRU 顺序继续淘汰剩余非活跃沙箱
+        if maxBudgetBytes >= 0 && remainingTotal > maxBudgetBytes {
+            for sb in survivors {
+                guard remainingTotal > maxBudgetBytes else { break }
+                do {
+                    try fm.removeItem(at: sb.url)
+                    removedSandboxes.append(sb.runID)
+                    reclaimed += sb.sizeBytes
+                    remainingTotal = max(0, remainingTotal - sb.sizeBytes)
+                } catch {
+                    errors.append("Failed to reclaim sandbox \(sb.runID): \(error.localizedDescription)")
+                }
+            }
+        }
+
+        return CleanupResult(
+            removedSandboxIDs: removedSandboxes,
+            skippedActiveSandboxIDs: skippedActive,
+            reclaimedBytes: reclaimed,
+            errors: errors,
+            removedBinaryVersions: removedBinaries
+        )
+    }
+
+    /// 裁剪 `Binaries/` 下旧版本 `actions-runner-<version>-<arch>` 目录，每个架构仅保留最近 `maxRetainedPerArchitecture` 个版本。
+    public func pruneOldBinaryDirectories(
+        keepingDirectoryName: String? = nil,
+        maxRetainedPerArchitecture: Int = AppSettings.defaultRetainedBinaryVersions
+    ) -> (removedNames: [String], reclaimedBytes: Int64, errors: [String]) {
+        let fm = FileManager.default
+        guard let contents = try? fm.contentsOfDirectory(
+            at: paths.binariesURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return ([], 0, [])
+        }
+
+        struct Candidate {
+            let name: String
+            let url: URL
+            let version: String
+            let arch: String
+            let modifiedAt: Date
+        }
+
+        var groupedByArch: [String: [Candidate]] = [:]
+        for url in contents {
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
+            guard values?.isDirectory == true else { continue }
+            let name = url.lastPathComponent
+            guard name.hasPrefix("actions-runner-") else { continue }
+            let suffix = String(name.dropFirst("actions-runner-".count))
+            guard let lastDash = suffix.lastIndex(of: "-") else { continue }
+            let version = String(suffix[..<lastDash])
+            let arch = String(suffix[suffix.index(after: lastDash)...])
+            guard !version.isEmpty, !arch.isEmpty else { continue }
+            groupedByArch[arch, default: []].append(
+                Candidate(
+                    name: name,
+                    url: url,
+                    version: version,
+                    arch: arch,
+                    modifiedAt: values?.contentModificationDate ?? .distantPast
+                )
+            )
+        }
+
+        let keepLimit = max(1, maxRetainedPerArchitecture)
+        var removedNames: [String] = []
+        var reclaimedBytes: Int64 = 0
+        var errors: [String] = []
+
+        for (_, candidates) in groupedByArch {
+            let sorted = candidates.sorted { lhs, rhs in
+                if lhs.name == keepingDirectoryName { return true }
+                if rhs.name == keepingDirectoryName { return false }
+                let cmp = lhs.version.compare(rhs.version, options: .numeric)
+                if cmp != .orderedSame {
+                    return cmp == .orderedDescending
+                }
+                return lhs.modifiedAt > rhs.modifiedAt
+            }
+            guard sorted.count > keepLimit else { continue }
+            for obsolete in sorted.dropFirst(keepLimit) {
+                if obsolete.name == keepingDirectoryName { continue }
+                let size = directorySize(at: obsolete.url)
+                do {
+                    try fm.removeItem(at: obsolete.url)
+                    removedNames.append(obsolete.name)
+                    reclaimedBytes += size
+                } catch {
+                    errors.append("Failed to prune old runner binary \(obsolete.name): \(error.localizedDescription)")
+                }
+            }
+        }
+
+        return (removedNames.sorted(), reclaimedBytes, errors)
     }
 
     @discardableResult
@@ -117,6 +392,10 @@ public final class StorageManager: Sendable {
 
         if clearLogs, let logFiles = try? fm.contentsOfDirectory(at: paths.logsURL, includingPropertiesForKeys: nil) {
             for file in logFiles {
+                let baseName = file.deletingPathExtension().lastPathComponent
+                if activeRunIDs.contains(baseName) {
+                    continue
+                }
                 let size = directorySize(at: file)
                 do {
                     try fm.removeItem(at: file)
@@ -142,12 +421,181 @@ public final class StorageManager: Sendable {
         }
     }
 
+    // MARK: - 后台异步清理与统计（避免阻塞主线程或协调器 actor）
+
+    public func removeSandboxAsync(runID: String) async throws {
+        let storage = self
+        try await Task.detached(priority: .utility) {
+            try storage.removeSandbox(runID: runID)
+        }.value
+    }
+
+    public func computeStorageBreakdownAsync(activeRunIDs: Set<String> = []) async -> StorageBreakdown {
+        let storage = self
+        return await Task.detached(priority: .utility) {
+            storage.computeStorageBreakdown(activeRunIDs: activeRunIDs)
+        }.value
+    }
+
+    @discardableResult
+    public func cleanupInactiveSandboxesAsync(
+        activeRunIDs: Set<String> = [],
+        clearLogs: Bool = false
+    ) async -> CleanupResult {
+        let storage = self
+        return await Task.detached(priority: .utility) {
+            storage.cleanupInactiveSandboxes(activeRunIDs: activeRunIDs, clearLogs: clearLogs)
+        }.value
+    }
+
+    @discardableResult
+    public func reclaimByPolicyAsync(
+        activeRunIDs: Set<String> = [],
+        maxBudgetBytes: Int64,
+        retentionDays: Int,
+        currentBinaryDirectoryName: String? = nil,
+        retainedBinaryVersions: Int = AppSettings.defaultRetainedBinaryVersions
+    ) async -> CleanupResult {
+        let storage = self
+        return await Task.detached(priority: .utility) {
+            storage.reclaimByPolicy(
+                activeRunIDs: activeRunIDs,
+                maxBudgetBytes: maxBudgetBytes,
+                retentionDays: retentionDays,
+                currentBinaryDirectoryName: currentBinaryDirectoryName,
+                retainedBinaryVersions: retainedBinaryVersions
+            )
+        }.value
+    }
+
+    // MARK: - 按运行 ID 日志文件、轮转与状态持久化
+
+    public func logFileURL(for runID: String) -> URL {
+        paths.logsURL.appendingPathComponent("\(runID).log", isDirectory: false)
+    }
+
+    public var completedJobsFileURL: URL {
+        paths.baseURL.appendingPathComponent("completed-jobs.json", isDirectory: false)
+    }
+
+    public var runManifestFileURL: URL {
+        paths.baseURL.appendingPathComponent("run-manifest.json", isDirectory: false)
+    }
+
+    /// 轮转非活跃会话日志文件，确保文件数量与总字节数不超过配额。
+    @discardableResult
+    public func rotateLogFiles(
+        activeRunIDs: Set<String> = [],
+        maxFiles: Int = 50,
+        maxTotalBytes: Int64 = 100 * 1_048_576
+    ) -> [String] {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: paths.logsURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        struct LogEntry {
+            let url: URL
+            let runID: String
+            let modifiedAt: Date
+            let sizeBytes: Int64
+            let isActive: Bool
+        }
+
+        var entries: [LogEntry] = []
+        for url in files where url.pathExtension == "log" {
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
+            guard values?.isRegularFile == true else { continue }
+            let runID = url.deletingPathExtension().lastPathComponent
+            entries.append(
+                LogEntry(
+                    url: url,
+                    runID: runID,
+                    modifiedAt: values?.contentModificationDate ?? .distantPast,
+                    sizeBytes: directorySize(at: url),
+                    isActive: activeRunIDs.contains(runID)
+                )
+            )
+        }
+
+        // 最旧优先淘汰
+        entries.sort { $0.modifiedAt < $1.modifiedAt }
+
+        var remainingCount = entries.count
+        var remainingBytes = entries.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        var removed: [String] = []
+
+        for entry in entries {
+            guard remainingCount > maxFiles || remainingBytes > maxTotalBytes else { break }
+            guard !entry.isActive else { continue }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                removed.append(entry.url.lastPathComponent)
+                remainingCount -= 1
+                remainingBytes = max(0, remainingBytes - entry.sizeBytes)
+            }
+        }
+        return removed
+    }
+
+    public func saveCompletedJobs(_ records: [CompletedJobRecord]) {
+        try? paths.ensureDirectoriesExist()
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(records) {
+            try? data.write(to: completedJobsFileURL, options: .atomic)
+        }
+    }
+
+    public func loadCompletedJobs() -> [CompletedJobRecord] {
+        guard let data = try? Data(contentsOf: completedJobsFileURL) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode([CompletedJobRecord].self, from: data)) ?? []
+    }
+
+    public func saveRunManifest(_ manifest: RunnerRunManifest) {
+        try? paths.ensureDirectoriesExist()
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(manifest) {
+            try? data.write(to: runManifestFileURL, options: .atomic)
+        }
+    }
+
+    public func loadRunManifest() -> RunnerRunManifest? {
+        guard let data = try? Data(contentsOf: runManifestFileURL) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(RunnerRunManifest.self, from: data)
+    }
+
+    public func clearRunManifest() {
+        try? FileManager.default.removeItem(at: runManifestFileURL)
+    }
+
+    /// 优先基于 APFS 实际分配块（`totalFileAllocatedSizeKey` / `fileAllocatedSizeKey`）统计体积，
+    /// 在不支持分配块属性的平台上自动回退至逻辑文件大小 `fileSizeKey`。
     public func directorySize(at url: URL) -> Int64 {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
 
+        let sizeKeys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .isSymbolicLinkKey,
+            .totalFileAllocatedSizeKey,
+            .fileAllocatedSizeKey,
+            .fileSizeKey
+        ]
+
         if !isDir.boolValue {
+            if let values = try? url.resourceValues(forKeys: sizeKeys) {
+                return allocatedSize(from: values)
+            }
             let attrs = try? fm.attributesOfItem(atPath: url.path)
             return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
         }
@@ -155,18 +603,31 @@ public final class StorageManager: Sendable {
         var total: Int64 = 0
         if let enumerator = fm.enumerator(
             at: url,
-            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            includingPropertiesForKeys: Array(sizeKeys),
             options: []
         ) {
             for case let fileURL as URL in enumerator {
-                if let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                if let values = try? fileURL.resourceValues(forKeys: sizeKeys),
                    values.isRegularFile == true,
-                   let fileSize = values.fileSize {
-                    total += Int64(fileSize)
+                   values.isSymbolicLink != true {
+                    total += allocatedSize(from: values)
                 }
             }
         }
         return total
+    }
+
+    private func allocatedSize(from values: URLResourceValues) -> Int64 {
+        if let totalAllocated = values.totalFileAllocatedSize {
+            return Int64(totalAllocated)
+        }
+        if let fileAllocated = values.fileAllocatedSize {
+            return Int64(fileAllocated)
+        }
+        if let logicalSize = values.fileSize {
+            return Int64(logicalSize)
+        }
+        return 0
     }
 
     public static func formatBytes(_ bytes: Int64) -> String {

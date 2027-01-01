@@ -254,7 +254,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         try fm.createDirectory(at: fakeBinaryDir.appendingPathComponent("_diag"), withIntermediateDirectories: true)
         try fm.createDirectory(at: fakeBinaryDir.appendingPathComponent("_work"), withIntermediateDirectories: true)
 
-        let api = FakeGitHubAPIClient()
+        let api = ConfigurableGitHubAPIClient()
         let binaryManager = StubBinaryManager(
             binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)
         )
@@ -613,6 +613,855 @@ final class RunnerCoordinatorTests: XCTestCase {
         XCTAssertFalse(snap.logs.contains { $0.message.contains("falling back to directory-isolated execution") })
 
         await coordinator.disableGlobalSwitch()
+    }
+
+    func testRegistrationTokenPassedViaEnvAndStdinNeverInCLIArgsAndRedactedFromLogs() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerTokenSafetyTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+
+        let secretToken = "SUPER_SECRET_REG_TOKEN_XYZ"
+        let api = ConfigurableGitHubAPIClient()
+        api.registrationTokenOverride = { _, _ in .success(RunnerTokenResponse(token: secretToken)) }
+
+        let processRunner = TokenCapturingProcessRunner(failWithStderr: "config error with \(secretToken) leaked")
+        let repo = makeRepo(id: 401, name: "token-repo")
+
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: processRunner,
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(autoCleanupAfterJob: true),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0,
+            sleepNanoseconds: { _ in }
+        )
+
+        try await coordinator.enableGlobalSwitch(managedRepositories: [repo])
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if !processRunner.invocations.isEmpty {
+                let snap = await coordinator.snapshot()
+                if !snap.completedJobs.isEmpty { break }
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let call = try XCTUnwrap(processRunner.invocations.first)
+        XCTAssertFalse(call.arguments.contains("--token"), "Must never pass --token on command line")
+        XCTAssertFalse(call.arguments.contains(secretToken), "Secret registration token must not appear in argv")
+        XCTAssertEqual(call.environment?["ACTIONS_RUNNER_INPUT_TOKEN"], secretToken)
+        XCTAssertEqual(call.standardInput.flatMap { String(data: $0, encoding: .utf8) }, "\(secretToken)\n")
+
+        let snap = await coordinator.snapshot()
+        XCTAssertFalse(snap.logs.contains { $0.message.contains(secretToken) }, "Secret token must be redacted from logs")
+        XCTAssertTrue(snap.logs.contains { $0.message.contains("***") })
+        let failedJob = try XCTUnwrap(snap.completedJobs.first)
+        XCTAssertEqual(failedJob.status, .failed)
+        XCTAssertFalse((failedJob.errorMessage ?? "").contains(secretToken))
+
+        await coordinator.disableGlobalSwitch()
+    }
+
+    func testDeregistrationUsesGitHubAPIOnlyAndNeverRunsSandboxConfigRemove() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerDeregAPITests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+
+        let api = ConfigurableGitHubAPIClient()
+        let handle = ControllableRunningHandle()
+        let processRunner = ControllableProcessRunner(handleFactory: { _, _, _ in handle })
+        let repo = makeRepo(id: 402, name: "dereg-repo")
+
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: processRunner,
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(autoCleanupAfterJob: true),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0
+        )
+
+        try await coordinator.enableGlobalSwitch(managedRepositories: [repo])
+
+        let deadline = Date().addingTimeInterval(3.0)
+        var runnerName: String?
+        while Date() < deadline {
+            let snap = await coordinator.snapshot()
+            if let session = snap.activeSessions.first, session.state == .listening {
+                runnerName = session.runnerName
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let activeRunnerName = try XCTUnwrap(runnerName)
+        api.setRunners([SelfHostedRunner(id: 777, name: activeRunnerName, os: "macos", status: "online", busy: false, labels: [])])
+
+        await coordinator.disableGlobalSwitch()
+
+        XCTAssertEqual(api.deletedRunnerIDs, [777], "Expected GitHub REST API runner deletion")
+        XCTAssertEqual(processRunner.removeInvocations, 0, "Must never run sandbox config.sh remove on host")
+    }
+
+    func testPartialEnableFailureRollsBackPreviouslySucceededRepositories() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerRollbackTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+
+        let api = ConfigurableGitHubAPIClient()
+        api.upsertVariableOverride = { _, repo, _, value in
+            if repo == "repo-3" && value == "true" {
+                throw GitHubAPIError.httpError(statusCode: 403, message: "Resource not accessible")
+            }
+        }
+
+        let repos = [makeRepo(id: 1, name: "repo-1"), makeRepo(id: 2, name: "repo-2"), makeRepo(id: 3, name: "repo-3")]
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0,
+            maxAPIConcurrency: 1
+        )
+
+        do {
+            try await coordinator.enableGlobalSwitch(managedRepositories: repos)
+            XCTFail("Expected partial enable to throw")
+        } catch {
+            // Expected
+        }
+
+        let snap = await coordinator.snapshot()
+        XCTAssertFalse(snap.isGlobalSwitchEnabled)
+        XCTAssertEqual(api.variableValue(for: "acme/repo-1"), "false")
+        XCTAssertEqual(api.variableValue(for: "acme/repo-2"), "false")
+    }
+
+    func testPerRepoCircuitBreaker404IsolatesFailingRepoAndBackoffResetsOnSuccess() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerCircuitBreakerTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+
+        // Part A: 404 仅熔断失败仓库，健康仓库继续完成作业
+        let apiA = ConfigurableGitHubAPIClient()
+        apiA.registrationTokenOverride = { _, repo in
+            if repo == "missing-repo" {
+                return .failure(GitHubAPIError.notFound("acme/missing-repo"))
+            }
+            return .success(RunnerTokenResponse(token: "OK_TOKEN"))
+        }
+
+        let healthyRepo = makeRepo(id: 501, name: "healthy-repo")
+        let missingRepo = makeRepo(id: 502, name: "missing-repo")
+        let coordinatorA = RunnerCoordinator(
+            apiClient: apiA,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(autoCleanupAfterJob: true),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0,
+            sleepNanoseconds: { _ in }
+        )
+
+        try await coordinatorA.enableGlobalSwitch(managedRepositories: [healthyRepo, missingRepo])
+        let deadlineA = Date().addingTimeInterval(3.0)
+        while Date() < deadlineA {
+            let snap = await coordinatorA.snapshot()
+            let missingPaused = snap.repositoryStatuses[missingRepo.fullName]?.lifecycleState == .paused
+            let healthyDone = snap.completedJobs.contains { $0.repositoryFullName == healthyRepo.fullName && $0.status == .succeeded }
+            if missingPaused && healthyDone { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let snapA = await coordinatorA.snapshot()
+        XCTAssertEqual(snapA.repositoryStatuses[missingRepo.fullName]?.lifecycleState, .paused)
+        XCTAssertEqual(snapA.repositoryStatuses[missingRepo.fullName]?.lastFailureKind, .repositoryPermissionOrNotFound)
+        XCTAssertEqual(apiA.variableValue(for: missingRepo.fullName), "false")
+        XCTAssertTrue(snapA.completedJobs.contains { $0.repositoryFullName == healthyRepo.fullName && $0.status == .succeeded })
+        await coordinatorA.disableGlobalSwitch()
+
+        // Part B: 瞬时 500 指数退避（1s, 2s, 4s），第 4 次成功后重置连续失败计数
+        let sleepRecorder = SleepRecorder()
+        let attemptCounter = AttemptCounter()
+        let apiB = ConfigurableGitHubAPIClient()
+        apiB.registrationTokenOverride = { _, _ in
+            let attempt = attemptCounter.increment()
+            if attempt <= 3 {
+                return .failure(GitHubAPIError.httpError(statusCode: 500, message: "Internal Server Error"))
+            }
+            return .success(RunnerTokenResponse(token: "RECOVERED_TOKEN"))
+        }
+
+        let flakyRepo = makeRepo(id: 503, name: "flaky-repo")
+        let coordinatorB = RunnerCoordinator(
+            apiClient: apiB,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(autoCleanupAfterJob: true),
+            architecture: .arm64,
+            maxCyclesPerRepo: 4,
+            outputFlushIntervalNanoseconds: 0,
+            maxConsecutiveFailures: 5,
+            sleepNanoseconds: { ns in sleepRecorder.record(ns) },
+            jitterFactor: { 1.0 }
+        )
+
+        try await coordinatorB.enableGlobalSwitch(managedRepositories: [flakyRepo])
+        let deadlineB = Date().addingTimeInterval(3.0)
+        while Date() < deadlineB {
+            let snap = await coordinatorB.snapshot()
+            let flakySucceeded = snap.completedJobs.contains {
+                $0.repositoryFullName == flakyRepo.fullName && $0.status == .succeeded
+            }
+            let flakyReset = snap.repositoryStatuses[flakyRepo.fullName]?.lifecycleState == .active
+                && snap.repositoryStatuses[flakyRepo.fullName]?.consecutiveFailures == 0
+            if flakySucceeded && flakyReset { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let snapB = await coordinatorB.snapshot()
+        XCTAssertEqual(snapB.repositoryStatuses[flakyRepo.fullName]?.lifecycleState, .active)
+        XCTAssertEqual(snapB.repositoryStatuses[flakyRepo.fullName]?.consecutiveFailures, 0)
+        let backoffSleeps = sleepRecorder.recorded.filter { $0 >= 1_000_000_000 }
+        XCTAssertEqual(backoffSleeps, [1_000_000_000, 2_000_000_000, 4_000_000_000])
+        await coordinatorB.disableGlobalSwitch()
+
+        // Part C: 401 鉴权失效暂停全部仓库并设置全局告警
+        let apiC = ConfigurableGitHubAPIClient()
+        apiC.registrationTokenOverride = { _, _ in .failure(GitHubAPIError.unauthorized) }
+        let coordinatorC = RunnerCoordinator(
+            apiClient: apiC,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(),
+            architecture: .arm64,
+            maxCyclesPerRepo: 2,
+            outputFlushIntervalNanoseconds: 0,
+            sleepNanoseconds: { _ in }
+        )
+        try await coordinatorC.enableGlobalSwitch(managedRepositories: [healthyRepo, missingRepo])
+        let deadlineC = Date().addingTimeInterval(3.0)
+        while Date() < deadlineC {
+            let snap = await coordinatorC.snapshot()
+            if snap.globalAlertMessage != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let snapC = await coordinatorC.snapshot()
+        XCTAssertNotNil(snapC.globalAlertMessage)
+        XCTAssertEqual(snapC.repositoryStatuses[healthyRepo.fullName]?.lastFailureKind, .authExpired)
+        XCTAssertEqual(snapC.repositoryStatuses[missingRepo.fullName]?.lastFailureKind, .authExpired)
+        await coordinatorC.disableGlobalSwitch()
+    }
+
+    func testNetworkOfflinePausesPollingAndDiskPreflightBlocksSandboxCreation() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerNetDiskTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+        let repo = makeRepo(id: 601, name: "net-repo")
+
+        // 1. 断网暂停 -> 恢复后继续执行
+        let monitor = MockNetworkPathMonitor(initiallySatisfied: false)
+        let apiNet = ConfigurableGitHubAPIClient()
+        let coordinatorNet = RunnerCoordinator(
+            apiClient: apiNet,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(autoCleanupAfterJob: true),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0,
+            sleepNanoseconds: { _ in },
+            networkMonitor: monitor
+        )
+
+        try await coordinatorNet.enableGlobalSwitch(managedRepositories: [repo])
+        let offlineDeadline = Date().addingTimeInterval(2.0)
+        while Date() < offlineDeadline {
+            if await coordinatorNet.snapshot().isNetworkOffline { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let offlineSnap = await coordinatorNet.snapshot()
+        XCTAssertTrue(offlineSnap.isNetworkOffline)
+        XCTAssertEqual(apiNet.registrationTokenCalls, 0)
+
+        monitor.setSatisfied(true)
+        let onlineDeadline = Date().addingTimeInterval(3.0)
+        while Date() < onlineDeadline {
+            let snap = await coordinatorNet.snapshot()
+            if !snap.isNetworkOffline && snap.completedJobs.contains(where: { $0.status == .succeeded }) { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let onlineSnap = await coordinatorNet.snapshot()
+        XCTAssertFalse(onlineSnap.isNetworkOffline)
+        XCTAssertGreaterThanOrEqual(apiNet.registrationTokenCalls, 1)
+        await coordinatorNet.disableGlobalSwitch()
+
+        // 2. 磁盘空间低于阈值时预检阻止创建沙箱并暂停仓库
+        let apiDisk = ConfigurableGitHubAPIClient()
+        let coordinatorDisk = RunnerCoordinator(
+            apiClient: apiDisk,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 100 * 1_048_576 }),
+            settings: AppSettings(minFreeDiskSpaceGB: 5.0),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0
+        )
+
+        try await coordinatorDisk.enableGlobalSwitch(managedRepositories: [repo])
+        let diskDeadline = Date().addingTimeInterval(3.0)
+        while Date() < diskDeadline {
+            if await coordinatorDisk.snapshot().repositoryStatuses[repo.fullName]?.lastFailureKind == .diskSpaceLow { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let diskSnap = await coordinatorDisk.snapshot()
+        XCTAssertEqual(diskSnap.repositoryStatuses[repo.fullName]?.lifecycleState, .paused)
+        XCTAssertEqual(diskSnap.repositoryStatuses[repo.fullName]?.lastFailureKind, .diskSpaceLow)
+        XCTAssertEqual(apiDisk.registrationTokenCalls, 0, "Should abort before requesting registration token when disk is low")
+        await coordinatorDisk.disableGlobalSwitch()
+    }
+
+    func testConcurrencySlotPoolCapsSimultaneousRunnersAndDrainModeWaitsForRunningJob() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerConcurrencyDrainTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+
+        // 1. 并发槽位限制：4 个仓库，上限为 2
+        let concurrencyRunner = ConcurrencyTrackingProcessRunner(holdNanoseconds: 80_000_000)
+        let repos4 = (1...4).map { makeRepo(id: 700 + $0, name: "slot-\($0)") }
+        let coordinatorCap = RunnerCoordinator(
+            apiClient: ConfigurableGitHubAPIClient(),
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: concurrencyRunner,
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(autoCleanupAfterJob: true, maxConcurrentRunners: 2),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0,
+            sleepNanoseconds: { _ in }
+        )
+
+        try await coordinatorCap.enableGlobalSwitch(managedRepositories: repos4)
+        let capDeadline = Date().addingTimeInterval(5.0)
+        while Date() < capDeadline {
+            if await coordinatorCap.snapshot().completedJobs.count >= 4 { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let capSnap = await coordinatorCap.snapshot()
+        XCTAssertEqual(capSnap.completedJobs.count, 4)
+        XCTAssertLessThanOrEqual(concurrencyRunner.maxObservedConcurrency, 2)
+        await coordinatorCap.disableGlobalSwitch()
+
+        // 2. 优雅排空模式：立即停止空闲监听会话，等待 .runningJob 会话自然完成
+        let idleHandle = ControllableRunningHandle()
+        let busyHandle = ControllableRunningHandle()
+        let drainAPI = ConfigurableGitHubAPIClient()
+        let drainRunner = ControllableProcessRunner { _, _, onOutput in
+            if idleHandle.claimIfUnassigned() {
+                onOutput("Listening for Jobs")
+                return idleHandle
+            }
+            _ = busyHandle.claimIfUnassigned()
+            onOutput("Listening for Jobs")
+            onOutput("Running job: macos-dmg-build")
+            return busyHandle
+        }
+
+        let idleRepo = makeRepo(id: 801, name: "idle-repo")
+        let busyRepo = makeRepo(id: 802, name: "busy-repo")
+        let coordinatorDrain = RunnerCoordinator(
+            apiClient: drainAPI,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: drainRunner,
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(autoCleanupAfterJob: true, maxConcurrentRunners: 2),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0
+        )
+
+        try await coordinatorDrain.enableGlobalSwitch(managedRepositories: [idleRepo, busyRepo])
+        let readyDeadline = Date().addingTimeInterval(3.0)
+        while Date() < readyDeadline {
+            let snap = await coordinatorDrain.snapshot()
+            let hasListening = snap.activeSessions.contains { $0.state == .listening }
+            let hasRunning = snap.activeSessions.contains { $0.state == .runningJob }
+            if hasListening && hasRunning { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let drainTask = Task { await coordinatorDrain.drainAndStop() }
+        let drainStartDeadline = Date().addingTimeInterval(2.0)
+        while Date() < drainStartDeadline {
+            if idleHandle.wasTerminated { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(idleHandle.wasTerminated, "Idle listening session must be terminated immediately during drain")
+        XCTAssertFalse(busyHandle.wasTerminated, "In-flight runningJob session must not be terminated during drain")
+
+        // 让在途作业自然完成
+        busyHandle.finish(exitCode: 0)
+        await drainTask.value
+
+        let afterDrain = await coordinatorDrain.snapshot()
+        XCTAssertFalse(afterDrain.isDraining)
+        XCTAssertFalse(afterDrain.isGlobalSwitchEnabled)
+        XCTAssertEqual(drainAPI.variableValue(for: idleRepo.fullName), "false")
+        XCTAssertEqual(drainAPI.variableValue(for: busyRepo.fullName), "false")
+    }
+
+    func testStartupReconciliationAndPersistentLogsAndHistory() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerReconcileLogTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+        let storageManager = StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB })
+        let repo = makeRepo(id: 901, name: "reconcile-repo")
+
+        // 1. 预置上次异常退出的清单与孤儿沙箱
+        let orphanSandbox = paths.sandboxesURL.appendingPathComponent("run-orphan-1", isDirectory: true)
+        try FileManager.default.createDirectory(at: orphanSandbox, withIntermediateDirectories: true)
+        try Data("orphan".utf8).write(to: orphanSandbox.appendingPathComponent("leftover.txt"))
+
+        storageManager.saveRunManifest(
+            RunnerRunManifest(
+                enabledRepositories: [repo.fullName],
+                activeEntries: [
+                    RunnerRunManifestEntry(
+                        runID: "run-orphan-1",
+                        repositoryFullName: repo.fullName,
+                        runnerName: "mac-local-reconcile-orphan",
+                        processGroupID: nil
+                    )
+                ]
+            )
+        )
+
+        let api = ConfigurableGitHubAPIClient()
+        api.setRunners([SelfHostedRunner(id: 555, name: "mac-local-reconcile-orphan", os: "macos", status: "offline", busy: false, labels: [])])
+
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: storageManager,
+            settings: AppSettings(autoCleanupAfterJob: true),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0
+        )
+
+        await coordinator.reconcileOnStartup(managedRepositories: [repo])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanSandbox.path))
+        XCTAssertEqual(api.deletedRunnerIDs, [555])
+        XCTAssertEqual(api.variableValue(for: repo.fullName), "false")
+        XCTAssertNil(storageManager.loadRunManifest())
+
+        // 2. 运行 1 个周期，验证按 runID 落盘日志导出与作业历史持久化重载
+        try await coordinator.enableGlobalSwitch(managedRepositories: [repo])
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if !((await coordinator.snapshot()).completedJobs.isEmpty) { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let afterRunSnap = await coordinator.snapshot()
+        let completed = try XCTUnwrap(afterRunSnap.completedJobs.first)
+        XCTAssertEqual(completed.status, .succeeded)
+        XCTAssertEqual(completed.jobName, "build-mac")
+
+        let exported = try await coordinator.exportLogs(forRunID: completed.runID)
+        XCTAssertTrue(exported.contains("Running job: build-mac"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storageManager.logFileURL(for: completed.runID).path))
+
+        // 等待后台历史落盘后，新建 Coordinator 验证重载
+        let historyDeadline = Date().addingTimeInterval(2.0)
+        while Date() < historyDeadline {
+            if !storageManager.loadCompletedJobs().isEmpty { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let reloadedCoordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: storageManager
+        )
+        let reloadedSnap = await reloadedCoordinator.snapshot()
+        XCTAssertEqual(reloadedSnap.completedJobs.first?.runID, completed.runID)
+
+        await coordinator.disableGlobalSwitch()
+    }
+
+    private func makeFakeBinaryDir(under paths: AppStoragePaths) throws -> URL {
+        let fm = FileManager.default
+        let dir = paths.binariesURL.appendingPathComponent("actions-runner-2.321.0-arm64", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: dir.appendingPathComponent("config.sh"))
+        try Data("#!/bin/sh\n".utf8).write(to: dir.appendingPathComponent("run.sh"))
+        return dir
+    }
+
+    private func makeRepo(id: Int, name: String) -> Repository {
+        Repository(
+            id: id,
+            name: name,
+            fullName: "acme/\(name)",
+            owner: RepositoryOwner(login: "acme"),
+            isPrivate: false,
+            defaultBranch: "main",
+            htmlURL: URL(string: "https://github.com/acme/\(name)")!
+        )
+    }
+}
+
+private final class ConfigurableGitHubAPIClient: ForwardingGitHubAPIClient, @unchecked Sendable {
+    let baseClient = FakeGitHubAPIClient()
+    private let lock = NSLock()
+    private var _variables: [String: String] = [:]
+    private var _runners: [SelfHostedRunner] = []
+    private var _deletedRunnerIDs: [Int] = []
+    private var _registrationTokenCalls = 0
+
+    var upsertVariableOverride: (@Sendable (String, String, String, String) throws -> Void)?
+    var registrationTokenOverride: (@Sendable (String, String) -> Result<RunnerTokenResponse, Error>)?
+
+    var deletedRunnerIDs: [Int] { lock.withLock { _deletedRunnerIDs } }
+    var registrationTokenCalls: Int { lock.withLock { _registrationTokenCalls } }
+
+    func setRunners(_ runners: [SelfHostedRunner]) {
+        lock.withLock { _runners = runners }
+    }
+
+    func variableValue(for fullName: String, name: String = AppSettings.actionsVariableName) -> String? {
+        lock.withLock { _variables["\(fullName):\(name)"] }
+    }
+
+    func upsertActionsVariable(owner: String, repo: String, name: String, value: String) async throws {
+        if let override = upsertVariableOverride {
+            try override(owner, repo, name, value)
+        }
+        lock.withLock { _variables["\(owner)/\(repo):\(name)"] = value }
+    }
+
+    func createRegistrationToken(owner: String, repo: String) async throws -> RunnerTokenResponse {
+        let count = lock.withLock { () -> Int in
+            _registrationTokenCalls += 1
+            return _registrationTokenCalls
+        }
+        if let override = registrationTokenOverride {
+            return try override(owner, repo).get()
+        }
+        return RunnerTokenResponse(token: "REG_TOKEN_\(count)")
+    }
+
+    func listSelfHostedRunners(owner: String, repo: String) async throws -> [SelfHostedRunner] {
+        lock.withLock { _runners }
+    }
+
+    func deleteSelfHostedRunner(owner: String, repo: String, runnerID: Int) async throws {
+        lock.withLock { _deletedRunnerIDs.append(runnerID) }
+    }
+}
+
+private struct TokenCapturedCall: Sendable {
+    let arguments: [String]
+    let environment: [String: String]?
+    let standardInput: Data?
+}
+
+private final class TokenCapturingProcessRunner: ProcessRunner, @unchecked Sendable {
+    private let lock = NSLock()
+    private let failWithStderr: String?
+    private var _invocations: [TokenCapturedCall] = []
+
+    var invocations: [TokenCapturedCall] { lock.withLock { _invocations } }
+
+    init(failWithStderr: String? = nil) {
+        self.failWithStderr = failWithStderr
+    }
+
+    func run(
+        executablePath: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String]?
+    ) async throws -> ProcessExecutionResult {
+        try await run(
+            executablePath: executablePath,
+            arguments: arguments,
+            workingDirectory: workingDirectory,
+            environment: environment,
+            standardInput: nil
+        )
+    }
+
+    func run(
+        executablePath: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String]?,
+        standardInput: Data?
+    ) async throws -> ProcessExecutionResult {
+        lock.withLock {
+            _invocations.append(TokenCapturedCall(arguments: arguments, environment: environment, standardInput: standardInput))
+        }
+        if let failWithStderr {
+            return ProcessExecutionResult(exitCode: 1, stdout: "", stderr: failWithStderr)
+        }
+        return ProcessExecutionResult(exitCode: 0, stdout: "ok", stderr: "")
+    }
+
+    func spawn(
+        executablePath: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String]?,
+        onOutput: @escaping @Sendable (String) -> Void
+    ) throws -> any RunningProcessHandle {
+        MockRunningHandle()
+    }
+}
+
+private final class ControllableRunningHandle: RunningProcessHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _assigned = false
+    private var _terminated = false
+    private var _exitCode: Int32?
+    private var waiters: [CheckedContinuation<Int32, Never>] = []
+
+    func claimIfUnassigned() -> Bool {
+        lock.withLock {
+            guard !_assigned else { return false }
+            _assigned = true
+            return true
+        }
+    }
+
+    var wasTerminated: Bool { lock.withLock { _terminated } }
+
+    func terminate() {
+        lock.withLock { _terminated = true }
+        finish(exitCode: 15)
+    }
+
+    func finish(exitCode: Int32) {
+        let pending: [CheckedContinuation<Int32, Never>] = lock.withLock {
+            guard _exitCode == nil else { return [] }
+            _exitCode = exitCode
+            let copy = waiters
+            waiters.removeAll()
+            return copy
+        }
+        for waiter in pending {
+            waiter.resume(returning: exitCode)
+        }
+    }
+
+    func waitUntilExit() async -> Int32 {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if let code = _exitCode {
+                lock.unlock()
+                continuation.resume(returning: code)
+                return
+            }
+            waiters.append(continuation)
+            lock.unlock()
+        }
+    }
+}
+
+private final class ControllableProcessRunner: ProcessRunner, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _removeInvocations = 0
+    private let handleFactory: @Sendable (String, URL?, @escaping @Sendable (String) -> Void) -> any RunningProcessHandle
+
+    var removeInvocations: Int { lock.withLock { _removeInvocations } }
+
+    init(handleFactory: @escaping @Sendable (String, URL?, @escaping @Sendable (String) -> Void) -> any RunningProcessHandle) {
+        self.handleFactory = handleFactory
+    }
+
+    func run(
+        executablePath: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String]?
+    ) async throws -> ProcessExecutionResult {
+        if arguments.contains("remove") {
+            lock.withLock { _removeInvocations += 1 }
+        }
+        return ProcessExecutionResult(exitCode: 0, stdout: "ok", stderr: "")
+    }
+
+    func spawn(
+        executablePath: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String]?,
+        onOutput: @escaping @Sendable (String) -> Void
+    ) throws -> any RunningProcessHandle {
+        handleFactory(executablePath, workingDirectory, onOutput)
+    }
+}
+
+private final class ConcurrencyTrackingProcessRunner: ProcessRunner, @unchecked Sendable {
+    private let lock = NSLock()
+    private let holdNanoseconds: UInt64
+    private var current = 0
+    private var _maxObserved = 0
+
+    var maxObservedConcurrency: Int { lock.withLock { _maxObserved } }
+
+    init(holdNanoseconds: UInt64) {
+        self.holdNanoseconds = holdNanoseconds
+    }
+
+    func run(
+        executablePath: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String]?
+    ) async throws -> ProcessExecutionResult {
+        ProcessExecutionResult(exitCode: 0, stdout: "ok", stderr: "")
+    }
+
+    func spawn(
+        executablePath: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String]?,
+        onOutput: @escaping @Sendable (String) -> Void
+    ) throws -> any RunningProcessHandle {
+        lock.withLock {
+            current += 1
+            if current > _maxObserved { _maxObserved = current }
+        }
+        onOutput("Listening for Jobs")
+        let hold = holdNanoseconds
+        return DelayedReleaseHandle(holdNanoseconds: hold) { [weak self] in
+            self?.lock.withLock { self?.current -= 1 }
+        }
+    }
+}
+
+private final class DelayedReleaseHandle: RunningProcessHandle, @unchecked Sendable {
+    private let holdNanoseconds: UInt64
+    private let onExit: @Sendable () -> Void
+
+    init(holdNanoseconds: UInt64, onExit: @escaping @Sendable () -> Void) {
+        self.holdNanoseconds = holdNanoseconds
+        self.onExit = onExit
+    }
+
+    func terminate() {}
+
+    func waitUntilExit() async -> Int32 {
+        try? await Task.sleep(nanoseconds: holdNanoseconds)
+        onExit()
+        return 0
+    }
+}
+
+private final class MockNetworkPathMonitor: NetworkPathMonitoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isSatisfied: Bool
+    private var waiters: [CheckedContinuation<Void, Error>] = []
+
+    init(initiallySatisfied: Bool) {
+        self._isSatisfied = initiallySatisfied
+    }
+
+    var isSatisfied: Bool { lock.withLock { _isSatisfied } }
+
+    func setSatisfied(_ satisfied: Bool) {
+        let pending: [CheckedContinuation<Void, Error>] = lock.withLock {
+            _isSatisfied = satisfied
+            guard satisfied else { return [] }
+            let copy = waiters
+            waiters.removeAll()
+            return copy
+        }
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+
+    func waitUntilSatisfied() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            if _isSatisfied {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            waiters.append(continuation)
+            lock.unlock()
+        }
+    }
+}
+
+private final class SleepRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _recorded: [UInt64] = []
+
+    var recorded: [UInt64] { lock.withLock { _recorded } }
+
+    func record(_ ns: UInt64) {
+        lock.withLock { _recorded.append(ns) }
+    }
+}
+
+private final class AttemptCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() -> Int {
+        lock.withLock {
+            count += 1
+            return count
+        }
     }
 }
 
