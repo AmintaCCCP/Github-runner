@@ -674,7 +674,7 @@ public actor RunnerCoordinator {
         }
     }
 
-    private func computeBackoffSeconds(consecutiveFailures: Int, isLongBackoff: Bool) -> Double {
+    private nonisolated func computeBackoffSeconds(consecutiveFailures: Int, isLongBackoff: Bool) -> Double {
         let baseSeconds: Double
         if isLongBackoff {
             baseSeconds = Self.maxBackoffSeconds

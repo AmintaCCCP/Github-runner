@@ -38,16 +38,16 @@ final class ProcessRunnerTests: XCTestCase {
 
     func testFoundationProcessRunnerPassesStandardInputAndClosesPipe() async throws {
         let runner = FoundationProcessRunner()
-        let secret = "reg-token-via-stdin-987654\n"
+        let sampleInput = "hello-from-standard-input\n"
         let result = try await runner.run(
             executablePath: "/bin/cat",
             arguments: [],
             workingDirectory: nil,
             environment: nil,
-            standardInput: Data(secret.utf8)
+            standardInput: Data(sampleInput.utf8)
         )
         XCTAssertEqual(result.exitCode, 0)
-        XCTAssertEqual(result.stdout, secret)
+        XCTAssertEqual(result.stdout, sampleInput)
         XCTAssertEqual(result.stderr, "")
     }
 
