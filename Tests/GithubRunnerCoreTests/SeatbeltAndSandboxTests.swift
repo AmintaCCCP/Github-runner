@@ -663,6 +663,118 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         }
     }
 
+    func testSeatbeltProfileIsolatesAppStorageRootPreferencesAndHostDevConfigs() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerSeatbeltControlPlaneTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let hostHome = tempBase.appendingPathComponent("host-home", isDirectory: true)
+        let appRoot = tempBase.appendingPathComponent("GithubRunner", isDirectory: true)
+        let binariesBase = appRoot.appendingPathComponent("Binaries", isDirectory: true)
+        let runnerDir = binariesBase.appendingPathComponent("actions-runner-2.321.0-arm64", isDirectory: true)
+        let sandboxesBase = appRoot.appendingPathComponent("Sandboxes", isDirectory: true)
+        try FileManager.default.createDirectory(at: hostHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: runnerDir, withIntermediateDirectories: true)
+
+        let layout = try SandboxEnvironmentBuilder().createSandbox(under: sandboxesBase, runID: "run-isolated-cp")
+        let builder = SeatbeltProfileBuilder()
+
+        // 1. 验证未显式传入 appStorageRoot 时，若父目录名为 Sandboxes 会自动推导上一级目录
+        let autoDerivedProfile = builder.buildProfile(
+            for: SeatbeltProfileConfiguration(
+                sandboxRoot: layout.rootURL,
+                runnerBinaryDirectory: runnerDir,
+                hostHomeDirectory: hostHome,
+                allowNetwork: true
+            )
+        )
+
+        // 2. 验证显式传入 appStorageRoot 的行为一致
+        let explicitProfile = builder.buildProfile(
+            for: SeatbeltProfileConfiguration(
+                sandboxRoot: layout.rootURL,
+                runnerBinaryDirectory: runnerDir,
+                hostHomeDirectory: hostHome,
+                allowNetwork: true,
+                appStorageRoot: appRoot
+            )
+        )
+        XCTAssertEqual(autoDerivedProfile, explicitProfile)
+
+        let denyReadStart = try XCTUnwrap(explicitProfile.range(of: "(deny file-read*"))
+        let allowReadStart = try XCTUnwrap(explicitProfile.range(of: "(allow file-read*"))
+        let denyWriteStart = try XCTUnwrap(explicitProfile.range(of: "(deny file-write*"))
+        let allowWriteStart = try XCTUnwrap(explicitProfile.range(of: "(allow file-write*"))
+
+        XCTAssertLessThan(denyReadStart.lowerBound, allowReadStart.lowerBound)
+        XCTAssertLessThan(allowReadStart.lowerBound, denyWriteStart.lowerBound)
+        XCTAssertLessThan(denyWriteStart.lowerBound, allowWriteStart.lowerBound)
+
+        let denyReadBlock = String(explicitProfile[denyReadStart.lowerBound..<allowReadStart.lowerBound])
+        let allowReadBlock = String(explicitProfile[allowReadStart.lowerBound..<denyWriteStart.lowerBound])
+        let denyWriteBlock = String(explicitProfile[denyWriteStart.lowerBound..<allowWriteStart.lowerBound])
+        let allowWriteEnd = try XCTUnwrap(explicitProfile[allowWriteStart.upperBound...].range(of: "\n)\n"))
+        let allowWriteBlock = String(explicitProfile[allowWriteStart.lowerBound..<allowWriteEnd.upperBound])
+
+        let appRootPath = appRoot.standardizedFileURL.path
+        let hostHomePath = hostHome.standardizedFileURL.path
+        let sandboxRootPath = layout.rootURL.standardizedFileURL.path
+        let runnerDirPath = runnerDir.standardizedFileURL.path
+
+        // 应用控制面根目录必须同时被拒绝读与写（隔离 run-manifest.json、completed-jobs.json、Logs/ 与同级 Sandboxes/*）
+        XCTAssertTrue(denyReadBlock.contains("(subpath \"\(appRootPath)\")"))
+        XCTAssertTrue(denyWriteBlock.contains("(subpath \"\(appRootPath)\")"))
+
+        // 利用最后匹配生效语义：仅放行当前 sandboxRoot 的读写，以及 runnerBinaryDirectory 的只读
+        XCTAssertTrue(allowReadBlock.contains("(subpath \"\(sandboxRootPath)\")"))
+        XCTAssertTrue(allowReadBlock.contains("(subpath \"\(runnerDirPath)\")"))
+        XCTAssertTrue(allowWriteBlock.contains("(subpath \"\(sandboxRootPath)\")"))
+        XCTAssertFalse(allowWriteBlock.contains("(subpath \"\(appRootPath)\")"))
+        XCTAssertFalse(allowWriteBlock.contains("(subpath \"\(runnerDirPath)\")"))
+
+        // 偏好设置目录拒绝写入但保留系统只读，本应用自身 plist 同时拒绝读写
+        XCTAssertTrue(denyWriteBlock.contains("(subpath \"\(hostHomePath)/Library/Preferences\")"))
+        XCTAssertFalse(denyReadBlock.contains("(subpath \"\(hostHomePath)/Library/Preferences\")"))
+        XCTAssertTrue(denyReadBlock.contains("(literal \"\(hostHomePath)/Library/Preferences/com.amintacccp.github-runner.plist\")"))
+        XCTAssertTrue(denyWriteBlock.contains("(literal \"\(hostHomePath)/Library/Preferences/com.amintacccp.github-runner.plist\")"))
+
+        // 宿主机 .gitconfig 拒绝写入；新增敏感配置目录与凭证文件同时拒绝读写
+        XCTAssertTrue(denyWriteBlock.contains("(literal \"\(hostHomePath)/.gitconfig\")"))
+        for credDir in [".config/git", ".config/gcloud", ".azure"] {
+            XCTAssertTrue(denyReadBlock.contains("(subpath \"\(hostHomePath)/\(credDir)\")"), "缺少读取拒绝规则: \(credDir)")
+            XCTAssertTrue(denyWriteBlock.contains("(subpath \"\(hostHomePath)/\(credDir)\")"), "缺少写入拒绝规则: \(credDir)")
+        }
+        for credFile in [
+            ".cargo/credentials.toml",
+            ".gem/credentials",
+            ".m2/settings.xml",
+            ".gradle/gradle.properties"
+        ] {
+            XCTAssertTrue(denyReadBlock.contains("(literal \"\(hostHomePath)/\(credFile)\")"), "缺少读取拒绝规则: \(credFile)")
+            XCTAssertTrue(denyWriteBlock.contains("(literal \"\(hostHomePath)/\(credFile)\")"), "缺少写入拒绝规则: \(credFile)")
+        }
+    }
+
+    func testSandboxEnvironmentBuilderRejectsInvalidRunIDs() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerInvalidRunIDTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let sandboxesBase = tempBase.appendingPathComponent("Sandboxes", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandboxesBase, withIntermediateDirectories: true)
+        let builder = SandboxEnvironmentBuilder()
+
+        for badID in ["", ".", "..", "../escape", "nested/run", "win\\run", ".hidden", "bad\0id"] {
+            XCTAssertThrowsError(try builder.createSandbox(under: sandboxesBase, runID: badID)) { error in
+                guard case StorageSecurityError.invalidRunID = error else {
+                    XCTFail("期望抛出 invalidRunID，实际得到: \(error)")
+                    return
+                }
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempBase.appendingPathComponent("escape").path))
+    }
+
     func testSandboxEnvironmentBuilderStripsSensitiveHostVariablesWithAllowlist() throws {
         let tempBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("GithubRunnerEnvAllowlistTests-\(UUID().uuidString)", isDirectory: true)

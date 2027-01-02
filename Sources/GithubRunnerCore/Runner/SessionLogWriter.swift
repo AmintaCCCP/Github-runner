@@ -13,8 +13,13 @@ public final class SessionLogWriter: @unchecked Sendable {
         self.isoFormatter = formatter
     }
 
-    public func logFileURL(for runID: String) -> URL {
-        logsDirectoryURL.appendingPathComponent("\(runID).log", isDirectory: false)
+    public func logFileURL(for runID: String) throws -> URL {
+        try StorageManager.resolvedPath(
+            forRunID: runID,
+            under: logsDirectoryURL,
+            isDirectory: false,
+            pathExtension: "log"
+        )
     }
 
     public func append(
@@ -24,7 +29,7 @@ public final class SessionLogWriter: @unchecked Sendable {
         source: String,
         message: String
     ) {
-        let fileURL = logFileURL(for: runID)
+        guard let fileURL = try? logFileURL(for: runID) else { return }
         let dirURL = logsDirectoryURL
         let ts = isoFormatter.string(from: timestamp)
         let line = "[\(ts)] [\(level.rawValue.uppercased())] [\(source)] \(message)\n"

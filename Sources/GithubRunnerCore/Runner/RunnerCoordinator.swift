@@ -87,6 +87,8 @@ public actor RunnerCoordinator {
     private let networkMonitor: (any NetworkPathMonitoring)?
     private let slotPool: ConcurrencySlotPool
     private let sessionLogWriter: SessionLogWriter
+    private let processGroupOwnershipVerifier: @Sendable (Int32, RunnerRunManifestEntry) -> Bool
+    private let processGroupSignalSender: @Sendable (Int32, Int32) -> Int32
 
     private var settings: AppSettings
     private var isGlobalSwitchEnabled = false
@@ -128,7 +130,9 @@ public actor RunnerCoordinator {
         maxCompletedJobs: Int = 50,
         sleepNanoseconds: (@Sendable (UInt64) async throws -> Void)? = nil,
         jitterFactor: (@Sendable () -> Double)? = nil,
-        networkMonitor: (any NetworkPathMonitoring)? = nil
+        networkMonitor: (any NetworkPathMonitoring)? = nil,
+        processGroupOwnershipVerifier: (@Sendable (Int32, RunnerRunManifestEntry) -> Bool)? = nil,
+        processGroupSignalSender: (@Sendable (Int32, Int32) -> Int32)? = nil
     ) {
         self.apiClient = apiClient
         self.binaryManager = binaryManager
@@ -154,6 +158,21 @@ public actor RunnerCoordinator {
         self.networkMonitor = networkMonitor
         self.slotPool = ConcurrencySlotPool(limit: settings.maxConcurrentRunners)
         self.sessionLogWriter = SessionLogWriter(logsDirectoryURL: storageManager.paths.logsURL)
+        let storagePaths = storageManager.paths
+        self.processGroupOwnershipVerifier = processGroupOwnershipVerifier ?? { pgid, entry in
+            Self.defaultVerifyRunnerProcessGroupOwnership(
+                pgid: pgid,
+                entry: entry,
+                storagePaths: storagePaths
+            )
+        }
+        self.processGroupSignalSender = processGroupSignalSender ?? { pgid, signal in
+            #if canImport(Darwin) || canImport(Glibc)
+            return kill(-pgid, signal)
+            #else
+            return -1
+            #endif
+        }
         self.completedJobs = Array(storageManager.loadCompletedJobs().prefix(max(1, maxCompletedJobs)))
     }
 
@@ -463,22 +482,57 @@ public actor RunnerCoordinator {
 
     /// 启动幂等对账：清理上次异常退出遗留的孤儿进程组、残留沙箱、离线自托管 Runner 及卡死的云端开关。
     public func reconcileOnStartup(managedRepositories repos: [Repository]) async {
-        guard let manifest = storageManager.loadRunManifest() else { return }
+        guard let loaded = storageManager.loadRunManifestWithDroppedCount() else { return }
+        let manifest = loaded.manifest
+        for droppedRunID in loaded.droppedInvalidRunIDs {
+            appendLog(
+                .warning,
+                source: "Coordinator",
+                message: "启动对账已丢弃含非法 runID 的清单条目（拒绝清理与进程终止）：\(droppedRunID)"
+            )
+        }
+
         appendLog(.info, source: "Coordinator", message: "Reconciling previous run manifest (\(manifest.activeEntries.count) session(s), \(manifest.enabledRepositories.count) repo(s))...")
 
         let currentActiveIDs = Set(activeSessions.keys)
 
         // 1. 清理残留进程组与孤儿沙箱
         for entry in manifest.activeEntries where !currentActiveIDs.contains(entry.runID) {
+            guard StorageManager.isValidRunID(entry.runID) else {
+                appendLog(
+                    .warning,
+                    source: "Coordinator",
+                    message: "启动对账跳过非法 runID 条目：\(entry.runID)"
+                )
+                continue
+            }
+
             #if canImport(Darwin) || canImport(Glibc)
             if let pgid = entry.processGroupID, pgid > 0, pgid != getpgrp() {
-                // 仅当目标进程组存活时发送 SIGTERM
-                if kill(-pgid, 0) == 0 {
-                    _ = kill(-pgid, SIGTERM)
+                if processGroupOwnershipVerifier(pgid, entry) {
+                    // 仅当目标进程组存活且已核实归属于本应用 actions/runner 进程时发送 SIGTERM
+                    if processGroupSignalSender(pgid, 0) == 0 {
+                        _ = processGroupSignalSender(pgid, SIGTERM)
+                    }
+                } else {
+                    appendLog(
+                        .warning,
+                        source: "Coordinator",
+                        message: "启动对账拒绝向进程组 \(pgid)（runID: \(entry.runID)）发送 SIGTERM：未通过当前用户与 actions/runner 进程归属校验。"
+                    )
                 }
             }
             #endif
-            try? await storageManager.removeSandboxAsync(runID: entry.runID)
+
+            do {
+                try await storageManager.removeSandboxAsync(runID: entry.runID)
+            } catch {
+                appendLog(
+                    .warning,
+                    source: "Coordinator",
+                    message: "启动对账清理孤儿沙箱 \(entry.runID) 被拒绝或失败：\(error.localizedDescription)"
+                )
+            }
 
             let parts = entry.repositoryFullName.split(separator: "/")
             if parts.count == 2 {
@@ -508,6 +562,190 @@ public actor RunnerCoordinator {
         appendLog(.info, source: "Coordinator", message: "Startup reconciliation completed.")
     }
 
+    /// 校验目标进程组是否归属当前用户且包含本应用对应沙箱的 `actions/runner` 进程（防止清单篡改或 PID 复用误杀宿主机进程）。
+    public nonisolated static func defaultVerifyRunnerProcessGroupOwnership(
+        pgid: Int32,
+        entry: RunnerRunManifestEntry,
+        storagePaths: AppStoragePaths
+    ) -> Bool {
+        guard pgid > 0,
+              StorageManager.isValidRunID(entry.runID),
+              let expectedSandboxURL = try? StorageManager.resolvedPath(
+                  forRunID: entry.runID,
+                  under: storagePaths.sandboxesURL,
+                  isDirectory: true
+              ) else {
+            return false
+        }
+
+        #if os(macOS)
+        guard pgid != getpgrp() else { return false }
+        let currentUID = getuid()
+
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PGRP, pgid]
+        var bufferSize = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &bufferSize, nil, 0) == 0,
+              bufferSize > 0 else {
+            return false
+        }
+
+        let procCount = max(1, (bufferSize / MemoryLayout<kinfo_proc>.stride) + 4)
+        var procs = Array(repeating: kinfo_proc(), count: procCount)
+        var actualSize = procCount * MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, UInt32(mib.count), &procs, &actualSize, nil, 0) == 0 else {
+            return false
+        }
+
+        let actualCount = actualSize / MemoryLayout<kinfo_proc>.stride
+        guard actualCount > 0 else { return false }
+
+        var matchedRunnerProcess = false
+        for index in 0..<actualCount {
+            let proc = procs[index]
+            let pid = proc.kp_proc.p_pid
+            guard pid > 0 else { continue }
+
+            // 严禁向包含其他用户进程的进程组发送信号
+            let effectiveUID = proc.kp_eproc.e_ucred.cr_uid
+            let realUID = proc.kp_eproc.e_pcred.p_ruid
+            guard effectiveUID == currentUID || realUID == currentUID else {
+                return false
+            }
+
+            var pathBuffer = [CChar](repeating: 0, count: 4096)
+            let pathLength = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+            let executablePath = pathLength > 0 ? String(cString: pathBuffer) : ""
+            let arguments = readProcessArgumentsMacOS(pid: pid)
+
+            if matchesRunnerProcess(
+                executablePath: executablePath,
+                arguments: arguments,
+                expectedSandboxPath: expectedSandboxURL.path
+            ) {
+                matchedRunnerProcess = true
+            }
+        }
+        return matchedRunnerProcess
+        #else
+        return false
+        #endif
+    }
+
+    /// 核实进程可执行路径或命令行参数是否归属于指定沙箱内的 `actions/runner`（如 `Runner.Listener` / `run.sh`）。
+    public nonisolated static func matchesRunnerProcess(
+        executablePath: String,
+        arguments: [String],
+        expectedSandboxPath: String
+    ) -> Bool {
+        let prefixes = canonicalSandboxPrefixes(for: expectedSandboxPath)
+        guard !prefixes.isEmpty else { return false }
+
+        func isUnderSandbox(_ rawPath: String) -> Bool {
+            guard !rawPath.isEmpty else { return false }
+            let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+            return prefixes.contains { prefix in
+                standardized == prefix || standardized.hasPrefix(prefix + "/")
+            }
+        }
+
+        let runnerMarkers = ["Runner.Listener", "Runner.Worker", "run.sh", "config.sh"]
+        if isUnderSandbox(executablePath) {
+            let lastName = URL(fileURLWithPath: executablePath).lastPathComponent
+            if runnerMarkers.contains(lastName) || executablePath.contains("/runner/") {
+                return true
+            }
+        }
+
+        for arg in arguments where isUnderSandbox(arg) {
+            let lastName = URL(fileURLWithPath: arg).lastPathComponent
+            if runnerMarkers.contains(lastName) || lastName == "profile.sb" || arg.contains("/runner/") {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private nonisolated static func canonicalSandboxPrefixes(for rawPath: String) -> [String] {
+        guard !rawPath.isEmpty else { return [] }
+        var seen: Set<String> = []
+        var prefixes: [String] = []
+
+        func appendWithAliases(_ path: String) {
+            let trimmed = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+            if seen.insert(trimmed).inserted {
+                prefixes.append(trimmed)
+            }
+            for aliasPrefix in ["/var", "/tmp", "/etc"] {
+                if trimmed == aliasPrefix || trimmed.hasPrefix(aliasPrefix + "/") {
+                    let privatePath = "/private" + trimmed
+                    if seen.insert(privatePath).inserted {
+                        prefixes.append(privatePath)
+                    }
+                } else if trimmed == "/private" + aliasPrefix || trimmed.hasPrefix("/private" + aliasPrefix + "/") {
+                    let shortPath = String(trimmed.dropFirst("/private".count))
+                    if seen.insert(shortPath).inserted {
+                        prefixes.append(shortPath)
+                    }
+                }
+            }
+        }
+
+        let url = URL(fileURLWithPath: rawPath, isDirectory: true)
+        appendWithAliases(url.standardizedFileURL.path)
+        appendWithAliases(url.resolvingSymlinksInPath().standardizedFileURL.path)
+        return prefixes
+    }
+
+    #if os(macOS)
+    private nonisolated static func readProcessArgumentsMacOS(pid: pid_t) -> [String] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size else {
+            return []
+        }
+
+        var buffer = [UInt8](repeating: 0, count: size)
+        var actualSize = size
+        guard sysctl(&mib, UInt32(mib.count), &buffer, &actualSize, nil, 0) == 0,
+              actualSize > MemoryLayout<Int32>.size else {
+            return []
+        }
+
+        let argc: Int32 = buffer.withUnsafeBytes { raw in
+            raw.loadUnaligned(as: Int32.self)
+        }
+        guard argc > 0 else { return [] }
+
+        var index = MemoryLayout<Int32>.size
+        // 跳过 exec_path 及其后的连续 NUL 填充字节
+        while index < actualSize && buffer[index] != 0 {
+            index += 1
+        }
+        while index < actualSize && buffer[index] == 0 {
+            index += 1
+        }
+
+        var arguments: [String] = []
+        arguments.reserveCapacity(Int(argc))
+        for _ in 0..<argc {
+            guard index < actualSize else { break }
+            let start = index
+            while index < actualSize && buffer[index] != 0 {
+                index += 1
+            }
+            if index > start, let arg = String(bytes: buffer[start..<index], encoding: .utf8) {
+                arguments.append(arg)
+            }
+            if index < actualSize && buffer[index] == 0 {
+                index += 1
+            }
+        }
+        return arguments
+    }
+    #endif
+
     public func shutdownForAppTermination() async {
         appendLog(.info, source: "Coordinator", message: "App terminating — performing graceful runner shutdown...")
         await disableGlobalSwitch()
@@ -522,7 +760,7 @@ public actor RunnerCoordinator {
     public func exportLogs(forRunID runID: String? = nil) async throws -> String {
         await sessionLogWriter.flush()
         if let runID {
-            let fileURL = storageManager.logFileURL(for: runID)
+            let fileURL = try storageManager.logFileURL(for: runID)
             if FileManager.default.fileExists(atPath: fileURL.path) {
                 return try String(contentsOf: fileURL, encoding: .utf8)
             }
@@ -759,6 +997,7 @@ public actor RunnerCoordinator {
             }
 
             // 4. 在后台工具执行器上创建沙箱、检查 sandbox-exec、写入 Seatbelt 策略并复制 Runner 目录，不阻塞 actor
+            let appStorageRootURL = storageManager.paths.baseURL
             let sandboxesURL = storageManager.paths.sandboxesURL
             let sbBuilder = sandboxBuilder
             let seatBuilder = seatbeltBuilder
@@ -775,7 +1014,8 @@ public actor RunnerCoordinator {
                         runnerBinaryDirectory: binaryDirURL,
                         allowNetwork: true,
                         extraReadPaths: currentSettings.extraReadPaths,
-                        extraWritePaths: currentSettings.extraWritePaths
+                        extraWritePaths: currentSettings.extraWritePaths,
+                        appStorageRoot: appStorageRootURL
                     )
                     try seatBuilder.writeProfile(for: seatbeltConfig, to: layout.seatbeltProfileURL)
                 }
