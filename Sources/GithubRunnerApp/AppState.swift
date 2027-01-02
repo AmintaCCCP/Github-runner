@@ -602,9 +602,7 @@ public final class AppState: ObservableObject {
         case .openLogs:
             navigateToLogs()
         case .openGitHubTokenPage:
-            if let url = URL(string: "https://github.com/settings/tokens/new?scopes=repo,workflow&description=GithubRunner") {
-                NSWorkspace.shared.open(url)
-            }
+            openSafeGitHubURL(URL(string: "https://github.com/settings/tokens/new?scopes=repo,workflow&description=GithubRunner"))
         }
     }
 
@@ -793,8 +791,8 @@ public final class AppState: ObservableObject {
         switch finderAutomationStatus {
         case .granted: automationState = .authorized
         case .denied: automationState = .denied
-        case .notDetermined: automationState = .notDetermined
-        case .finderNotRunning, .unknown: automationState = .unavailable
+        case .notRequested: automationState = .notDetermined
+        case .unavailable, .unknown: automationState = .unavailable
         }
 
         let engine = HostEnvironmentPreflightEngine()

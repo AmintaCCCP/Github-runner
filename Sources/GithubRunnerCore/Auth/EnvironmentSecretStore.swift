@@ -90,9 +90,7 @@ public final class KeychainEnvironmentSecretStore: EnvironmentSecretStore, Senda
 
     public func saveSecret(_ value: String, forKey key: String) throws {
         #if canImport(Security)
-        guard let data = value.data(using: .utf8) else {
-            throw TokenStoreError.encodingFailed
-        }
+        let data = Data(value.utf8)
 
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

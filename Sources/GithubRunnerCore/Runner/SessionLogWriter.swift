@@ -42,7 +42,7 @@ public final class SessionLogWriter: @unchecked Sendable {
             guard let handle = openOrGetHandleOnQueue(for: runID) else { return }
             let ts = isoFormatter.string(from: timestamp)
             let line = "[\(ts)] [\(level.rawValue.uppercased())] [\(source)] \(message)\n"
-            guard let data = line.data(using: .utf8) else { return }
+            let data = Data(line.utf8)
             try? handle.write(contentsOf: data)
         }
     }
@@ -58,7 +58,8 @@ public final class SessionLogWriter: @unchecked Sendable {
                 let ts = isoFormatter.string(from: entry.timestamp)
                 combined += "[\(ts)] [\(entry.level.rawValue.uppercased())] [\(entry.source)] \(entry.message)\n"
             }
-            guard let data = combined.data(using: .utf8), !data.isEmpty else { return }
+            let data = Data(combined.utf8)
+            guard !data.isEmpty else { return }
             try? handle.write(contentsOf: data)
         }
     }

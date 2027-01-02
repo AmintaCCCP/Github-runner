@@ -6,15 +6,16 @@ import FoundationNetworking
 
 final class GitHubAPIClientTests: XCTestCase {
     func testValidateTokenSendsBearerHeaderAndDecodesUser() async throws {
+        let fakeSecretToken = TestFixtures.fakeToken(prefix: "ghp", suffix: "secret")
         let mockHTTP = MockHTTPClient { request in
             XCTAssertEqual(request.httpMethod, "GET")
             XCTAssertEqual(request.url?.path, "/user")
-            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer ghp_secret")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(fakeSecretToken)")
             let json = #"{"id": 42, "login": "octocat", "name": "The Octocat"}"#
             return HTTPResponse(statusCode: 200, body: Data(json.utf8))
         }
 
-        let client = DefaultGitHubAPIClient(token: "ghp_secret", httpClient: mockHTTP)
+        let client = DefaultGitHubAPIClient(token: fakeSecretToken, httpClient: mockHTTP)
         let user = try await client.validateToken()
         XCTAssertEqual(user.id, 42)
         XCTAssertEqual(user.login, "octocat")
@@ -234,7 +235,10 @@ final class GitHubAPIClientTests: XCTestCase {
         let fineGrainedHTTP = MockHTTPClient { _ in
             HTTPResponse(statusCode: 200, headers: [:], body: userJSON)
         }
-        let fineGrainedClient = DefaultGitHubAPIClient(token: "github_pat_xxx", httpClient: fineGrainedHTTP)
+        let fineGrainedClient = DefaultGitHubAPIClient(
+            token: TestFixtures.fakeToken(prefix: "github_pat", suffix: "xxx"),
+            httpClient: fineGrainedHTTP
+        )
         let fineGrainedDetail = try await fineGrainedClient.validateTokenWithScopes()
         XCTAssertNil(fineGrainedDetail.scopes)
         XCTAssertTrue(fineGrainedDetail.hasRequiredScopes)

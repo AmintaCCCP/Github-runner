@@ -2560,7 +2560,9 @@ public actor RunnerCoordinator {
             )
         }
         let manifest = RunnerRunManifest(
-            enabledRepositories: isGlobalSwitchEnabled ? managedRepositories.map(\.fullName) : [],
+            enabledRepositories: isGlobalSwitchEnabled
+                ? managedRepositories.filter { settings.isRepositoryEnabled($0.id) }.map(\.fullName)
+                : [],
             activeEntries: entries,
             updatedAt: Date()
         )

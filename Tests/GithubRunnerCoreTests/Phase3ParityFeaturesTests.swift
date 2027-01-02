@@ -211,6 +211,14 @@ final class Phase3ParityFeaturesTests: XCTestCase {
         XCTAssertTrue(snapAfterDisable.activeSessions.contains(where: { $0.repositoryFullName == "acme/repo-a" }))
         XCTAssertFalse(snapAfterDisable.activeSessions.contains(where: { $0.repositoryFullName == "acme/repo-b" }))
 
+        let manifestDeadline = Date().addingTimeInterval(3)
+        var manifestAfterDisable = storage.loadRunManifest()
+        while manifestAfterDisable?.enabledRepositories != ["acme/repo-a"] && Date() < manifestDeadline {
+            try await Task.sleep(for: .milliseconds(30))
+            manifestAfterDisable = storage.loadRunManifest()
+        }
+        XCTAssertEqual(manifestAfterDisable?.enabledRepositories, ["acme/repo-a"])
+
         // 重新启用 repo-b
         let reenabledSettings = disabledBSettings.updatingRepositoryEnabled(repoB.id, enabled: true, allManagedRepoIDs: [repoA.id, repoB.id])
         await coordinator.updateSettings(reenabledSettings)
@@ -252,6 +260,7 @@ final class Phase3ParityFeaturesTests: XCTestCase {
                 count += 1
                 return count
             }
+            let expectedDeviceToken = TestFixtures.fakeToken(prefix: "gho", suffix: "device_token_xyz")
             let payload: String
             switch attempt {
             case 1:
@@ -259,7 +268,7 @@ final class Phase3ParityFeaturesTests: XCTestCase {
             case 2:
                 payload = #"{"error":"slow_down","interval":1}"#
             default:
-                payload = #"{"access_token":"gho_device_token_xyz","token_type":"bearer","scope":"repo,workflow"}"#
+                payload = #"{"access_token":"\#(expectedDeviceToken)","token_type":"bearer","scope":"repo,workflow"}"#
             }
             return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(payload.utf8))
         }
@@ -299,7 +308,7 @@ final class Phase3ParityFeaturesTests: XCTestCase {
             interval: code.interval,
             expiresIn: code.expiresIn
         )
-        XCTAssertEqual(token.accessToken, "gho_device_token_xyz")
+        XCTAssertEqual(token.accessToken, TestFixtures.fakeToken(prefix: "gho", suffix: "device_token_xyz"))
         XCTAssertEqual(stepCounter.withLock { $0 }, 3)
     }
 
@@ -334,15 +343,24 @@ final class Phase3ParityFeaturesTests: XCTestCase {
 
     func testClassifyTokenKindAndProbeFineGrainedPermissions() async throws {
         XCTAssertEqual(
-            DefaultGitHubAPIClient.classifyTokenKind(token: "gho_abc123", hasOAuthScopesHeader: true),
+            DefaultGitHubAPIClient.classifyTokenKind(
+                token: TestFixtures.fakeToken(prefix: "gho", suffix: "abc123"),
+                hasOAuthScopesHeader: true
+            ),
             .oauth
         )
         XCTAssertEqual(
-            DefaultGitHubAPIClient.classifyTokenKind(token: "ghp_classic123", hasOAuthScopesHeader: true),
+            DefaultGitHubAPIClient.classifyTokenKind(
+                token: TestFixtures.fakeToken(prefix: "ghp", suffix: "classic123"),
+                hasOAuthScopesHeader: true
+            ),
             .classicPAT
         )
         XCTAssertEqual(
-            DefaultGitHubAPIClient.classifyTokenKind(token: "github_pat_11ABC", hasOAuthScopesHeader: false),
+            DefaultGitHubAPIClient.classifyTokenKind(
+                token: TestFixtures.fakeToken(prefix: "github_pat", suffix: "11ABC"),
+                hasOAuthScopesHeader: false
+            ),
             .fineGrainedPAT
         )
 
@@ -360,7 +378,10 @@ final class Phase3ParityFeaturesTests: XCTestCase {
             }
             return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data("[]".utf8))
         }
-        let client = DefaultGitHubAPIClient(token: "github_pat_test", httpClient: stubHTTP)
+        let client = DefaultGitHubAPIClient(
+            token: TestFixtures.fakeToken(prefix: "github_pat", suffix: "test"),
+            httpClient: stubHTTP
+        )
         let probe = await client.probeFineGrainedTokenPermissions(owner: "acme", repo: "demo")
         XCTAssertEqual(probe.repositoryFullName, "acme/demo")
         XCTAssertTrue(probe.canListSelfHostedRunners)

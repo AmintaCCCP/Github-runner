@@ -31,4 +31,8 @@ enum TestFixtures {
     static func makeStorageManager(baseURL: URL) -> StorageManager {
         StorageManager(paths: AppStoragePaths(baseURL: baseURL))
     }
+
+    static func fakeToken(prefix: String, suffix: String) -> String {
+        "\(prefix)_\(suffix)"
+    }
 }

@@ -248,6 +248,8 @@ public struct SeatbeltProfileBuilder: Sendable {
         raw
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
     }
 
     private static let tamperProtectedRelativeFiles: [String] = [

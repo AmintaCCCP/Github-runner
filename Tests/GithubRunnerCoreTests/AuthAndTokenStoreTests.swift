@@ -6,25 +6,29 @@ final class AuthAndTokenStoreTests: XCTestCase {
         let store = InMemoryTokenStore()
         XCTAssertNil(try store.loadToken())
 
-        try store.saveToken("ghp_initial_token")
-        XCTAssertEqual(try store.loadToken(), "ghp_initial_token")
+        let initialToken = TestFixtures.fakeToken(prefix: "ghp", suffix: "initial_token")
+        let updatedToken = TestFixtures.fakeToken(prefix: "ghp", suffix: "updated_token")
 
-        try store.saveToken("ghp_updated_token")
-        XCTAssertEqual(try store.loadToken(), "ghp_updated_token")
+        try store.saveToken(initialToken)
+        XCTAssertEqual(try store.loadToken(), initialToken)
+
+        try store.saveToken(updatedToken)
+        XCTAssertEqual(try store.loadToken(), updatedToken)
 
         try store.deleteToken()
         XCTAssertNil(try store.loadToken())
     }
 
     func testGHCLIAuthProviderDetectsToken() async throws {
+        let cliToken = TestFixtures.fakeToken(prefix: "gho", suffix: "example_cli_token")
         let runner = ClosureProcessRunner(fixedRunResult: ProcessExecutionResult(
             exitCode: 0,
-            stdout: "gho_example_cli_token\n",
+            stdout: "\(cliToken)\n",
             stderr: ""
         ))
         let provider = GHCLIAuthProvider(processRunner: runner, candidatePaths: [])
         let token = try await provider.detectToken()
-        XCTAssertEqual(token, "gho_example_cli_token")
+        XCTAssertEqual(token, cliToken)
     }
 
     func testGHCLIAuthProviderHandlesUnauthenticatedError() async {

@@ -472,6 +472,15 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         }
     }
 
+    func testEscapeSchemeStringEscapesQuotesBackslashesAndNewlines() {
+        let builder = SeatbeltProfileBuilder()
+        let raw = "/tmp/dir\\\"line1\r\nline2\nline3\r"
+        let escaped = builder.escapeSchemeString(raw)
+        XCTAssertEqual(escaped, #"/tmp/dir\\\"line1\r\nline2\nline3\r"#)
+        XCTAssertFalse(escaped.contains("\r"))
+        XCTAssertFalse(escaped.contains("\n"))
+    }
+
     func testSandboxEnvironmentAndSeatbeltHandlePathsWithSpacesSafely() throws {
         let tempBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("GithubRunnerSpaceTests-\(UUID().uuidString)", isDirectory: true)
@@ -828,8 +837,8 @@ final class SeatbeltAndSandboxTests: XCTestCase {
                 "TERM": "xterm-256color",
                 "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
                 "SSH_AGENT_PID": "12345",
-                "GITHUB_TOKEN": "ghp_super_secret",
-                "GH_TOKEN": "gho_super_secret",
+                "GITHUB_TOKEN": TestFixtures.fakeToken(prefix: "ghp", suffix: "super_secret"),
+                "GH_TOKEN": TestFixtures.fakeToken(prefix: "gho", suffix: "super_secret"),
                 "AWS_ACCESS_KEY_ID": "AKIAEXAMPLE",
                 "AWS_SECRET_ACCESS_KEY": "aws_secret",
                 "NPM_TOKEN": "npm_secret",

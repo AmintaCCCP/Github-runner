@@ -124,9 +124,7 @@ public final class KeychainTokenStore: TokenStore, Sendable {
 
     public func saveToken(_ token: String) throws {
         #if canImport(Security)
-        guard let data = token.data(using: .utf8) else {
-            throw TokenStoreError.encodingFailed
-        }
+        let data = Data(token.utf8)
 
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

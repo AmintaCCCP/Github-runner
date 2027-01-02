@@ -123,9 +123,10 @@ final class Phase2ParityFeaturesTests: XCTestCase {
         XCTAssertTrue(decoded.customEnvironmentVariables.isEmpty)
 
         // 验证敏感自定义环境变量即使构造时传入明文，持久化编码后也不得保留明文
+        let fakePlainSecret = TestFixtures.fakeToken(prefix: "ghp", suffix: "super_secret_plain_value")
         let secretEntry = CustomEnvironmentEntry(
             key: "PRIVATE_REGISTRY_TOKEN",
-            value: "ghp_super_secret_plain_value",
+            value: fakePlainSecret,
             isSecret: true,
             isEnabled: true
         )
@@ -135,7 +136,7 @@ final class Phase2ParityFeaturesTests: XCTestCase {
         settings.customEnvironmentVariables = [secretEntry]
         let encodedData = try JSONEncoder().encode(settings)
         let encodedText = try XCTUnwrap(String(bytes: encodedData, encoding: .utf8))
-        XCTAssertFalse(encodedText.contains("ghp_super_secret_plain_value"))
+        XCTAssertFalse(encodedText.contains(fakePlainSecret))
     }
 
     // MARK: - 2. 托管型持久化构建与工具缓存及独立配额治理

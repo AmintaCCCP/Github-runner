@@ -492,7 +492,9 @@ struct DashboardView: View {
                 )
                 if let pr = appState.lastCreatedPR {
                     HStack {
-                        Link(destination: pr.htmlURL) {
+                        Button {
+                            appState.openSafeGitHubURL(pr.htmlURL)
+                        } label: {
                             Label("在 GitHub 打开 PR #\(pr.number)", systemImage: "safari")
                         }
                         .buttonStyle(.bordered)
