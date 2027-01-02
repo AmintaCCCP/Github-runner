@@ -454,7 +454,8 @@ public final class AppState: ObservableObject {
         let generation = repoRefreshGeneration
 
         let task = Task { @MainActor [weak self] in
-            await self?.executeRefreshRepositories(generation: generation)
+            guard let self else { return }
+            await self.executeRefreshRepositories(generation: generation)
         }
         repoRefreshTask = task
         await task.value
@@ -788,9 +789,10 @@ public final class AppState: ObservableObject {
         let targetSizeBytes = storageBreakdown.sandboxes.first(where: { $0.runID == runID })?.sizeBytes ?? 0
         isCleaningStorage = true
         Task.detached(priority: .utility) { [weak self] in
-            var errorMessage: String?
+            let errorMessage: String?
             do {
                 try manager.removeSandbox(runID: runID)
+                errorMessage = nil
             } catch {
                 errorMessage = "移除沙箱 \(runID) 失败：\(error.localizedDescription)"
             }

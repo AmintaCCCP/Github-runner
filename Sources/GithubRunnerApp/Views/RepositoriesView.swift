@@ -34,7 +34,7 @@ struct RepositoriesView: View {
             }
 
             if !appState.repoInspectionFailures.isEmpty {
-                let hasUnauthorized = appState.repoInspectionFailures.contains(\.isUnauthorized)
+                let hasUnauthorized = appState.repoInspectionFailures.contains(where: \.isUnauthorized)
                 let failureDetails = appState.repoInspectionFailures.map {
                     "\($0.repository.fullName)：\($0.errorDescription)"
                 }
