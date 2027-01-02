@@ -267,19 +267,97 @@ final class WorkflowTakeoverServiceTests: XCTestCase {
         await client.setWorkflowListDelayNanoseconds(15_000_000)
 
         let repos = (1...10).map { makeRepo(id: $0, owner: "acme", name: "repo-\($0)") }
-        await client.setWorkflowListError(for: "acme/repo-3", error: GitHubAPIError.httpError(statusCode: 403, message: "Rate limit"))
+        await client.setWorkflowListError(
+            for: "acme/repo-3",
+            error: GitHubAPIError.rateLimited(statusCode: 403, message: "Rate limit", retryAfterSeconds: 60, resetAt: nil)
+        )
+        await client.setWorkflowListError(
+            for: "acme/repo-5",
+            error: GitHubAPIError.httpError(statusCode: 403, message: "Forbidden")
+        )
         await client.setWorkflowListError(for: "acme/repo-7", error: GitHubAPIError.unauthorized)
 
         let service = WorkflowTakeoverService(apiClient: client)
         let result = await service.inspectRepositories(repos, maxConcurrentRepositories: 3)
 
-        XCTAssertEqual(result.states.count, 8)
-        XCTAssertEqual(result.failures.count, 2)
+        XCTAssertEqual(result.states.count, 7)
+        XCTAssertEqual(result.failures.count, 3)
         XCTAssertTrue(result.failures.contains { $0.repository.fullName == "acme/repo-3" && $0.isRateLimited })
+        XCTAssertTrue(result.failures.contains { $0.repository.fullName == "acme/repo-5" && !$0.isRateLimited && $0.statusCode == 403 })
         XCTAssertTrue(result.failures.contains { $0.repository.fullName == "acme/repo-7" && $0.isUnauthorized })
 
         let peakConcurrency = await client.maxConcurrentWorkflowListCalls
         XCTAssertLessThanOrEqual(peakConcurrency, 3)
+    }
+
+    func testExactTakeoverBranchMatchingAndRollbackOnUpdateFailure() async throws {
+        // 1. 精确分支匹配：ci 不会误匹配 ci-release 的分支
+        XCTAssertTrue(
+            WorkflowTakeoverService.matchesTakeoverBranch(
+                "github-runner/takeover-ci",
+                expectedBranch: "github-runner/takeover-ci"
+            )
+        )
+        XCTAssertTrue(
+            WorkflowTakeoverService.matchesTakeoverBranch(
+                "github-runner/takeover-ci-20260401123045",
+                expectedBranch: "github-runner/takeover-ci"
+            )
+        )
+        XCTAssertTrue(
+            WorkflowTakeoverService.matchesTakeoverBranch(
+                "github-runner/takeover-ci-20260401123045-a1b2c3",
+                expectedBranch: "github-runner/takeover-ci"
+            )
+        )
+        XCTAssertFalse(
+            WorkflowTakeoverService.matchesTakeoverBranch(
+                "github-runner/takeover-ci-release",
+                expectedBranch: "github-runner/takeover-ci"
+            )
+        )
+
+        // 2. 创建 PR 前重拉最新 SHA，且 updateFile 失败时自动清理孤儿分支并保留原始错误
+        let client = ScriptedTakeoverAPIClient()
+        await client.setFileContent(
+            for: "acme/demo:.github/workflows/ci.yml",
+            item: GitHubContentItem(
+                name: "ci.yml",
+                path: ".github/workflows/ci.yml",
+                sha: "latest-sha-999",
+                type: "file",
+                content: Data(sampleUnmanagedYAML.utf8).base64EncodedString(),
+                encoding: "base64"
+            )
+        )
+        await client.setUpdateFileError(GitHubAPIError.httpError(statusCode: 409, message: "Conflict"))
+
+        let staleWorkflow = DiscoveredWorkflow(
+            repositoryFullName: "acme/demo",
+            name: "ci.yml",
+            path: ".github/workflows/ci.yml",
+            sha: "stale-sha-001",
+            content: sampleUnmanagedYAML,
+            macOSJobs: [MacOSJobMatch(jobName: "build", originalRunsOn: "macos-14")],
+            status: .unmanaged
+        )
+
+        let service = WorkflowTakeoverService(apiClient: client)
+        do {
+            _ = try await service.createTakeoverPullRequest(
+                repository: makeRepo(),
+                workflow: staleWorkflow,
+                runnerLabel: "local-mac-runner"
+            )
+            XCTFail("Expected updateFile error to propagate")
+        } catch let GitHubAPIError.httpError(statusCode, _) {
+            XCTAssertEqual(statusCode, 409)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        let deletedBranches = await client.deletedBranches
+        XCTAssertEqual(deletedBranches, ["local-runner/enable-ci"])
     }
 }
 
@@ -289,11 +367,13 @@ private actor ScriptedTakeoverAPIClient: GitHubAPIClient {
     var openPRsByRepo: [String: [PullRequestSummary]] = [:]
     var branchConflicts: Set<String> = []
     var branchError: Error?
+    var updateFileError: Error?
     var variableError: Error?
     var openPRError: Error?
     var workflowListErrorsByRepo: [String: Error] = [:]
 
     var attemptedBranches: [String] = []
+    var deletedBranches: [String] = []
     var updatedFiles: [(path: String, content: String, branch: String)] = []
     var openPRCallCount = 0
     var variableCallCount = 0
@@ -324,6 +404,10 @@ private actor ScriptedTakeoverAPIClient: GitHubAPIClient {
 
     func setBranchError(_ error: Error?) {
         branchError = error
+    }
+
+    func setUpdateFileError(_ error: Error?) {
+        updateFileError = error
     }
 
     func setVariableError(_ error: Error?) {
@@ -415,6 +499,10 @@ private actor ScriptedTakeoverAPIClient: GitHubAPIClient {
         }
     }
 
+    func deleteBranch(owner: String, repo: String, branchName: String) async throws {
+        deletedBranches.append(branchName)
+    }
+
     func updateFile(
         owner: String,
         repo: String,
@@ -424,6 +512,9 @@ private actor ScriptedTakeoverAPIClient: GitHubAPIClient {
         branch: String,
         message: String
     ) async throws {
+        if let updateFileError {
+            throw updateFileError
+        }
         updatedFiles.append((path, content, branch))
     }
 

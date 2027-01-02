@@ -509,3 +509,138 @@ public struct BatchRepositoryInspectionResult: Equatable, Sendable {
         self.failures = failures
     }
 }
+
+public struct WorkflowRunSummary: Codable, Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let name: String?
+    public let status: String?
+    public let htmlURL: URL?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case status
+        case htmlURL = "html_url"
+    }
+
+    public init(id: Int, name: String? = nil, status: String? = nil, htmlURL: URL? = nil) {
+        self.id = id
+        self.name = name
+        self.status = status
+        self.htmlURL = htmlURL
+    }
+}
+
+public struct WorkflowRunsResponse: Codable, Equatable, Sendable {
+    public let totalCount: Int
+    public let workflowRuns: [WorkflowRunSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case totalCount = "total_count"
+        case workflowRuns = "workflow_runs"
+    }
+
+    public init(totalCount: Int, workflowRuns: [WorkflowRunSummary]) {
+        self.totalCount = totalCount
+        self.workflowRuns = workflowRuns
+    }
+}
+
+public struct WorkflowJobSummary: Codable, Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let runID: Int
+    public let name: String
+    public let status: String
+    public let labels: [String]
+    public let htmlURL: URL?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case runID = "run_id"
+        case name
+        case status
+        case labels
+        case htmlURL = "html_url"
+    }
+
+    public init(
+        id: Int,
+        runID: Int,
+        name: String,
+        status: String,
+        labels: [String],
+        htmlURL: URL? = nil
+    ) {
+        self.id = id
+        self.runID = runID
+        self.name = name
+        self.status = status
+        self.labels = labels
+        self.htmlURL = htmlURL
+    }
+}
+
+public struct WorkflowJobsResponse: Codable, Equatable, Sendable {
+    public let totalCount: Int
+    public let jobs: [WorkflowJobSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case totalCount = "total_count"
+        case jobs
+    }
+
+    public init(totalCount: Int, jobs: [WorkflowJobSummary]) {
+        self.totalCount = totalCount
+        self.jobs = jobs
+    }
+}
+
+/// 匹配本地运行器标签的排队中 GitHub Actions 作业摘要。
+public struct QueuedActionsJob: Identifiable, Equatable, Hashable, Sendable {
+    public let id: Int
+    public let runID: Int
+    public let name: String
+    public let labels: [String]
+    public let htmlURL: URL?
+
+    public init(
+        id: Int,
+        runID: Int,
+        name: String,
+        labels: [String],
+        htmlURL: URL? = nil
+    ) {
+        self.id = id
+        self.runID = runID
+        self.name = name
+        self.labels = labels
+        self.htmlURL = htmlURL
+    }
+}
+
+/// 轻量级排队作业轮询结果（支持 ETag / 304 Not Modified 条件请求）。
+public struct QueuedActionsJobsPollResult: Equatable, Sendable {
+    public let jobs: [QueuedActionsJob]
+    public let etag: String?
+    public let notModified: Bool
+    public let isSupported: Bool
+
+    public static let unsupported = QueuedActionsJobsPollResult(
+        jobs: [],
+        etag: nil,
+        notModified: false,
+        isSupported: false
+    )
+
+    public init(
+        jobs: [QueuedActionsJob],
+        etag: String? = nil,
+        notModified: Bool = false,
+        isSupported: Bool = true
+    ) {
+        self.jobs = jobs
+        self.etag = etag
+        self.notModified = notModified
+        self.isSupported = isSupported
+    }
+}

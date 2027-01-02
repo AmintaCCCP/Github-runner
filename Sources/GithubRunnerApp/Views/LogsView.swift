@@ -11,6 +11,11 @@ struct LogsView: View {
     @State private var isPinnedToBottom = true
     @State private var showClearConfirmation = false
     @State private var copiedFeedback = false
+    @State private var exportedFeedback = false
+    @State private var exportErrorMessage: String?
+
+    @ScaledMetric(relativeTo: .caption) private var timeColumnWidth: CGFloat = 76
+    @ScaledMetric(relativeTo: .caption) private var sourceColumnWidth: CGFloat = 156
 
     private let bottomAnchorID = "logs-bottom-anchor"
 
@@ -54,6 +59,20 @@ struct LogsView: View {
             consoleFilterBar(visibleCount: visibleLogs.count, totalCount: logStore.entries.count)
 
             Divider()
+
+            if let exportErrorMessage {
+                InlineBanner(
+                    message: exportErrorMessage,
+                    systemImage: "exclamationmark.triangle.fill",
+                    tint: .red,
+                    onDismiss: {
+                        self.exportErrorMessage = nil
+                    },
+                    compact: true
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+            }
 
             Group {
                 if logStore.entries.isEmpty {
@@ -165,7 +184,7 @@ struct LogsView: View {
                 Button {
                     exportLogsToFile(visibleLogs)
                 } label: {
-                    Label("导出日志", systemImage: "square.and.arrow.up")
+                    Label(exportedFeedback ? "已导出" : "导出日志", systemImage: exportedFeedback ? "checkmark" : "square.and.arrow.up")
                 }
                 .disabled(visibleLogs.isEmpty)
                 .help("将当前显示的日志导出为 .log 文件")
@@ -188,6 +207,18 @@ struct LogsView: View {
         } message: {
             Text("将清空当前共 \(logStore.entries.count) 条运行器与作业活动日志，此操作不可撤销。")
         }
+        .onAppear {
+            consumePendingFilter()
+        }
+        .onChange(of: logStore.pendingFilter) { _, _ in
+            consumePendingFilter()
+        }
+    }
+
+    private func consumePendingFilter() {
+        guard let pending = logStore.pendingFilter else { return }
+        filterText = pending
+        logStore.pendingFilter = nil
     }
 
     private func consoleFilterBar(visibleCount: Int, totalCount: Int) -> some View {
@@ -224,9 +255,9 @@ struct LogsView: View {
     private var consoleColumnHeader: some View {
         HStack(spacing: 10) {
             Text("时间")
-                .frame(width: 72, alignment: .leading)
-            Text("来源")
-                .frame(width: 148, alignment: .leading)
+                .frame(width: timeColumnWidth, alignment: .leading)
+            Text("来源与级别")
+                .frame(width: sourceColumnWidth, alignment: .leading)
             Text("内容")
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -243,19 +274,21 @@ struct LogsView: View {
                 .font(.system(.caption, design: .monospaced).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(width: 72, alignment: .leading)
+                .frame(width: timeColumnWidth, alignment: .leading)
 
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(levelColor(entry.level))
-                    .frame(width: 6, height: 6)
+            HStack(spacing: 5) {
+                Text(levelBadgeText(entry.level))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(levelColor(entry.level))
+                    .fixedSize()
                 Text(entry.source)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(levelColor(entry.level))
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .frame(width: 148, alignment: .leading)
+            .frame(width: sourceColumnWidth, alignment: .leading)
+            .help("\(levelLabel(entry.level)) • \(entry.source)")
 
             Text(entry.message)
                 .font(.system(.caption, design: .monospaced))
@@ -265,6 +298,8 @@ struct LogsView: View {
                 .textSelection(.enabled)
         }
         .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(levelLabel(entry.level))，来源 \(entry.source)：\(entry.message)")
     }
 
     private func copyLogsToPasteboard(_ entries: [RunnerLogEntry]) {
@@ -279,6 +314,7 @@ struct LogsView: View {
     }
 
     private func exportLogsToFile(_ entries: [RunnerLogEntry]) {
+        exportErrorMessage = nil
         let formatted = SemanticCopy.formatLogsForExport(entries)
         let panel = NSSavePanel()
         panel.title = "导出活动日志"
@@ -287,7 +323,34 @@ struct LogsView: View {
         panel.canCreateDirectories = true
 
         if panel.runModal() == .OK, let url = panel.url {
-            try? formatted.write(to: url, atomically: true, encoding: .utf8)
+            do {
+                try formatted.write(to: url, atomically: true, encoding: .utf8)
+                exportedFeedback = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    exportedFeedback = false
+                }
+            } catch {
+                exportErrorMessage = "导出日志到 \(url.lastPathComponent) 失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func levelBadgeText(_ level: LogLevel) -> String {
+        switch level {
+        case .info: return "[信息]"
+        case .warning: return "[警告]"
+        case .error: return "[错误]"
+        case .runner: return "[运行]"
+        }
+    }
+
+    private func levelLabel(_ level: LogLevel) -> String {
+        switch level {
+        case .info: return "信息"
+        case .warning: return "警告"
+        case .error: return "错误"
+        case .runner: return "运行器"
         }
     }
 

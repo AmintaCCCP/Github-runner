@@ -211,6 +211,112 @@ final class GitHubAPIClientTests: XCTestCase {
         XCTAssertEqual(single.id, 101)
         XCTAssertEqual(single.description, "Demo repository")
     }
+
+    func testRateLimitHeadersMapToRateLimitedErrorAndDistinguishPlain403() async {
+        // 1. HTTP 429 + 数值 Retry-After
+        let retryAfterHTTP = MockHTTPClient { _ in
+            HTTPResponse(
+                statusCode: 429,
+                headers: ["Retry-After": "45"],
+                body: Data(#"{"message":"Too Many Requests"}"#.utf8)
+            )
+        }
+        let client429 = DefaultGitHubAPIClient(token: "tok", httpClient: retryAfterHTTP)
+        do {
+            _ = try await client429.listWorkflowFiles(owner: "acme", repo: "demo")
+            XCTFail("Expected rateLimited error")
+        } catch let GitHubAPIError.rateLimited(statusCode, _, retryAfterSeconds, _) {
+            XCTAssertEqual(statusCode, 429)
+            XCTAssertEqual(retryAfterSeconds, 45)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        // 2. HTTP 403 + X-RateLimit-Remaining: 0 + X-RateLimit-Reset
+        let resetEpoch = Int(Date().timeIntervalSince1970) + 120
+        let rateLimit403HTTP = MockHTTPClient { _ in
+            HTTPResponse(
+                statusCode: 403,
+                headers: [
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": "\(resetEpoch)"
+                ],
+                body: Data(#"{"message":"API rate limit exceeded"}"#.utf8)
+            )
+        }
+        let client403Limit = DefaultGitHubAPIClient(token: "tok", httpClient: rateLimit403HTTP)
+        do {
+            _ = try await client403Limit.listWorkflowFiles(owner: "acme", repo: "demo")
+            XCTFail("Expected rateLimited error for 403 with X-RateLimit-Remaining: 0")
+        } catch let GitHubAPIError.rateLimited(statusCode, _, _, resetAt) {
+            XCTAssertEqual(statusCode, 403)
+            XCTAssertNotNil(resetAt)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        // 3. 普通 403 权限不足（非限流）应映射为 httpError 而非 rateLimited
+        let plain403HTTP = MockHTTPClient { _ in
+            HTTPResponse(
+                statusCode: 403,
+                headers: ["X-RateLimit-Remaining": "4999"],
+                body: Data(#"{"message":"Resource not accessible by integration"}"#.utf8)
+            )
+        }
+        let clientPlain403 = DefaultGitHubAPIClient(token: "tok", httpClient: plain403HTTP)
+        do {
+            _ = try await clientPlain403.listWorkflowFiles(owner: "acme", repo: "demo")
+            XCTFail("Expected httpError(403)")
+        } catch let GitHubAPIError.httpError(statusCode, _) {
+            XCTAssertEqual(statusCode, 403)
+        } catch {
+            XCTFail("Expected plain httpError(403), got: \(error)")
+        }
+    }
+
+    func testDeleteBranchAndListQueuedWorkflowJobsWithETagAnd304() async throws {
+        var deletedPath: String?
+        var capturedIfNoneMatch: String?
+
+        let mockHTTP = MockHTTPClient { request in
+            let method = request.httpMethod ?? ""
+            let path = request.url?.path ?? ""
+
+            if method == "DELETE" && path == "/repos/acme/demo/git/refs/heads/github-runner/takeover-ci" {
+                deletedPath = path
+                return HTTPResponse(statusCode: 204, body: Data())
+            }
+            if method == "GET" && path == "/repos/acme/demo/actions/runs" {
+                capturedIfNoneMatch = request.value(forHTTPHeaderField: "If-None-Match")
+                if capturedIfNoneMatch == "\"etag-v1\"" {
+                    return HTTPResponse(statusCode: 304, headers: ["ETag": "\"etag-v1\""], body: Data())
+                }
+                let runsJSON = #"{"total_count":1,"workflow_runs":[{"id":9001,"name":"CI","status":"queued"}]}"#
+                return HTTPResponse(statusCode: 200, headers: ["ETag": "\"etag-v1\""], body: Data(runsJSON.utf8))
+            }
+            if method == "GET" && path == "/repos/acme/demo/actions/runs/9001/jobs" {
+                let jobsJSON = #"{"total_count":1,"jobs":[{"id":555,"run_id":9001,"name":"macos-build","status":"queued","labels":["self-hosted","macOS","local-mac-runner"]}]}"#
+                return HTTPResponse(statusCode: 200, body: Data(jobsJSON.utf8))
+            }
+            return HTTPResponse(statusCode: 404, body: Data())
+        }
+
+        let client = DefaultGitHubAPIClient(token: "tok", httpClient: mockHTTP)
+        try await client.deleteBranch(owner: "acme", repo: "demo", branchName: "github-runner/takeover-ci")
+        XCTAssertEqual(deletedPath, "/repos/acme/demo/git/refs/heads/github-runner/takeover-ci")
+
+        let firstPoll = try await client.listQueuedWorkflowJobs(owner: "acme", repo: "demo", ifNoneMatch: nil)
+        XCTAssertFalse(firstPoll.notModified)
+        XCTAssertEqual(firstPoll.etag, "\"etag-v1\"")
+        XCTAssertEqual(firstPoll.jobs.count, 1)
+        XCTAssertEqual(firstPoll.jobs.first?.id, 555)
+        XCTAssertEqual(firstPoll.jobs.first?.labels, ["self-hosted", "macOS", "local-mac-runner"])
+
+        let secondPoll = try await client.listQueuedWorkflowJobs(owner: "acme", repo: "demo", ifNoneMatch: "\"etag-v1\"")
+        XCTAssertTrue(secondPoll.notModified)
+        XCTAssertEqual(capturedIfNoneMatch, "\"etag-v1\"")
+        XCTAssertTrue(secondPoll.jobs.isEmpty)
+    }
 }
 
 final class MockHTTPClient: HTTPClient, @unchecked Sendable {

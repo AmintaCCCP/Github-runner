@@ -19,6 +19,7 @@ public struct RunnerCoordinatorSnapshot: Equatable, Sendable {
     public let globalAlertMessage: String?
     public let activeConcurrencyCount: Int
     public let maxConcurrencyLimit: Int
+    public let downloadProgress: RunnerBinaryDownloadProgress?
 
     public var activeRunIDs: Set<String> {
         Set(activeSessions.filter {
@@ -39,7 +40,8 @@ public struct RunnerCoordinatorSnapshot: Equatable, Sendable {
         isDraining: Bool = false,
         globalAlertMessage: String? = nil,
         activeConcurrencyCount: Int = 0,
-        maxConcurrencyLimit: Int = AppSettings.defaultMaxConcurrentRunners
+        maxConcurrencyLimit: Int = AppSettings.defaultMaxConcurrentRunners,
+        downloadProgress: RunnerBinaryDownloadProgress? = nil
     ) {
         self.isGlobalSwitchEnabled = isGlobalSwitchEnabled
         self.isTransitioning = isTransitioning
@@ -54,6 +56,7 @@ public struct RunnerCoordinatorSnapshot: Equatable, Sendable {
         self.globalAlertMessage = globalAlertMessage
         self.activeConcurrencyCount = activeConcurrencyCount
         self.maxConcurrencyLimit = maxConcurrencyLimit
+        self.downloadProgress = downloadProgress
     }
 }
 
@@ -62,7 +65,7 @@ private enum EphemeralCycleOutcome: Sendable {
     case cancelled
     case authExpired(String)
     case repositoryFatal(String)
-    case rateLimited(String)
+    case rateLimited(message: String, retryAfterSeconds: TimeInterval?, resetAt: Date?)
     case diskSpaceLow(String)
     case transientFailure(String)
 }
@@ -89,6 +92,8 @@ public actor RunnerCoordinator {
     private let sessionLogWriter: SessionLogWriter
     private let processGroupOwnershipVerifier: @Sendable (Int32, RunnerRunManifestEntry) -> Bool
     private let processGroupSignalSender: @Sendable (Int32, Int32) -> Int32
+    private let onDemandPollingEnabled: Bool
+    private let onDemandPollIntervalNanoseconds: UInt64
 
     private var settings: AppSettings
     private var isGlobalSwitchEnabled = false
@@ -97,10 +102,19 @@ public actor RunnerCoordinator {
     private var isNetworkOffline = false
     private var globalAlertMessage: String?
     private var installedBinary: InstalledRunnerBinary?
+    private var downloadProgress: RunnerBinaryDownloadProgress?
+    private var binaryDownloadTask: Task<InstalledRunnerBinary, Error>?
+    private var lastDownloadProgressEmitTime: Date = .distantPast
     private var managedRepositories: [Repository] = []
     private var activeSessions: [String: ActiveRunnerSession] = [:]
     private var activeHandles: [String: any RunningProcessHandle] = [:]
     private var repoLoopTasks: [String: Task<Void, Never>] = [:]
+    private var onDemandSchedulerTask: Task<Void, Never>?
+    private var repoETags: [String: String] = [:]
+    private var dispatchedJobIDs: [String: Set<Int>] = [:]
+    private var repoRateLimitCounts: [String: Int] = [:]
+    private var repoCompletedCycleCounts: [String: Int] = [:]
+    private var roundRobinCursor: Int = 0
     private var repositoryStatuses: [String: RepositoryHealthStatus] = [:]
     private var completedJobs: [CompletedJobRecord] = []
     private var activeConcurrencyCount: Int = 0
@@ -108,9 +122,14 @@ public actor RunnerCoordinator {
     private var onStateChange: (@Sendable (RunnerCoordinatorSnapshot) -> Void)?
     private var pendingSnapshotFlushTask: Task<Void, Never>?
     private var hasPendingSnapshot = false
+    private var runManifestPersistenceTask: Task<Void, Never>?
 
     private static let normalRecycleIntervalNanoseconds: UInt64 = 200_000_000
+    private static let defaultOnDemandPollIntervalNanoseconds: UInt64 = 5_000_000_000
     private static let maxBackoffSeconds: Double = 60.0
+    private static let minRateLimitBackoffSeconds: Double = 5.0
+    private static let maxRateLimitBackoffSeconds: Double = 900.0
+    private static let maxConsecutiveRateLimits: Int = 8
 
     public init(
         apiClient: any GitHubAPIClient,
@@ -132,7 +151,9 @@ public actor RunnerCoordinator {
         jitterFactor: (@Sendable () -> Double)? = nil,
         networkMonitor: (any NetworkPathMonitoring)? = nil,
         processGroupOwnershipVerifier: (@Sendable (Int32, RunnerRunManifestEntry) -> Bool)? = nil,
-        processGroupSignalSender: (@Sendable (Int32, Int32) -> Int32)? = nil
+        processGroupSignalSender: (@Sendable (Int32, Int32) -> Int32)? = nil,
+        onDemandPollingEnabled: Bool = false,
+        onDemandPollIntervalNanoseconds: UInt64 = 5_000_000_000
     ) {
         self.apiClient = apiClient
         self.binaryManager = binaryManager
@@ -173,6 +194,8 @@ public actor RunnerCoordinator {
             return -1
             #endif
         }
+        self.onDemandPollingEnabled = onDemandPollingEnabled
+        self.onDemandPollIntervalNanoseconds = max(10_000_000, onDemandPollIntervalNanoseconds)
         self.completedJobs = Array(storageManager.loadCompletedJobs().prefix(max(1, maxCompletedJobs)))
     }
 
@@ -185,6 +208,19 @@ public actor RunnerCoordinator {
         self.settings = newSettings
         let newLimit = newSettings.maxConcurrentRunners
         Task { await slotPool.updateLimit(newLimit) }
+    }
+
+    /// 取消正在进行的 actions/runner 二进制包下载任务。
+    public func cancelBinaryDownload() {
+        guard let task = binaryDownloadTask else { return }
+        task.cancel()
+        binaryDownloadTask = nil
+        downloadProgress = RunnerBinaryDownloadProgress(
+            stage: .cancelled,
+            message: "已取消运行器安装包下载。"
+        )
+        appendLog(.warning, source: "协调器", message: "用户已取消运行器二进制包下载。")
+        emitSnapshot()
     }
 
     public func snapshot() -> RunnerCoordinatorSnapshot {
@@ -201,7 +237,8 @@ public actor RunnerCoordinator {
             isDraining: isDraining,
             globalAlertMessage: globalAlertMessage,
             activeConcurrencyCount: activeConcurrencyCount,
-            maxConcurrencyLimit: settings.maxConcurrentRunners
+            maxConcurrencyLimit: settings.maxConcurrentRunners,
+            downloadProgress: downloadProgress
         )
     }
 
@@ -210,11 +247,18 @@ public actor RunnerCoordinator {
         isTransitioning = true
         isDraining = false
         globalAlertMessage = nil
+        downloadProgress = nil
         managedRepositories = repos
+        repoETags.removeAll()
+        dispatchedJobIDs.removeAll()
+        repoRateLimitCounts.removeAll()
+        repoCompletedCycleCounts.removeAll()
+        roundRobinCursor = 0
         emitSnapshot()
 
         defer {
             isTransitioning = false
+            binaryDownloadTask = nil
             emitSnapshot()
         }
 
@@ -225,11 +269,39 @@ public actor RunnerCoordinator {
             targetRepos = repos
         }
 
-        appendLog(.info, source: "Coordinator", message: "Enabling local macOS runner mode for \(targetRepos.count) managed repo(s)...")
+        appendLog(.info, source: "协调器", message: "正在为 \(targetRepos.count) 个已接管仓库开启本地 macOS 运行器模式...")
 
-        let binary = try await binaryManager.ensureRunnerBinary(architecture: architecture) { [weak self] msg in
-            Task { await self?.appendLog(.info, source: "BinaryManager", message: msg) }
+        let arch = architecture
+        let manager = binaryManager
+        let task = Task<InstalledRunnerBinary, Error> { [weak self] in
+            guard let coordinator = self else {
+                throw CancellationError()
+            }
+            return try await manager.ensureRunnerBinary(architecture: arch, onDownloadProgress: { progress in
+                Task { await coordinator.handleBinaryDownloadProgress(progress) }
+            })
         }
+        binaryDownloadTask = task
+
+        let binary: InstalledRunnerBinary
+        do {
+            binary = try await task.value
+        } catch {
+            binaryDownloadTask = nil
+            if error is CancellationError {
+                downloadProgress = RunnerBinaryDownloadProgress(
+                    stage: .cancelled,
+                    message: "已取消运行器安装包下载。"
+                )
+            } else {
+                downloadProgress = RunnerBinaryDownloadProgress(
+                    stage: .failed,
+                    message: error.localizedDescription
+                )
+            }
+            throw error
+        }
+        binaryDownloadTask = nil
         installedBinary = binary
 
         // 受限并发批量写入 LOCAL_RUNNER_ENABLED=true；若任一仓库失败则自动回滚所有已成功仓库
@@ -243,8 +315,8 @@ public actor RunnerCoordinator {
             if !succeededRepos.isEmpty {
                 appendLog(
                     .warning,
-                    source: "Coordinator",
-                    message: "Rolling back \(AppSettings.actionsVariableName)=false for \(succeededRepos.count) repo(s) after partial enable failure..."
+                    source: "协调器",
+                    message: "部分仓库开启失败，正在为已成功的 \(succeededRepos.count) 个仓库回滚 \(AppSettings.actionsVariableName)=false..."
                 )
                 _ = await setLocalRunnerVariableConcurrently(
                     for: succeededRepos,
@@ -257,39 +329,52 @@ public actor RunnerCoordinator {
         }
 
         isGlobalSwitchEnabled = true
+        let initialLifecycle: RepositoryLifecycleState = onDemandPollingEnabled ? .standby : .active
         for repo in targetRepos {
             repositoryStatuses[repo.fullName] = RepositoryHealthStatus(
                 repositoryFullName: repo.fullName,
-                lifecycleState: .active
+                lifecycleState: initialLifecycle
             )
         }
         persistRunManifest()
         emitSnapshot()
 
-        for repo in targetRepos {
-            startEphemeralLoop(for: repo, binary: binary)
+        if onDemandPollingEnabled {
+            startOnDemandScheduler(for: targetRepos, binary: binary)
+        } else {
+            for repo in targetRepos {
+                startEphemeralLoop(for: repo, binary: binary)
+            }
         }
     }
 
     public func disableGlobalSwitch() async {
-        guard isGlobalSwitchEnabled || isDraining || !repoLoopTasks.isEmpty || !activeHandles.isEmpty || !activeSessions.isEmpty else {
+        binaryDownloadTask?.cancel()
+        binaryDownloadTask = nil
+        guard isGlobalSwitchEnabled || isDraining || onDemandSchedulerTask != nil || !repoLoopTasks.isEmpty || !activeHandles.isEmpty || !activeSessions.isEmpty else {
             return
         }
         isTransitioning = true
         isGlobalSwitchEnabled = false
         isDraining = false
         globalAlertMessage = nil
+        downloadProgress = nil
         emitSnapshot()
 
-        appendLog(.info, source: "Coordinator", message: "Disabling local macOS runner mode and falling back to GitHub cloud runners...")
+        appendLog(.info, source: "协调器", message: "正在关闭本地 macOS 运行器模式并回切至 GitHub 云端运行器...")
 
-        // 1. 立即取消全部循环任务（包括处于退避休眠或排队中的任务）
+        // 1. 立即取消按需调度器与全部仓库循环任务（包括处于退避休眠或排队中的任务）
+        onDemandSchedulerTask?.cancel()
+        onDemandSchedulerTask = nil
         for (_, task) in repoLoopTasks {
             task.cancel()
         }
         repoLoopTasks.removeAll()
+        repoETags.removeAll()
+        dispatchedJobIDs.removeAll()
+        repoRateLimitCounts.removeAll()
 
-        // 2. 受限并发重置全部托管仓库的 LOCAL_RUNNER_ENABLED=false，让新作业立即路由回云端
+        // 2. 受限并发重置全部已接管仓库的 LOCAL_RUNNER_ENABLED=false，让新作业立即路由回云端
         _ = await setLocalRunnerVariableConcurrently(
             for: managedRepositories,
             enabled: false,
@@ -344,7 +429,7 @@ public actor RunnerCoordinator {
             )
         }
         activeConcurrencyCount = 0
-        storageManager.clearRunManifest()
+        await clearRunManifestSerialized()
         let activeIDs = Set(activeSessions.keys)
         let storage = storageManager
         Task.detached(priority: .utility) {
@@ -358,7 +443,9 @@ public actor RunnerCoordinator {
 
     /// 优雅排空停止模式：立即将云端变量切回 false 并终止空闲监听会话，但等待正在执行作业（.runningJob）的会话自然完成。
     public func drainAndStop() async {
-        guard isGlobalSwitchEnabled || !repoLoopTasks.isEmpty || !activeSessions.isEmpty else {
+        binaryDownloadTask?.cancel()
+        binaryDownloadTask = nil
+        guard isGlobalSwitchEnabled || onDemandSchedulerTask != nil || !repoLoopTasks.isEmpty || !activeSessions.isEmpty else {
             return
         }
         isTransitioning = true
@@ -366,15 +453,19 @@ public actor RunnerCoordinator {
         isDraining = true
         emitSnapshot()
 
-        appendLog(.info, source: "Coordinator", message: "Entering graceful drain mode: new jobs route to cloud while in-flight local jobs finish...")
+        appendLog(.info, source: "协调器", message: "正在进入优雅排空模式：新作业将立即回切云端，在途本地作业完成后自动停止...")
 
-        // 1. 取消后续循环，避免当前作业结束后继续注册新运行器
+        // 1. 取消按需调度与后续循环，避免当前作业结束后继续注册新运行器
+        onDemandSchedulerTask?.cancel()
+        onDemandSchedulerTask = nil
         for (_, task) in repoLoopTasks {
             task.cancel()
         }
         repoLoopTasks.removeAll()
+        repoETags.removeAll()
+        dispatchedJobIDs.removeAll()
 
-        // 2. 并发将所有托管仓库切回云端
+        // 2. 并发将所有已接管仓库切回云端
         _ = await setLocalRunnerVariableConcurrently(
             for: managedRepositories,
             enabled: false,
@@ -453,7 +544,7 @@ public actor RunnerCoordinator {
             }
             isDraining = false
             isTransitioning = false
-            storageManager.clearRunManifest()
+            await clearRunManifestSerialized()
             emitSnapshot()
             appendLog(.info, source: "Coordinator", message: "Graceful drain completed. All local jobs finished cleanly.")
         }
@@ -466,9 +557,11 @@ public actor RunnerCoordinator {
               let repo = managedRepositories.first(where: { $0.fullName == repositoryFullName }) else {
             return
         }
+        repoRateLimitCounts[repositoryFullName] = 0
+        dispatchedJobIDs[repositoryFullName] = []
         repositoryStatuses[repositoryFullName] = RepositoryHealthStatus(
             repositoryFullName: repositoryFullName,
-            lifecycleState: .active,
+            lifecycleState: onDemandPollingEnabled ? .standby : .active,
             consecutiveFailures: 0,
             lastFailureKind: .none,
             lastErrorMessage: nil,
@@ -476,8 +569,27 @@ public actor RunnerCoordinator {
         )
         globalAlertMessage = nil
         emitSnapshot()
-        appendLog(.info, source: repositoryFullName, message: "Manually retrying local runner loop...")
-        startEphemeralLoop(for: repo, binary: binary)
+        appendLog(.info, source: repositoryFullName, message: "正在手动重试本地运行器调度...")
+        if onDemandPollingEnabled {
+            // 若曾暂停并将变量切回 false，先恢复云端开关变量
+            _ = try? await apiClient.upsertActionsVariable(
+                owner: repo.owner.login,
+                repo: repo.name,
+                name: AppSettings.actionsVariableName,
+                value: "true"
+            )
+            if onDemandSchedulerTask == nil {
+                let targetRepos: [Repository]
+                if let enabledIDs = settings.enabledRepoIDs {
+                    targetRepos = managedRepositories.filter { enabledIDs.contains($0.id) }
+                } else {
+                    targetRepos = managedRepositories
+                }
+                startOnDemandScheduler(for: targetRepos, binary: binary)
+            }
+        } else {
+            startEphemeralLoop(for: repo, binary: binary)
+        }
     }
 
     /// 启动幂等对账：清理上次异常退出遗留的孤儿进程组、残留沙箱、离线自托管 Runner 及卡死的云端开关。
@@ -557,7 +669,7 @@ public actor RunnerCoordinator {
                     stopOnFirstError: false
                 )
             }
-            storageManager.clearRunManifest()
+            await clearRunManifestSerialized()
         }
         appendLog(.info, source: "Coordinator", message: "Startup reconciliation completed.")
     }
@@ -774,6 +886,273 @@ public actor RunnerCoordinator {
             .joined(separator: "\n")
     }
 
+    // MARK: - 下载进度节流与按需作业调度
+
+    private func handleBinaryDownloadProgress(_ progress: RunnerBinaryDownloadProgress) {
+        let previousStage = downloadProgress?.stage
+        downloadProgress = progress
+
+        let now = Date()
+        let stageChanged = previousStage != progress.stage
+        if stageChanged || progress.stage != .downloading {
+            let level: LogLevel = progress.stage == .failed ? .error : (progress.stage == .fallbackToCache || progress.stage == .cancelled ? .warning : .info)
+            appendLogEntry(level, source: "二进制管理", message: progress.message, runID: nil)
+            lastDownloadProgressEmitTime = now
+            emitSnapshot()
+        } else if now.timeIntervalSince(lastDownloadProgressEmitTime) >= 0.15 {
+            lastDownloadProgressEmitTime = now
+            emitSnapshot()
+        }
+    }
+
+    private func startOnDemandScheduler(for repos: [Repository], binary: InstalledRunnerBinary) {
+        onDemandSchedulerTask?.cancel()
+        onDemandSchedulerTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                let enabled = await self.isGlobalSwitchEnabled
+                if !enabled { break }
+
+                if let monitor = self.networkMonitor, !monitor.isSatisfied {
+                    if let first = repos.first {
+                        await self.markNetworkOffline(true, repoFullName: first.fullName)
+                    }
+                    do {
+                        try await monitor.waitUntilSatisfied()
+                    } catch {
+                        break
+                    }
+                    if let first = repos.first {
+                        await self.markNetworkOffline(false, repoFullName: first.fullName)
+                    }
+                }
+
+                let stillSupported = await self.runOnDemandDiscoveryRound(repos: repos, binary: binary)
+                if !stillSupported {
+                    // API 桩不支持按需排队作业查询时，自动回退为标准按仓循环
+                    for repo in repos {
+                        await self.startEphemeralLoop(for: repo, binary: binary)
+                    }
+                    return
+                }
+
+                if await self.hasReachedMaxCyclesForAllRepos(repos) {
+                    break
+                }
+
+                do {
+                    try await self.sleepNanoseconds(self.onDemandPollIntervalNanoseconds)
+                } catch {
+                    break
+                }
+            }
+        }
+    }
+
+    private func hasReachedMaxCyclesForAllRepos(_ repos: [Repository]) -> Bool {
+        guard let maxCycles = maxCyclesPerRepo, !repos.isEmpty else { return false }
+        return repos.allSatisfy { (repoCompletedCycleCounts[$0.fullName] ?? 0) >= maxCycles }
+    }
+
+    /// 公平轮询已接管仓库的排队作业：空闲仓库零进程/零槽位/零令牌，仅发现匹配标签的排队作业后按需启动单次临时运行器。
+    private func runOnDemandDiscoveryRound(repos: [Repository], binary: InstalledRunnerBinary) async -> Bool {
+        guard isGlobalSwitchEnabled && !repos.isEmpty else { return true }
+        let count = repos.count
+        let startIndex = roundRobinCursor % count
+        roundRobinCursor = (roundRobinCursor + 1) % count
+        let orderedRepos = (0..<count).map { repos[(startIndex + $0) % count] }
+
+        for repo in orderedRepos {
+            guard isGlobalSwitchEnabled && !Task.isCancelled else { return true }
+            if let maxCycles = maxCyclesPerRepo, (repoCompletedCycleCounts[repo.fullName] ?? 0) >= maxCycles {
+                continue
+            }
+            if repoLoopTasks[repo.fullName] != nil {
+                continue
+            }
+            if let status = repositoryStatuses[repo.fullName] {
+                if status.lifecycleState == .paused {
+                    continue
+                }
+                if status.lifecycleState == .backingOff,
+                   let retryAt = status.nextRetryAt,
+                   retryAt > Date() {
+                    continue
+                }
+            }
+
+            do {
+                let poll = try await apiClient.listQueuedWorkflowJobs(
+                    owner: repo.owner.login,
+                    repo: repo.name,
+                    ifNoneMatch: repoETags[repo.fullName]
+                )
+                if !poll.isSupported {
+                    return false
+                }
+                if let etag = poll.etag {
+                    repoETags[repo.fullName] = etag
+                }
+                repoRateLimitCounts[repo.fullName] = 0
+
+                if poll.notModified {
+                    continue
+                }
+
+                let requiredLabel = settings.runnerLabel.lowercased()
+                let matchingJobs = poll.jobs.filter { job in
+                    job.labels.contains { $0.lowercased() == requiredLabel }
+                }
+
+                let currentQueuedIDs = Set(matchingJobs.map(\.id))
+                var dispatched = dispatchedJobIDs[repo.fullName] ?? []
+                dispatched.formIntersection(currentQueuedIDs)
+
+                if let nextJob = matchingJobs.first(where: { !dispatched.contains($0.id) }) {
+                    dispatched.insert(nextJob.id)
+                    dispatchedJobIDs[repo.fullName] = dispatched
+                    updateRepositoryStatus(
+                        repo.fullName,
+                        lifecycleState: .queued,
+                        consecutiveFailures: 0,
+                        failureKind: .none,
+                        errorMessage: nil,
+                        nextRetryAt: nil
+                    )
+                    launchOnDemandSingleCycle(for: repo, binary: binary, targetJob: nextJob)
+                } else {
+                    dispatchedJobIDs[repo.fullName] = dispatched
+                    if repositoryStatuses[repo.fullName]?.lifecycleState != .standby {
+                        updateRepositoryStatus(
+                            repo.fullName,
+                            lifecycleState: .standby,
+                            consecutiveFailures: 0,
+                            failureKind: .none,
+                            errorMessage: nil,
+                            nextRetryAt: nil
+                        )
+                    }
+                }
+            } catch is CancellationError {
+                return true
+            } catch {
+                let outcome = classifyFailure(error, sanitizedMessage: error.localizedDescription)
+                await handleOnDemandFailure(outcome: outcome, for: repo)
+                if !isGlobalSwitchEnabled {
+                    return true
+                }
+            }
+        }
+        return true
+    }
+
+    private func launchOnDemandSingleCycle(
+        for repo: Repository,
+        binary: InstalledRunnerBinary,
+        targetJob: QueuedActionsJob
+    ) {
+        repoLoopTasks[repo.fullName]?.cancel()
+        repoLoopTasks[repo.fullName] = Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.runSingleEphemeralCycle(for: repo, binary: binary, targetJob: targetJob)
+            await self.finishOnDemandSingleCycle(for: repo, jobID: targetJob.id, outcome: outcome)
+        }
+    }
+
+    private func finishOnDemandSingleCycle(
+        for repo: Repository,
+        jobID: Int,
+        outcome: EphemeralCycleOutcome
+    ) async {
+        repoLoopTasks.removeValue(forKey: repo.fullName)
+        repoCompletedCycleCounts[repo.fullName, default: 0] += 1
+
+        guard isGlobalSwitchEnabled && !Task.isCancelled else { return }
+        switch outcome {
+        case .succeeded:
+            repoRateLimitCounts[repo.fullName] = 0
+            updateRepositoryStatus(
+                repo.fullName,
+                lifecycleState: .standby,
+                consecutiveFailures: 0,
+                failureKind: .none,
+                errorMessage: nil,
+                nextRetryAt: nil
+            )
+        case .cancelled:
+            dispatchedJobIDs[repo.fullName]?.remove(jobID)
+        default:
+            dispatchedJobIDs[repo.fullName]?.remove(jobID)
+            await handleOnDemandFailure(outcome: outcome, for: repo)
+        }
+    }
+
+    private func handleOnDemandFailure(outcome: EphemeralCycleOutcome, for repo: Repository) async {
+        switch outcome {
+        case .succeeded, .cancelled:
+            return
+        case .authExpired(let message):
+            await handleGlobalAuthFailure(sourceRepo: repo.fullName, message: message)
+        case .repositoryFatal(let message):
+            let failures = (repositoryStatuses[repo.fullName]?.consecutiveFailures ?? 0) + 1
+            await pauseRepositoryAndFallbackToCloud(
+                repo: repo,
+                failureKind: .repositoryPermissionOrNotFound,
+                consecutiveFailures: failures,
+                message: message
+            )
+        case .diskSpaceLow(let message):
+            let failures = (repositoryStatuses[repo.fullName]?.consecutiveFailures ?? 0) + 1
+            await pauseRepositoryAndFallbackToCloud(
+                repo: repo,
+                failureKind: .diskSpaceLow,
+                consecutiveFailures: failures,
+                message: message
+            )
+        case .rateLimited(let message, let retryAfterSeconds, let resetAt):
+            let rateHits = (repoRateLimitCounts[repo.fullName] ?? 0) + 1
+            repoRateLimitCounts[repo.fullName] = rateHits
+            if rateHits >= Self.maxConsecutiveRateLimits {
+                await pauseRepositoryAndFallbackToCloud(
+                    repo: repo,
+                    failureKind: .rateLimited,
+                    consecutiveFailures: repositoryStatuses[repo.fullName]?.consecutiveFailures ?? 0,
+                    message: message
+                )
+                return
+            }
+            let delaySeconds = computeRateLimitBackoffSeconds(retryAfterSeconds: retryAfterSeconds, resetAt: resetAt)
+            updateRepositoryStatus(
+                repo.fullName,
+                lifecycleState: .backingOff,
+                consecutiveFailures: repositoryStatuses[repo.fullName]?.consecutiveFailures ?? 0,
+                failureKind: .rateLimited,
+                errorMessage: message,
+                nextRetryAt: Date().addingTimeInterval(delaySeconds)
+            )
+        case .transientFailure(let message):
+            let failures = (repositoryStatuses[repo.fullName]?.consecutiveFailures ?? 0) + 1
+            if failures >= maxConsecutiveFailures {
+                await pauseRepositoryAndFallbackToCloud(
+                    repo: repo,
+                    failureKind: .transient,
+                    consecutiveFailures: failures,
+                    message: message
+                )
+                return
+            }
+            let delaySeconds = computeBackoffSeconds(consecutiveFailures: failures, isLongBackoff: false)
+            updateRepositoryStatus(
+                repo.fullName,
+                lifecycleState: .backingOff,
+                consecutiveFailures: failures,
+                failureKind: .transient,
+                errorMessage: message,
+                nextRetryAt: Date().addingTimeInterval(delaySeconds)
+            )
+        }
+    }
+
     // MARK: - Ephemeral Runner Loop
 
     private func startEphemeralLoop(for repo: Repository, binary: InstalledRunnerBinary) {
@@ -782,6 +1161,7 @@ public actor RunnerCoordinator {
             guard let self else { return }
             var completedCycles = 0
             var consecutiveFailures = 0
+            var consecutiveRateLimits = 0
 
             while !Task.isCancelled {
                 let enabled = await self.isGlobalSwitchEnabled
@@ -812,6 +1192,7 @@ public actor RunnerCoordinator {
                 switch outcome {
                 case .succeeded:
                     consecutiveFailures = 0
+                    consecutiveRateLimits = 0
                     await self.updateRepositoryStatus(
                         repo.fullName,
                         lifecycleState: .active,
@@ -854,9 +1235,9 @@ public actor RunnerCoordinator {
                     )
                     return
 
-                case .rateLimited(let message):
-                    consecutiveFailures += 1
-                    if consecutiveFailures >= self.maxConsecutiveFailures {
+                case .rateLimited(let message, let retryAfterSeconds, let resetAt):
+                    consecutiveRateLimits += 1
+                    if consecutiveRateLimits >= Self.maxConsecutiveRateLimits {
                         await self.pauseRepositoryAndFallbackToCloud(
                             repo: repo,
                             failureKind: .rateLimited,
@@ -865,7 +1246,10 @@ public actor RunnerCoordinator {
                         )
                         return
                     }
-                    let delaySeconds = self.computeBackoffSeconds(consecutiveFailures: consecutiveFailures, isLongBackoff: true)
+                    let delaySeconds = self.computeRateLimitBackoffSeconds(
+                        retryAfterSeconds: retryAfterSeconds,
+                        resetAt: resetAt
+                    )
                     let retryAt = Date().addingTimeInterval(delaySeconds)
                     await self.updateRepositoryStatus(
                         repo.fullName,
@@ -924,12 +1308,32 @@ public actor RunnerCoordinator {
         return min(jittered, Self.maxBackoffSeconds)
     }
 
-    private func runSingleEphemeralCycle(for repo: Repository, binary: InstalledRunnerBinary) async -> EphemeralCycleOutcome {
+    private nonisolated func computeRateLimitBackoffSeconds(
+        retryAfterSeconds: TimeInterval?,
+        resetAt: Date?,
+        now: Date = Date()
+    ) -> Double {
+        let rawSeconds: Double
+        if let retryAfterSeconds {
+            rawSeconds = retryAfterSeconds
+        } else if let resetAt {
+            rawSeconds = resetAt.timeIntervalSince(now)
+        } else {
+            rawSeconds = Self.maxBackoffSeconds
+        }
+        return min(Self.maxRateLimitBackoffSeconds, max(Self.minRateLimitBackoffSeconds, rawSeconds))
+    }
+
+    private func runSingleEphemeralCycle(
+        for repo: Repository,
+        binary: InstalledRunnerBinary,
+        targetJob: QueuedActionsJob? = nil
+    ) async -> EphemeralCycleOutcome {
         let shortID = String(UUID().uuidString.prefix(8)).lowercased()
         let runID = "run-\(Int(Date().timeIntervalSince1970))-\(shortID)"
         let runnerName = "mac-local-\(repo.name)-\(shortID)"
         let cycleStartedAt = Date()
-        let actionsURL = repo.htmlURL.appendingPathComponent("actions")
+        let actionsURL = targetJob?.htmlURL ?? repo.htmlURL.appendingPathComponent("actions")
 
         var createdSandboxLayout: SandboxLayout?
         var acquiredSlot = false
@@ -960,22 +1364,14 @@ public actor RunnerCoordinator {
             }.value
 
             if !preflight.isSufficient {
-                let availText = preflight.availableBytes.map(StorageManager.formatBytes) ?? "unknown"
+                let availText = preflight.availableBytes.map(StorageManager.formatBytes) ?? "未知"
                 let reqText = StorageManager.formatBytes(preflight.requiredBytes)
-                let msg = "Insufficient free disk space (\(availText) available, \(reqText) required). Clean up storage before retrying."
+                let msg = "磁盘可用空间不足（当前可用 \(availText)，至少需要 \(reqText)）。请先清理存储空间后重试。"
                 appendLog(.error, source: repo.fullName, message: msg, runID: runID)
                 return .diskSpaceLow(msg)
             }
 
-            // 2. 先申请注册令牌，在验证凭据与网络可达后再创建沙箱与复制 Runner 二进制，避免故障期间无效磁盘 I/O
-            let regToken = try await apiClient.createRegistrationToken(owner: repo.owner.login, repo: repo.name)
-            sensitiveSecrets.append(regToken.token)
-
-            guard isGlobalSwitchEnabled && !Task.isCancelled else {
-                return .cancelled
-            }
-
-            // 3. 获取全局并发槽位（超限时进入 .queued 排队状态）
+            // 2. 先获取全局并发槽位（超限时进入 .queued 排队状态），避免排队期间提前申请注册令牌导致过期
             let currentInUse = await slotPool.currentInUse
             if currentInUse >= settings.maxConcurrentRunners {
                 updateRepositoryStatus(
@@ -990,6 +1386,15 @@ public actor RunnerCoordinator {
             try await slotPool.acquire()
             acquiredSlot = true
             activeConcurrencyCount = await slotPool.currentInUse
+
+            guard isGlobalSwitchEnabled && !Task.isCancelled else {
+                await releaseSlotIfNeeded()
+                return .cancelled
+            }
+
+            // 3. 拿到并发槽位后再申请短期注册令牌，并在验证凭据与网络可达后创建沙箱与复制 Runner 二进制
+            let regToken = try await apiClient.createRegistrationToken(owner: repo.owner.login, repo: repo.name)
+            sensitiveSecrets.append(regToken.token)
 
             guard isGlobalSwitchEnabled && !Task.isCancelled else {
                 await releaseSlotIfNeeded()
@@ -1232,17 +1637,23 @@ public actor RunnerCoordinator {
                 return .authExpired(sanitizedMessage)
             case .notFound:
                 return .repositoryFatal(sanitizedMessage)
+            case .rateLimited(_, _, let retryAfterSeconds, let resetAt):
+                return .rateLimited(
+                    message: sanitizedMessage,
+                    retryAfterSeconds: retryAfterSeconds,
+                    resetAt: resetAt
+                )
             case .httpError(let statusCode, let message):
                 if statusCode == 401 {
                     return .authExpired(sanitizedMessage)
                 }
                 if statusCode == 429 {
-                    return .rateLimited(sanitizedMessage)
+                    return .rateLimited(message: sanitizedMessage, retryAfterSeconds: nil, resetAt: nil)
                 }
                 if statusCode == 403 {
                     let lower = message.lowercased()
                     if lower.contains("rate limit") || lower.contains("secondary rate") || lower.contains("abuse") {
-                        return .rateLimited(sanitizedMessage)
+                        return .rateLimited(message: sanitizedMessage, retryAfterSeconds: nil, resetAt: nil)
                     }
                     return .repositoryFatal(sanitizedMessage)
                 }
@@ -1258,14 +1669,43 @@ public actor RunnerCoordinator {
     }
 
     private func handleGlobalAuthFailure(sourceRepo: String, message: String) async {
-        globalAlertMessage = "GitHub authentication expired or unauthorized: \(message)"
-        appendLog(.error, source: "Coordinator", message: "401 authentication failure detected on \(sourceRepo); pausing all repository loops.")
+        globalAlertMessage = "GitHub 身份认证已过期或权限不足：\(message)"
+        appendLog(.error, source: "协调器", message: "在 \(sourceRepo) 检测到 401 鉴权失效，正在立即熔断全部仓库并复位运行器状态。")
 
-        // 取消全部其他仓库循环，避免 401 令牌风暴
-        for (repoName, task) in repoLoopTasks where repoName != sourceRepo {
+        isGlobalSwitchEnabled = false
+        isDraining = false
+
+        // 取消按需调度器与全部仓库循环，避免 401 令牌风暴
+        onDemandSchedulerTask?.cancel()
+        onDemandSchedulerTask = nil
+        for (_, task) in repoLoopTasks {
             task.cancel()
         }
         repoLoopTasks.removeAll()
+        repoETags.removeAll()
+        dispatchedJobIDs.removeAll()
+
+        // 终止并等待所有仍在运行的活跃子进程退出，清空会话与持久化清单
+        let sessionsToStop = Array(activeSessions.values)
+        var handlesToAwait: [(session: ActiveRunnerSession, handle: any RunningProcessHandle)] = []
+        for session in sessionsToStop {
+            if let handle = activeHandles.removeValue(forKey: session.id) {
+                handle.terminate()
+                handlesToAwait.append((session, handle))
+            }
+        }
+        if !handlesToAwait.isEmpty {
+            let graceNanoseconds = UInt64(min(max(1, settings.terminationGracePeriodSeconds), 3)) * 1_000_000_000
+            _ = await terminateHandlesConcurrently(handlesToAwait, gracePeriodNanoseconds: graceNanoseconds)
+        }
+        if settings.autoCleanupAfterJob {
+            for session in sessionsToStop {
+                try? await storageManager.removeSandboxAsync(runID: session.id)
+            }
+        }
+        activeSessions.removeAll()
+        activeConcurrencyCount = 0
+        await clearRunManifestSerialized()
 
         for repo in managedRepositories {
             repositoryStatuses[repo.fullName] = RepositoryHealthStatus(
@@ -1611,6 +2051,16 @@ public actor RunnerCoordinator {
     }
 
     private func persistRunManifest() {
+        let storage = storageManager
+        guard isGlobalSwitchEnabled || !activeSessions.isEmpty else {
+            let previousTask = runManifestPersistenceTask
+            previousTask?.cancel()
+            runManifestPersistenceTask = Task.detached(priority: .utility) {
+                await previousTask?.value
+                storage.clearRunManifest()
+            }
+            return
+        }
         let entries = activeSessions.values.map { session in
             RunnerRunManifestEntry(
                 runID: session.id,
@@ -1625,10 +2075,20 @@ public actor RunnerCoordinator {
             activeEntries: entries,
             updatedAt: Date()
         )
-        let storage = storageManager
-        Task.detached(priority: .utility) {
+        let previousTask = runManifestPersistenceTask
+        runManifestPersistenceTask = Task.detached(priority: .utility) {
+            await previousTask?.value
+            guard !Task.isCancelled else { return }
             storage.saveRunManifest(manifest)
         }
+    }
+
+    private func clearRunManifestSerialized() async {
+        let previousTask = runManifestPersistenceTask
+        previousTask?.cancel()
+        runManifestPersistenceTask = nil
+        await previousTask?.value
+        storageManager.clearRunManifest()
     }
 
     private func appendLogEntry(_ level: LogLevel, source: String, message: String, runID: String? = nil) {

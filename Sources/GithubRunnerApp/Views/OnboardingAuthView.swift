@@ -4,6 +4,7 @@ import GithubRunnerCore
 struct OnboardingAuthView: View {
     @EnvironmentObject private var appState: AppState
     @State private var tokenInput = ""
+    @FocusState private var isTokenFieldFocused: Bool
 
     var body: some View {
         VStack(spacing: 24) {
@@ -15,10 +16,10 @@ struct OnboardingAuthView: View {
                     iconSize: 30
                 )
 
-                Text("GithubRunner for macOS")
+                Text("GithubRunner 本地运行器")
                     .font(.largeTitle.weight(.bold))
 
-                Text("在本地 Mac 上高速执行 macOS GitHub Actions 构建任务，闲置或离线时自动无缝回退至 GitHub 云端运行器。")
+                Text("在本地 Mac 上高速执行 macOS GitHub Actions 构建作业，闲置或离线时自动无缝回退至 GitHub 云端运行器。")
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -32,8 +33,24 @@ struct OnboardingAuthView: View {
                         subtitle: "访问令牌将安全保存在 macOS 登录钥匙串中。"
                     )
 
+                    if appState.hasSavedToken {
+                        InlineBanner(
+                            message: "检测到钥匙串中已保存 GitHub 访问令牌，上次自动恢复会话未成功，可直接重试连接。",
+                            systemImage: "key.fill",
+                            tint: .blue,
+                            actionTitle: "重试恢复会话",
+                            actionDisabled: appState.isAuthenticating || appState.isRestoringSession,
+                            onAction: {
+                                Task { await appState.retryRestoreSession() }
+                            },
+                            compact: true
+                        )
+                    }
+
                     SecureField("粘贴 GitHub 个人访问令牌（ghp_...）", text: $tokenInput)
                         .textFieldStyle(.roundedBorder)
+                        .focused($isTokenFieldFocused)
+                        .accessibilityLabel("GitHub 个人访问令牌")
                         .onSubmit {
                             Task { await appState.authenticate(token: tokenInput) }
                         }
@@ -43,6 +60,7 @@ struct OnboardingAuthView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.top, 1)
+                            .accessibilityHidden(true)
                         Text("经典 PAT 需包含 repo 与 workflow 权限；也可直接从本机已登录的 GitHub CLI（gh）一键导入。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -54,10 +72,15 @@ struct OnboardingAuthView: View {
                             message: error,
                             systemImage: "exclamationmark.triangle.fill",
                             tint: .red,
+                            actionTitle: appState.authErrorAction?.buttonTitle,
+                            onAction: appState.authErrorAction.map { action in
+                                { appState.handleRecoveryAction(action) }
+                            },
                             details: appState.authErrorDetails,
                             onDismiss: {
                                 appState.authError = nil
                                 appState.authErrorDetails = []
+                                appState.authErrorAction = nil
                             }
                         )
                     }
@@ -105,6 +128,10 @@ struct OnboardingAuthView: View {
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppSurface.windowBackground)
+        .onAppear {
+            guard !appState.isAuthenticating, appState.authError == nil else { return }
+            isTokenFieldFocused = true
+        }
     }
 
     private func stepBadge(number: String, title: String, subtitle: String) -> some View {

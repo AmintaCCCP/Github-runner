@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import GithubRunnerCore
 
@@ -31,9 +32,10 @@ struct SettingsView: View {
         .frame(minWidth: 560, maxWidth: 560, minHeight: 560)
         .onAppear {
             runnerLabelDraft = appState.settings.runnerLabel
-            appState.refreshFinderAutomationStatus()
-            appState.refreshLaunchAtLoginStatus()
-            Task { await appState.refreshNotificationStatus() }
+            refreshAllSystemPermissions()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshAllSystemPermissions()
         }
         .alert("确认修改运行器标签？", isPresented: $showLabelChangeConfirmation) {
             Button("取消", role: .cancel) {}
@@ -49,7 +51,7 @@ struct SettingsView: View {
                 Task { await appState.signOut() }
             }
         } message: {
-            Text(signOutWarningMessage)
+            Text(SemanticCopy.signOutWarningMessage(snapshot: appState.coordinatorSnapshot))
         }
     }
 
@@ -121,6 +123,32 @@ struct SettingsView: View {
 
             Toggle("每次作业完成后自动清理临时沙箱", isOn: $appState.settings.autoCleanupAfterJob)
                 .help("作业完成后自动删除对应的工作目录、临时文件、SwiftPM/Clang 缓存与 DerivedData。")
+
+            Toggle("停止运行器时默认优雅排空正在执行的作业", isOn: $appState.settings.gracefulDrainByDefault)
+                .help("开启后关闭总开关会先将路由切回云端并等待当前作业完成；必要时仍可在仪表盘或菜单栏点击强制停止。")
+
+            Stepper(
+                value: $appState.settings.maxConcurrentRunners,
+                in: 1...8
+            ) {
+                Text("最大并发本地运行器数量：\(appState.settings.maxConcurrentRunners)")
+            }
+            .help("限制同时在本机运行的临时运行器上限，避免过多并行构建导致内存与 CPU 过载。")
+
+            Stepper(
+                value: $appState.settings.maxStorageBudgetGB,
+                in: 5...200,
+                step: 5
+            ) {
+                Text("本地存储空间配额上限：\(Int(appState.settings.maxStorageBudgetGB)) GB")
+            }
+
+            Stepper(
+                value: $appState.settings.sandboxRetentionDays,
+                in: 1...30
+            ) {
+                Text("非活跃沙箱最长保留天数：\(appState.settings.sandboxRetentionDays) 天")
+            }
         } header: {
             Text("沙箱保护与磁盘维护")
         }
@@ -165,13 +193,20 @@ struct SettingsView: View {
                     Text("电池电量低于 \(appState.integrationPreferences.lowBatteryThresholdPercent)% 时自动暂停")
                 }
             }
+            .disabled(appState.integrationPreferences.pauseOnBatteryPower)
+
+            if appState.integrationPreferences.pauseOnBatteryPower {
+                Text("已开启“切换为电池供电时自动暂停”，低电量百分比阈值当前无需单独生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             Toggle("插电或系统唤醒后自动恢复本地运行器", isOn: $appState.integrationPreferences.autoResumeOnACPower)
                 .help("仅当此前由休眠或电源策略自动暂停时生效，不会覆盖用户手动关闭的开关。")
         } header: {
             Text("电源守卫与防休眠")
         } footer: {
-            Text("合盖或进入休眠前会自动将受管仓库切换回 GitHub 云端运行器，避免构建任务在云端无限排队。")
+            Text("合盖或进入休眠前会自动将已接管仓库切换回 GitHub 云端运行器，避免构建任务在云端无限排队。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -210,16 +245,26 @@ struct SettingsView: View {
                     message: error,
                     systemImage: "exclamationmark.triangle.fill",
                     tint: .orange,
+                    details: appState.launchAtLoginErrorDetails,
                     onDismiss: {
                         appState.launchAtLoginError = nil
+                        appState.launchAtLoginErrorDetails = []
                     },
                     compact: true
                 )
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 Button("打开系统登录项设置") {
                     appState.openLoginItemsSettings()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    appState.refreshLaunchAtLoginStatus()
+                } label: {
+                    Label("刷新状态", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -238,7 +283,7 @@ struct SettingsView: View {
                         showDot: appState.notificationPermissionStatus.isAuthorized,
                         tint: notificationStatusTint
                     )
-                    if !appState.notificationPermissionStatus.isAuthorized {
+                    if appState.notificationPermissionStatus == .notDetermined || appState.notificationPermissionStatus == .unknown {
                         Button("申请通知权限") {
                             Task { await appState.requestNotificationPermission() }
                         }
@@ -251,7 +296,28 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    Button {
+                        Task { await appState.refreshNotificationStatus() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("刷新通知权限状态")
+                    .accessibilityLabel("刷新通知权限状态")
                 }
+            }
+
+            if appState.notificationPermissionStatus == .denied {
+                InlineBanner(
+                    message: "系统已拒绝 GithubRunner 的通知权限，请点击“打开通知设置”手动重新允许通知。",
+                    systemImage: "bell.slash.fill",
+                    tint: .orange,
+                    actionTitle: "打开通知设置",
+                    onAction: {
+                        appState.openNotificationSettings()
+                    },
+                    compact: true
+                )
             }
 
             Text(appState.notificationPermissionStatus.detail)
@@ -403,15 +469,9 @@ struct SettingsView: View {
         }
     }
 
-    private var signOutWarningMessage: String {
-        let snapshot = appState.coordinatorSnapshot
-        let activeCount = snapshot.activeSessions.count
-        if snapshot.isGlobalSwitchEnabled && activeCount > 0 {
-            return "当前本地运行器已开启，并有 \(activeCount) 个活跃会话。退出登录将立即停止所有本地运行器、将托管仓库切回 GitHub 云端运行器，并从钥匙串移除访问令牌。"
-        }
-        if snapshot.isGlobalSwitchEnabled {
-            return "当前本地运行器已开启。退出登录将关闭本地接管、切回 GitHub 云端运行器，并从钥匙串移除访问令牌。"
-        }
-        return "退出登录将从 macOS 钥匙串移除已保存的 GitHub 访问令牌并清空当前会话数据。"
+    private func refreshAllSystemPermissions() {
+        appState.refreshFinderAutomationStatus()
+        appState.refreshLaunchAtLoginStatus()
+        Task { await appState.refreshNotificationStatus() }
     }
 }

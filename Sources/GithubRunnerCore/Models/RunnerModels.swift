@@ -150,6 +150,7 @@ public struct ActiveRunnerSession: Identifiable, Equatable, Sendable {
 
 public enum RepositoryLifecycleState: String, Codable, Equatable, Sendable {
     case active
+    case standby
     case queued
     case backingOff
     case draining
@@ -567,5 +568,161 @@ public struct CleanupResult: Equatable, Sendable {
         self.reclaimedBytes = reclaimedBytes
         self.errors = errors
         self.removedBinaryVersions = removedBinaryVersions
+    }
+}
+
+/// 运行器二进制包下载与安装阶段。
+public enum RunnerBinaryDownloadStage: String, Codable, Equatable, Sendable {
+    case checkingRelease
+    case downloading
+    case verifying
+    case extracting
+    case completed
+    case fallbackToCache
+    case cancelled
+    case failed
+
+    public var displayTitle: String {
+        switch self {
+        case .checkingRelease: return "正在检查运行器最新版本"
+        case .downloading: return "正在下载运行器安装包"
+        case .verifying: return "正在校验安装包 SHA-256 完整性"
+        case .extracting: return "正在解压运行器安装包"
+        case .completed: return "运行器就绪"
+        case .fallbackToCache: return "已回退至本地缓存版本"
+        case .cancelled: return "已取消下载"
+        case .failed: return "下载或校验失败"
+        }
+    }
+}
+
+/// 运行器二进制包结构化下载进度模型。
+public struct RunnerBinaryDownloadProgress: Equatable, Sendable {
+    public let version: String?
+    public let stage: RunnerBinaryDownloadStage
+    public let downloadedBytes: Int64
+    public let totalBytes: Int64?
+    public let progressFraction: Double?
+    public let retryAttempt: Int
+    public let maxRetryAttempts: Int
+    public let message: String
+    public let fallbackReason: String?
+
+    public var isInProgress: Bool {
+        switch stage {
+        case .checkingRelease, .downloading, .verifying, .extracting:
+            return true
+        case .completed, .fallbackToCache, .cancelled, .failed:
+            return false
+        }
+    }
+
+    public init(
+        version: String? = nil,
+        stage: RunnerBinaryDownloadStage,
+        downloadedBytes: Int64 = 0,
+        totalBytes: Int64? = nil,
+        progressFraction: Double? = nil,
+        retryAttempt: Int = 0,
+        maxRetryAttempts: Int = 0,
+        message: String,
+        fallbackReason: String? = nil
+    ) {
+        self.version = version
+        self.stage = stage
+        self.downloadedBytes = max(0, downloadedBytes)
+        self.totalBytes = totalBytes
+        if let progressFraction {
+            self.progressFraction = min(1.0, max(0.0, progressFraction))
+        } else if let totalBytes, totalBytes > 0 {
+            self.progressFraction = min(1.0, max(0.0, Double(max(0, downloadedBytes)) / Double(totalBytes)))
+        } else {
+            self.progressFraction = nil
+        }
+        self.retryAttempt = max(0, retryAttempt)
+        self.maxRetryAttempts = max(0, maxRetryAttempts)
+        self.message = message
+        self.fallbackReason = fallbackReason
+    }
+}
+
+/// 跨平台无障碍中文摘要纯函数格式化器（供 macOS UI 与 Linux 单元测试共同复用）。
+public enum AccessibilityCopyFormatter {
+    /// 生成菜单栏图标的动态中文无障碍状态值。
+    public static func menuBarStatusValue(
+        isAuthenticated: Bool,
+        isGlobalSwitchEnabled: Bool,
+        isDraining: Bool = false,
+        isNetworkOffline: Bool = false,
+        activeSessionCount: Int = 0,
+        runningJobCount: Int = 0,
+        queuedRepositoryCount: Int = 0,
+        hasGlobalAlert: Bool = false,
+        downloadProgress: RunnerBinaryDownloadProgress? = nil
+    ) -> String {
+        guard isAuthenticated else {
+            return "未登录 GitHub"
+        }
+        if hasGlobalAlert {
+            return "需要处理全局告警"
+        }
+        if isNetworkOffline {
+            return "网络已断开，等待恢复"
+        }
+        if let downloadProgress, downloadProgress.isInProgress {
+            if let fraction = downloadProgress.progressFraction {
+                let pct = Int((fraction * 100).rounded())
+                return "\(downloadProgress.stage.displayTitle)，已完成 \(pct)%"
+            }
+            return downloadProgress.stage.displayTitle
+        }
+        if isDraining {
+            return "正在优雅排空，剩余 \(max(runningJobCount, activeSessionCount)) 个作业"
+        }
+        if !isGlobalSwitchEnabled {
+            return "本地运行器已关闭"
+        }
+        if runningJobCount > 0 {
+            if queuedRepositoryCount > 0 {
+                return "正在执行 \(runningJobCount) 个作业，另有 \(queuedRepositoryCount) 个仓库排队等待槽位"
+            }
+            return "正在执行 \(runningJobCount) 个作业"
+        }
+        if activeSessionCount > 0 {
+            return "运行器启动中，共 \(activeSessionCount) 个活跃会话"
+        }
+        if queuedRepositoryCount > 0 {
+            return "已有 \(queuedRepositoryCount) 个仓库排队等待并发槽位"
+        }
+        return "已开启，按需待命中"
+    }
+
+    /// 生成存储分布条的中文无障碍摘要。
+    public static func storageDistributionSummary(breakdown: StorageBreakdown) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        let total = formatter.string(fromByteCount: breakdown.totalBytes)
+        let binaries = formatter.string(fromByteCount: breakdown.runnerBinariesBytes)
+        let active = formatter.string(fromByteCount: breakdown.activeSandboxesBytes)
+        let reclaimable = formatter.string(fromByteCount: breakdown.reclaimableSandboxesBytes)
+        let logs = formatter.string(fromByteCount: breakdown.logsBytes)
+        var summary = "总占用 \(total)，其中运行器二进制 \(binaries)，活跃沙箱 \(active)，可回收沙箱 \(reclaimable)，运行日志 \(logs)"
+        if let available = breakdown.volumeAvailableBytes {
+            summary += "，磁盘可用空间 \(formatter.string(fromByteCount: available))"
+        }
+        return summary
+    }
+
+    /// 生成单项存储分类卡片的中文无障碍标签。
+    public static func storageCategoryAccessibilityValue(
+        title: String,
+        bytes: Int64,
+        totalBytes: Int64
+    ) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        let sizeText = formatter.string(fromByteCount: bytes)
+        let pct = totalBytes > 0 ? Int((Double(bytes) / Double(totalBytes) * 100.0).rounded()) : 0
+        return "\(title)，占用 \(sizeText)，约占总空间的 \(pct)%"
     }
 }

@@ -79,9 +79,11 @@ struct StatusPill: View {
                 Circle()
                     .fill(tint)
                     .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
             } else if let systemImage {
                 Image(systemName: systemImage)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
+                    .accessibilityHidden(true)
             }
             Text(title)
                 .font(monospaced ? .caption2.monospaced().weight(.medium) : .caption2.weight(.semibold))
@@ -96,6 +98,7 @@ struct StatusPill: View {
             Capsule()
                 .strokeBorder(tint.opacity(0.24), lineWidth: 0.5)
         )
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -182,6 +185,7 @@ struct InlineBanner: View {
                     .font((compact ? Font.caption : Font.callout).weight(.semibold))
                     .foregroundStyle(tint)
                     .padding(.top, 1)
+                    .accessibilityHidden(true)
 
                 Text(message)
                     .font(compact ? .caption : .callout)
@@ -223,17 +227,20 @@ struct InlineBanner: View {
             if !details.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     if isShowingDetails {
-                        VStack(alignment: .leading, spacing: 3) {
-                            ForEach(Array(details.enumerated()), id: \.offset) { _, line in
-                                Text(line)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(.primary.opacity(0.85))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .textSelection(.enabled)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(Array(details.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(.primary.opacity(0.85))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
+                                }
                             }
+                            .padding(10)
                         }
-                        .padding(10)
+                        .frame(maxHeight: 160)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(AppSurface.cardFill.opacity(0.75))
@@ -266,6 +273,56 @@ struct InlineBanner: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(tint.opacity(0.28), lineWidth: 1)
         )
+    }
+}
+
+// MARK: - 共享磁盘清理结果横幅
+
+struct CleanupResultBanner: View {
+    let cleanup: CleanupResult
+    let isCleaning: Bool
+    var detailsExpandedByDefault: Bool = false
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        let formattedReclaimed = StorageManager.formatBytes(cleanup.reclaimedBytes)
+        let removedCount = cleanup.removedSandboxIDs.count
+        let errorCount = cleanup.errors.count
+        let localizedErrors = cleanup.errors.map { SemanticCopy.formatCleanupError($0) }
+
+        if cleanup.errors.isEmpty {
+            InlineBanner(
+                message: "已释放 \(formattedReclaimed)（清理 \(removedCount) 个沙箱），活跃作业未受影响（跳过 \(cleanup.skippedActiveSandboxIDs.count) 个）。",
+                systemImage: "sparkles",
+                tint: .green,
+                onDismiss: onDismiss
+            )
+        } else if removedCount > 0 || cleanup.reclaimedBytes > 0 {
+            InlineBanner(
+                message: "已释放 \(formattedReclaimed)（清理 \(removedCount) 个沙箱），但有 \(errorCount) 项删除失败。活跃作业未受影响。",
+                systemImage: "exclamationmark.triangle.fill",
+                tint: .orange,
+                actionTitle: "重试清理",
+                actionDisabled: isCleaning,
+                onAction: onRetry,
+                details: localizedErrors,
+                detailsExpandedByDefault: detailsExpandedByDefault,
+                onDismiss: onDismiss
+            )
+        } else {
+            InlineBanner(
+                message: "清理失败：共有 \(errorCount) 项未能删除。请检查是否有进程正在占用相关文件后重试。",
+                systemImage: "xmark.octagon.fill",
+                tint: .red,
+                actionTitle: "重试清理",
+                actionDisabled: isCleaning,
+                onAction: onRetry,
+                details: localizedErrors,
+                detailsExpandedByDefault: detailsExpandedByDefault,
+                onDismiss: onDismiss
+            )
+        }
     }
 }
 
@@ -308,29 +365,54 @@ struct MetricTile: View {
     var subtitle: String? = nil
     let systemImage: String
     let tint: Color
+    var onTap: (() -> Void)? = nil
 
     var body: some View {
+        Group {
+            if let onTap {
+                Button(action: onTap) {
+                    tileContent
+                }
+                .buttonStyle(.plain)
+                .contentShape(Rectangle())
+            } else {
+                tileContent
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(subtitle.map { "\(title)：\(value)，\($0)" } ?? "\(title)：\(value)")
+        .accessibilityAddTraits(onTap != nil ? .isButton : [])
+    }
+
+    private var tileContent: some View {
         SurfaceCard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: systemImage)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.callout.weight(.semibold))
                         .foregroundStyle(tint)
                         .frame(width: 26, height: 26)
                         .background(
                             tint.opacity(0.14),
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                         )
+                        .accessibilityHidden(true)
                     Text(title)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 0)
+                    if onTap != nil {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(value)
-                        .font(.system(size: 24, weight: .semibold, design: .rounded).monospacedDigit())
+                        .font(.title2.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
@@ -365,5 +447,6 @@ struct IconBadge: View {
                 RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
                     .strokeBorder(tint.opacity(0.22), lineWidth: 0.75)
             )
+            .accessibilityHidden(true)
     }
 }

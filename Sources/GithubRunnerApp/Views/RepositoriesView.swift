@@ -3,6 +3,7 @@ import GithubRunnerCore
 
 struct RepositoriesView: View {
     @EnvironmentObject private var appState: AppState
+    @State private var lookupInput = ""
 
     var body: some View {
         let displayedRepos = appState.filteredRepoStates
@@ -32,6 +33,35 @@ struct RepositoriesView: View {
                 .padding(.top, 16)
             }
 
+            if !appState.repoInspectionFailures.isEmpty {
+                let hasUnauthorized = appState.repoInspectionFailures.contains(where: \.isUnauthorized)
+                let failureDetails = appState.repoInspectionFailures.map {
+                    "\($0.repository.fullName)：\($0.errorDescription)"
+                }
+                InlineBanner(
+                    message: hasUnauthorized
+                        ? "部分仓库因访问令牌权限不足或已失效而无法扫描（共 \(appState.repoInspectionFailures.count) 个），建议重新登录或检查令牌权限。"
+                        : "有 \(appState.repoInspectionFailures.count) 个仓库未能完成工作流扫描，其余仓库已正常加载。",
+                    systemImage: hasUnauthorized ? "key.slash.fill" : "exclamationmark.triangle.fill",
+                    tint: hasUnauthorized ? .red : .orange,
+                    actionTitle: hasUnauthorized ? "重新登录" : "重新扫描",
+                    actionDisabled: !hasUnauthorized && appState.isLoadingRepos,
+                    onAction: {
+                        if hasUnauthorized {
+                            Task { await appState.signOut() }
+                        } else {
+                            Task { await appState.refreshRepositories() }
+                        }
+                    },
+                    details: failureDetails,
+                    onDismiss: {
+                        appState.repoInspectionFailures = []
+                    }
+                )
+                .padding(.horizontal, 24)
+                .padding(.top, 12)
+            }
+
             if appState.isLoadingRepos && appState.repoStates.isEmpty {
                 VStack(spacing: 12) {
                     ProgressView()
@@ -42,17 +72,36 @@ struct RepositoriesView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if displayedRepos.isEmpty {
-                ContentUnavailableView(
-                    "未找到匹配的仓库",
-                    systemImage: "magnifyingglass",
-                    description: Text("请尝试清空搜索关键词、切换筛选条件或点击右上角刷新仓库列表。")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptyStateView
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
                         ForEach(displayedRepos) { state in
                             repositoryCard(state)
+                        }
+
+                        if appState.hasMoreRepositories {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    Task { await appState.loadMoreRepositories() }
+                                } label: {
+                                    if appState.isLoadingMoreRepos {
+                                        HStack(spacing: 6) {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                            Text("正在加载更多仓库…")
+                                        }
+                                    } else {
+                                        Label("加载更多仓库", systemImage: "arrow.down.circle")
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(appState.isLoadingMoreRepos || appState.isLoadingRepos)
+                                Spacer()
+                            }
+                            .padding(.top, 4)
                         }
                     }
                     .padding(24)
@@ -75,6 +124,61 @@ struct RepositoriesView: View {
         }
     }
 
+    @ViewBuilder
+    private var emptyStateView: some View {
+        let trimmedQuery = appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQuery.isEmpty {
+            ContentUnavailableView {
+                Label("未找到匹配“\(trimmedQuery)”的仓库", systemImage: "magnifyingglass")
+            } description: {
+                Text("可以清空搜索词、查看全部仓库，或按 owner/repo 全名直接向 GitHub 查询。")
+            } actions: {
+                Button("清空搜索") {
+                    appState.searchQuery = ""
+                }
+                .buttonStyle(.bordered)
+
+                if trimmedQuery.contains("/") {
+                    Button("按全名直达查找") {
+                        Task { await appState.lookupRepository(fullName: trimmedQuery) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(appState.isLookingUpRepo)
+                }
+            }
+        } else if appState.selectedRepoFilter != .all && !appState.repoStates.isEmpty {
+            ContentUnavailableView {
+                Label(
+                    appState.selectedRepoFilter == .managed ? "尚未接管任何仓库" : "当前筛选下暂无 macOS 工作流仓库",
+                    systemImage: "line.3.horizontal.decrease.circle"
+                )
+            } description: {
+                Text(
+                    appState.selectedRepoFilter == .managed
+                        ? "请切换到“macOS 工作流”或“全部”标签，为目标工作流发起一次性接管 PR 并在 GitHub 合并。"
+                        : "当前已加载的仓库中未检测到 macOS 工作流，可切换至“全部”查看或通过上方输入框按 owner/repo 直达查找。"
+                )
+            } actions: {
+                Button("查看全部仓库") {
+                    appState.selectedRepoFilter = .all
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        } else {
+            ContentUnavailableView {
+                Label("尚未发现可访问的 GitHub 仓库", systemImage: "folder.badge.questionmark")
+            } description: {
+                Text("请确认当前访问令牌包含 repo 权限，或点击下方按钮重新同步仓库列表。")
+            } actions: {
+                Button("重新同步") {
+                    Task { await appState.refreshRepositories() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(appState.isLoadingRepos)
+            }
+        }
+    }
+
     private var filterHeaderBar: some View {
         let managedCount = appState.repoStates.filter(\.hasManagedWorkflows).count
         let macOSCount = appState.repoStates.filter(\.hasMacOSWorkflows).count
@@ -88,7 +192,32 @@ struct RepositoriesView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .accessibilityLabel("仓库筛选")
-            .frame(maxWidth: 320)
+            .frame(maxWidth: 300)
+
+            HStack(spacing: 6) {
+                TextField("直达 owner/repo", text: $lookupInput)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 170)
+                    .accessibilityLabel("按 owner/repo 直达查找仓库")
+                    .onSubmit {
+                        let query = lookupInput
+                        Task { await appState.lookupRepository(fullName: query) }
+                    }
+                Button {
+                    let query = lookupInput
+                    Task { await appState.lookupRepository(fullName: query) }
+                } label: {
+                    if appState.isLookingUpRepo {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("查找")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(lookupInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || appState.isLookingUpRepo)
+            }
 
             Spacer(minLength: 8)
 
@@ -111,14 +240,17 @@ struct RepositoriesView: View {
     }
 
     private func repositoryCard(_ state: RepositoryWorkflowState) -> some View {
-        SurfaceCard(padding: 0) {
+        let healthStatus = appState.coordinatorSnapshot.repositoryStatuses[state.repository.fullName]
+
+        return SurfaceCard(padding: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .center, spacing: 10) {
                     Image(systemName: state.repository.isPrivate ? "lock.fill" : "book.closed")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.callout.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 22, height: 22)
                         .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(state.repository.fullName)
@@ -136,10 +268,47 @@ struct RepositoriesView: View {
 
                     Spacer(minLength: 8)
 
+                    if let healthStatus {
+                        healthLifecycleBadge(healthStatus.lifecycleState)
+                    }
+
                     variableStateBadge(state.variableState)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
+
+                if let healthStatus,
+                   (healthStatus.lifecycleState == .backingOff || healthStatus.lifecycleState == .paused) {
+                    Divider()
+                    HStack(spacing: 10) {
+                        Image(systemName: healthStatus.lifecycleState == .paused ? "pause.circle.fill" : "clock.arrow.circlepath")
+                            .foregroundStyle(healthStatus.lifecycleState == .paused ? .red : .orange)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(healthStatus.lastErrorMessage ?? "该仓库的本地运行器暂时不可用")
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            if let nextRetryAt = healthStatus.nextRetryAt, nextRetryAt > Date() {
+                                HStack(spacing: 4) {
+                                    Text("下次自动重试：")
+                                    Text(nextRetryAt, style: .relative)
+                                }
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button("立即重试") {
+                            Task { await appState.retryRepository(state.repository.fullName) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background((healthStatus.lifecycleState == .paused ? Color.red : Color.orange).opacity(0.08))
+                }
 
                 Divider()
 
@@ -246,6 +415,24 @@ struct RepositoriesView: View {
         case .noMacOSJobs:
             return StatusPill(title: SemanticCopy.workflowStatusBadgeTitle(status), tint: .secondary)
         }
+    }
+
+    private func healthLifecycleBadge(_ state: RepositoryLifecycleState) -> some View {
+        let tint: Color
+        switch state {
+        case .active: tint = .green
+        case .standby: tint = .teal
+        case .queued: tint = .blue
+        case .backingOff: tint = .orange
+        case .draining: tint = .indigo
+        case .paused: tint = .red
+        case .stopped: tint = .secondary
+        }
+        return StatusPill(
+            title: SemanticCopy.lifecycleStateTitle(state),
+            showDot: state == .active || state == .standby,
+            tint: tint
+        )
     }
 
     private func variableStateBadge(_ state: LocalRunnerVariableState) -> some View {

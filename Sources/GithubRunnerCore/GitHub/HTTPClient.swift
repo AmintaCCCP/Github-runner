@@ -30,6 +30,31 @@ public struct HTTPResponse: Equatable, Sendable {
 public protocol HTTPClient: Sendable {
     func send(_ request: URLRequest) async throws -> HTTPResponse
     func download(from url: URL, headers: [String: String]) async throws -> Data
+    func downloadToFile(
+        from url: URL,
+        to destinationURL: URL,
+        headers: [String: String],
+        timeoutInterval: TimeInterval,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    ) async throws
+}
+
+public extension HTTPClient {
+    /// 默认回退实现，确保已有测试桩无需修改即可继续遵循 `HTTPClient`。
+    func downloadToFile(
+        from url: URL,
+        to destinationURL: URL,
+        headers: [String: String],
+        timeoutInterval: TimeInterval = 300,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) async throws {
+        try Task.checkCancellation()
+        let data = try await download(from: url, headers: headers)
+        try Task.checkCancellation()
+        let total = Int64(data.count)
+        try data.write(to: destinationURL, options: .atomic)
+        onProgress?(total, total)
+    }
 }
 
 public final class URLSessionHTTPClient: HTTPClient, Sendable {
@@ -61,9 +86,123 @@ public final class URLSessionHTTPClient: HTTPClient, Sendable {
         guard (200..<300).contains(response.statusCode) else {
             throw GitHubAPIError.httpError(
                 statusCode: response.statusCode,
-                message: String(data: response.body, encoding: .utf8) ?? "Download failed"
+                message: String(data: response.body, encoding: .utf8) ?? "下载失败"
             )
         }
         return response.body
     }
+
+    public func downloadToFile(
+        from url: URL,
+        to destinationURL: URL,
+        headers: [String: String],
+        timeoutInterval: TimeInterval = 300,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) async throws {
+        try Task.checkCancellation()
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = max(10, timeoutInterval)
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try? fm.removeItem(at: destinationURL)
+        }
+
+        #if !canImport(FoundationNetworking)
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw GitHubAPIError.httpError(statusCode: 0, message: "无效的 HTTP 下载响应")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            var errorBytes: [UInt8] = []
+            for try await byte in asyncBytes {
+                errorBytes.append(byte)
+                if errorBytes.count >= 4096 { break }
+            }
+            let message = String(bytes: errorBytes, encoding: .utf8) ?? "下载失败"
+            if http.statusCode == 429 {
+                throw GitHubAPIError.rateLimited(
+                    statusCode: 429,
+                    message: message,
+                    retryAfterSeconds: Self.parseRetryAfter(from: http),
+                    resetAt: nil
+                )
+            }
+            throw GitHubAPIError.httpError(statusCode: http.statusCode, message: message)
+        }
+
+        let expectedTotal: Int64? = http.expectedContentLength > 0 ? http.expectedContentLength : nil
+        guard fm.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let handle = try FileHandle(forWritingTo: destinationURL)
+        var succeeded = false
+        defer {
+            try? handle.close()
+            if !succeeded {
+                try? fm.removeItem(at: destinationURL)
+            }
+        }
+
+        let chunkCapacity = 65_536
+        var buffer = Data()
+        buffer.reserveCapacity(chunkCapacity)
+        var downloaded: Int64 = 0
+        onProgress?(0, expectedTotal)
+
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            buffer.append(byte)
+            if buffer.count >= chunkCapacity {
+                try handle.write(contentsOf: buffer)
+                downloaded += Int64(buffer.count)
+                buffer.removeAll(keepingCapacity: true)
+                onProgress?(downloaded, expectedTotal)
+            }
+        }
+        if !buffer.isEmpty {
+            try Task.checkCancellation()
+            try handle.write(contentsOf: buffer)
+            downloaded += Int64(buffer.count)
+            buffer.removeAll(keepingCapacity: false)
+        }
+        onProgress?(downloaded, expectedTotal ?? downloaded)
+        succeeded = true
+        #else
+        let response = try await send(request)
+        try Task.checkCancellation()
+        guard (200..<300).contains(response.statusCode) else {
+            let message = String(data: response.body, encoding: .utf8) ?? "下载失败"
+            if response.statusCode == 429 {
+                let retryAfter = response.headerValue(for: "Retry-After").flatMap(TimeInterval.init)
+                throw GitHubAPIError.rateLimited(
+                    statusCode: 429,
+                    message: message,
+                    retryAfterSeconds: retryAfter,
+                    resetAt: nil
+                )
+            }
+            throw GitHubAPIError.httpError(statusCode: response.statusCode, message: message)
+        }
+        let total = Int64(response.body.count)
+        try response.body.write(to: destinationURL, options: .atomic)
+        onProgress?(total, total)
+        #endif
+    }
+
+    #if !canImport(FoundationNetworking)
+    private static func parseRetryAfter(from response: HTTPURLResponse) -> TimeInterval? {
+        for (key, value) in response.allHeaderFields where String(describing: key).lowercased() == "retry-after" {
+            let raw = String(describing: value).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let seconds = TimeInterval(raw), seconds >= 0 {
+                return seconds
+            }
+        }
+        return nil
+    }
+    #endif
 }

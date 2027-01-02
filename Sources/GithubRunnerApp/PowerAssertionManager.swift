@@ -112,7 +112,7 @@ public final class PowerAssertionManager {
     private func acquireAssertionIfNeeded() {
         guard !isPreventingSleep else { return }
         var assertionID: IOPMAssertionID = 0
-        let reason = "GithubRunner 正在执行本地 macOS 构建任务" as CFString
+        let reason = "GithubRunner 正在执行本地 macOS 构建作业" as CFString
         let result = IOPMAssertionCreateWithName(
             kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),

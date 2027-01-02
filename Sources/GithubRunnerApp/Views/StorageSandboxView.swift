@@ -6,6 +6,10 @@ struct StorageSandboxView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.openSettings) private var openSettings
     @State private var showSeatbeltPreview = false
+    @State private var showFinderTechnicalDetails = false
+    @State private var clearLogsWhenCleaning = false
+    @State private var sandboxPendingDeletion: SandboxDirectoryInfo?
+    @State private var copiedPolicyFeedback = false
 
     private let breakdownColumns = [
         GridItem(.flexible(), spacing: 12),
@@ -18,7 +22,17 @@ struct StorageSandboxView: View {
                 storageOverviewCard
 
                 if let cleanup = appState.lastCleanupResult {
-                    cleanupResultBanner(cleanup)
+                    CleanupResultBanner(
+                        cleanup: cleanup,
+                        isCleaning: appState.isCleaningStorage,
+                        detailsExpandedByDefault: false,
+                        onRetry: {
+                            appState.runSafeCleanup(clearLogs: clearLogsWhenCleaning)
+                        },
+                        onDismiss: {
+                            appState.lastCleanupResult = nil
+                        }
+                    )
                 }
 
                 sandboxesListSection
@@ -43,7 +57,7 @@ struct StorageSandboxView: View {
             }
             ToolbarItem {
                 Button {
-                    appState.runSafeCleanup(clearLogs: false)
+                    appState.runSafeCleanup(clearLogs: clearLogsWhenCleaning)
                 } label: {
                     if appState.isCleaningStorage {
                         HStack(spacing: 6) {
@@ -56,68 +70,40 @@ struct StorageSandboxView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(appState.isCleaningStorage || appState.storageBreakdown.reclaimableSandboxesBytes == 0)
+                .disabled(
+                    appState.isCleaningStorage ||
+                    (appState.storageBreakdown.reclaimableSandboxesBytes == 0 && !(clearLogsWhenCleaning && appState.storageBreakdown.logsBytes > 0))
+                )
             }
         }
         .onAppear {
             appState.refreshStorage()
             appState.refreshFinderAutomationStatus()
         }
-    }
-
-    @ViewBuilder
-    private func cleanupResultBanner(_ cleanup: CleanupResult) -> some View {
-        let formattedReclaimed = StorageManager.formatBytes(cleanup.reclaimedBytes)
-        let removedCount = cleanup.removedSandboxIDs.count
-        let errorCount = cleanup.errors.count
-
-        if cleanup.errors.isEmpty {
-            InlineBanner(
-                message: "已释放 \(formattedReclaimed)（清理 \(removedCount) 个沙箱），活跃任务未受影响（跳过 \(cleanup.skippedActiveSandboxIDs.count) 个）。",
-                systemImage: "sparkles",
-                tint: .green,
-                onDismiss: {
-                    appState.lastCleanupResult = nil
+        .alert("确认删除此沙箱目录？", isPresented: Binding(
+            get: { sandboxPendingDeletion != nil },
+            set: { if !$0 { sandboxPendingDeletion = nil } }
+        )) {
+            Button("取消", role: .cancel) {
+                sandboxPendingDeletion = nil
+            }
+            Button("删除沙箱", role: .destructive) {
+                if let target = sandboxPendingDeletion {
+                    appState.removeSandbox(runID: target.runID)
                 }
-            )
-        } else if removedCount > 0 || cleanup.reclaimedBytes > 0 {
-            InlineBanner(
-                message: "已释放 \(formattedReclaimed)（清理 \(removedCount) 个沙箱），但有 \(errorCount) 项删除失败。活跃任务未受影响。",
-                systemImage: "exclamationmark.triangle.fill",
-                tint: .orange,
-                actionTitle: "重试清理",
-                actionDisabled: appState.isCleaningStorage,
-                onAction: {
-                    appState.runSafeCleanup(clearLogs: false)
-                },
-                details: cleanup.errors,
-                detailsExpandedByDefault: true,
-                onDismiss: {
-                    appState.lastCleanupResult = nil
-                }
-            )
-        } else {
-            InlineBanner(
-                message: "清理失败：共有 \(errorCount) 项未能删除。请检查是否有进程正在占用相关文件后重试。",
-                systemImage: "xmark.octagon.fill",
-                tint: .red,
-                actionTitle: "重试清理",
-                actionDisabled: appState.isCleaningStorage,
-                onAction: {
-                    appState.runSafeCleanup(clearLogs: false)
-                },
-                details: cleanup.errors,
-                detailsExpandedByDefault: true,
-                onDismiss: {
-                    appState.lastCleanupResult = nil
-                }
-            )
+                sandboxPendingDeletion = nil
+            }
+        } message: {
+            if let target = sandboxPendingDeletion {
+                Text("将永久删除非活跃沙箱“\(target.runID)”（占用 \(StorageManager.formatBytes(target.sizeBytes))），此操作不可撤销。")
+            }
         }
     }
 
     private var storageOverviewCard: some View {
         let breakdown = appState.storageBreakdown
         let total = max(breakdown.totalBytes, 1)
+        let isLowVolumeSpace = (breakdown.volumeAvailableBytes ?? Int64.max) < StorageManager.defaultMinFreeDiskSpaceBytes
 
         return SurfaceCard(padding: 18) {
             VStack(alignment: .leading, spacing: 16) {
@@ -136,33 +122,51 @@ struct StorageSandboxView: View {
                             .textSelection(.enabled)
                     }
                     Spacer()
-                    Text(StorageManager.formatBytes(breakdown.totalBytes))
-                        .font(.title2.weight(.semibold).monospacedDigit())
-                        .lineLimit(1)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(StorageManager.formatBytes(breakdown.totalBytes))
+                            .font(.title2.weight(.semibold).monospacedDigit())
+                            .lineLimit(1)
+                        if let available = breakdown.volumeAvailableBytes {
+                            Text("卷剩余 \(StorageManager.formatBytes(available))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(isLowVolumeSpace ? Color.red : Color.secondary)
+                        }
+                    }
+                }
+
+                if isLowVolumeSpace, let available = breakdown.volumeAvailableBytes {
+                    InlineBanner(
+                        message: "当前磁盘卷可用空间仅剩 \(StorageManager.formatBytes(available))（低于 5 GB 安全阈值），建议立即清理非活跃沙箱，否则新建作业可能启动失败。",
+                        systemImage: "externaldrive.badge.exclamationmark",
+                        tint: .red,
+                        compact: true
+                    )
                 }
 
                 GeometryReader { geo in
-                    let width = max(geo.size.width, 1)
-                    let segments: [(Int64, Color)] = [
+                    let nonZeroSegments: [(Int64, Color)] = [
                         (breakdown.runnerBinariesBytes, .blue),
                         (breakdown.activeSandboxesBytes, .green),
                         (breakdown.reclaimableSandboxesBytes, .orange),
                         (breakdown.logsBytes, .purple)
-                    ]
+                    ].filter { $0.0 > 0 }
+                    let spacingTotal = CGFloat(max(0, nonZeroSegments.count - 1)) * 2
+                    let usableWidth = max(geo.size.width - spacingTotal, 1)
 
                     ZStack(alignment: .leading) {
                         Capsule()
                             .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.35))
 
-                        if breakdown.totalBytes > 0 {
+                        if breakdown.totalBytes > 0 && !nonZeroSegments.isEmpty {
+                            let rawWidths = nonZeroSegments.map { max(usableWidth * (Double($0.0) / Double(total)), 6) }
+                            let rawSum = rawWidths.reduce(0, +)
+                            let scale = rawSum > usableWidth ? usableWidth / rawSum : 1.0
+
                             HStack(spacing: 2) {
-                                ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
-                                    if segment.0 > 0 {
-                                        let segWidth = max(width * (Double(segment.0) / Double(total)), 6)
-                                        Rectangle()
-                                            .fill(segment.1)
-                                            .frame(width: segWidth)
-                                    }
+                                ForEach(Array(nonZeroSegments.enumerated()), id: \.offset) { idx, segment in
+                                    Rectangle()
+                                        .fill(segment.1)
+                                        .frame(width: rawWidths[idx] * scale)
                                 }
                             }
                             .clipShape(Capsule())
@@ -170,6 +174,8 @@ struct StorageSandboxView: View {
                     }
                 }
                 .frame(height: 12)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(AccessibilityCopyFormatter.storageDistributionSummary(breakdown: breakdown))
 
                 LazyVGrid(columns: breakdownColumns, spacing: 10) {
                     categoryBreakdownTile(
@@ -198,11 +204,17 @@ struct StorageSandboxView: View {
                     )
                 }
 
-                if breakdown.reclaimableSandboxesBytes > 0 {
-                    Divider()
-                    Text("当前有 \(StorageManager.formatBytes(breakdown.reclaimableSandboxesBytes)) 空间可安全回收，清理过程不会中断正在执行的本地作业。可点击右上角“清理可回收空间”执行。")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                Divider()
+                HStack {
+                    Toggle("清理时一并移除非活跃日志文件", isOn: $clearLogsWhenCleaning)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                    Spacer()
+                    if breakdown.reclaimableSandboxesBytes > 0 {
+                        Text("可安全回收 \(StorageManager.formatBytes(breakdown.reclaimableSandboxesBytes))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -213,6 +225,7 @@ struct StorageSandboxView: View {
             RoundedRectangle(cornerRadius: 3, style: .continuous)
                 .fill(tint)
                 .frame(width: 4, height: 30)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -241,6 +254,15 @@ struct StorageSandboxView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(AppSurface.border.opacity(0.45), lineWidth: 0.75)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title)，\(subtitle)")
+        .accessibilityValue(
+            AccessibilityCopyFormatter.storageCategoryAccessibilityValue(
+                title: title,
+                bytes: bytes,
+                totalBytes: appState.storageBreakdown.totalBytes
+            )
         )
     }
 
@@ -284,10 +306,20 @@ struct StorageSandboxView: View {
                                 )
 
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(sandbox.runID)
-                                        .font(.callout.monospaced().weight(.medium))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
+                                    HStack(spacing: 6) {
+                                        Text(sandbox.runID)
+                                            .font(.callout.monospaced().weight(.medium))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        if let modifiedAt = sandbox.modifiedAt {
+                                            Text("•")
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                            Text(modifiedAt, style: .relative)
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
                                     Text(sandbox.url.path)
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.tertiary)
@@ -307,7 +339,29 @@ struct StorageSandboxView: View {
                                     .font(.callout.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
-                                    .frame(minWidth: 76, alignment: .trailing)
+                                    .frame(minWidth: 72, alignment: .trailing)
+
+                                Button {
+                                    NSWorkspace.shared.activateFileViewerSelecting([sandbox.url])
+                                } label: {
+                                    Image(systemName: "folder")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("在访达中显示沙箱目录")
+                                .accessibilityLabel("在访达中显示 \(sandbox.runID)")
+
+                                if !sandbox.isActive {
+                                    Button(role: .destructive) {
+                                        sandboxPendingDeletion = sandbox
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .foregroundStyle(.red)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("删除此非活跃沙箱")
+                                    .accessibilityLabel("删除沙箱 \(sandbox.runID)")
+                                    .disabled(appState.isCleaningStorage)
+                                }
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
@@ -326,6 +380,7 @@ struct StorageSandboxView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "applescript")
                         .foregroundStyle(status.tint)
+                        .accessibilityHidden(true)
                     Text("访达自动化权限（磁盘镜像打包）")
                         .font(.headline)
                     Spacer()
@@ -342,10 +397,15 @@ struct StorageSandboxView: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 if let diagnostic = status.diagnosticDetail {
-                    Text(diagnostic)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.tertiary)
-                        .textSelection(.enabled)
+                    DisclosureGroup("技术详情", isExpanded: $showFinderTechnicalDetails) {
+                        Text(diagnostic)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                    }
+                    .font(.caption)
                 }
 
                 FinderAutomationActionButtons(
@@ -367,25 +427,35 @@ struct StorageSandboxView: View {
     private var sandboxPolicySummaryCard: some View {
         SurfaceCard(padding: 14) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Image(systemName: "lock.shield")
-                        .foregroundStyle(appState.settings.useSandboxExec ? .blue : .secondary)
-                    Text("隔离保护与清理策略")
-                        .font(.headline)
-                    Spacer()
-                    StatusPill(
-                        title: appState.settings.useSandboxExec ? "写入保护已开启" : "写入保护已关闭",
-                        tint: appState.settings.useSandboxExec ? .blue : .secondary
-                    )
-                    StatusPill(
-                        title: appState.settings.autoCleanupAfterJob ? "作业后自动清理" : "手动清理",
-                        tint: appState.settings.autoCleanupAfterJob ? .green : .secondary
-                    )
-                    Button("管理设置") {
-                        openSettings()
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.shield")
+                            .foregroundStyle(appState.settings.useSandboxExec ? .blue : .secondary)
+                            .accessibilityHidden(true)
+                        Text("隔离保护与清理策略")
+                            .font(.headline)
+                        Spacer()
+                        Button("管理设置") {
+                            openSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+
+                    HStack(spacing: 8) {
+                        StatusPill(
+                            title: appState.settings.useSandboxExec ? "写入保护已开启" : "写入保护已关闭",
+                            tint: appState.settings.useSandboxExec ? .blue : .secondary
+                        )
+                        StatusPill(
+                            title: appState.settings.autoCleanupAfterJob ? "作业后自动清理" : "手动清理",
+                            tint: appState.settings.autoCleanupAfterJob ? .green : .secondary
+                        )
+                        StatusPill(
+                            title: "配额 \(Int(appState.settings.maxStorageBudgetGB)) GB / 保留 \(appState.settings.sandboxRetentionDays) 天",
+                            tint: .indigo
+                        )
+                    }
                 }
 
                 Text(SemanticCopy.sandboxSummaryDescription)
@@ -411,8 +481,13 @@ struct StorageSandboxView: View {
                             Button {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(appState.sampleSeatbeltProfile, forType: .string)
+                                copiedPolicyFeedback = true
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                    copiedPolicyFeedback = false
+                                }
                             } label: {
-                                Label("复制策略", systemImage: "doc.on.doc")
+                                Label(copiedPolicyFeedback ? "已复制" : "复制策略", systemImage: copiedPolicyFeedback ? "checkmark" : "doc.on.doc")
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)

@@ -15,6 +15,47 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 20) {
                 heroControlCard
 
+                if let alertMessage = appState.coordinatorSnapshot.globalAlertMessage {
+                    let isAuthAlert = alertMessage.contains("令牌") || alertMessage.contains("凭证") || alertMessage.contains("认证")
+                    InlineBanner(
+                        message: alertMessage,
+                        systemImage: "exclamationmark.octagon.fill",
+                        tint: .red,
+                        actionTitle: isAuthAlert ? "重新登录" : "查看日志",
+                        onAction: {
+                            if isAuthAlert {
+                                Task { await appState.signOut() }
+                            } else {
+                                appState.navigateToLogs()
+                            }
+                        }
+                    )
+                }
+
+                if appState.coordinatorSnapshot.isNetworkOffline {
+                    InlineBanner(
+                        message: "当前网络已断开，本地运行器已暂停轮询与任务接管；网络恢复后将自动重连。",
+                        systemImage: "wifi.slash",
+                        tint: .orange
+                    )
+                }
+
+                if appState.coordinatorSnapshot.isDraining {
+                    InlineBanner(
+                        message: "正在优雅排空运行中的作业，待当前作业完成后自动停止并切回 GitHub 云端运行器。",
+                        systemImage: "hourglass",
+                        tint: .blue,
+                        actionTitle: "立即强制停止",
+                        onAction: {
+                            Task { await appState.forceStopImmediately() }
+                        }
+                    )
+                }
+
+                if let download = appState.coordinatorSnapshot.downloadProgress, download.isInProgress {
+                    downloadProgressCard(download)
+                }
+
                 if let pausedReason = appState.autoPausedReason {
                     InlineBanner(
                         message: pausedReason,
@@ -30,15 +71,20 @@ struct DashboardView: View {
 
                 if let error = appState.globalSwitchError {
                     let hasNoManaged = appState.managedRepositories.isEmpty
+                    let actionTitle: String = hasNoManaged
+                        ? "前往仓库接管"
+                        : (appState.globalSwitchErrorAction?.buttonTitle ?? "重试")
                     InlineBanner(
                         message: error,
                         systemImage: "exclamationmark.triangle.fill",
                         tint: .red,
-                        actionTitle: hasNoManaged ? "前往仓库接管" : "重试",
+                        actionTitle: actionTitle,
                         actionDisabled: !hasNoManaged && appState.coordinatorSnapshot.isTransitioning,
                         onAction: {
                             if hasNoManaged {
                                 appState.navigateToRepositories(filter: .macOS)
+                            } else if let action = appState.globalSwitchErrorAction {
+                                appState.handleRecoveryAction(action)
                             } else {
                                 Task { await appState.setGlobalSwitch(true) }
                             }
@@ -47,6 +93,21 @@ struct DashboardView: View {
                         onDismiss: {
                             appState.globalSwitchError = nil
                             appState.globalSwitchErrorDetails = []
+                            appState.globalSwitchErrorAction = nil
+                        }
+                    )
+                }
+
+                if let cleanup = appState.lastCleanupResult {
+                    CleanupResultBanner(
+                        cleanup: cleanup,
+                        isCleaning: appState.isCleaningStorage,
+                        detailsExpandedByDefault: false,
+                        onRetry: {
+                            appState.runSafeCleanup(clearLogs: false)
+                        },
+                        onDismiss: {
+                            appState.lastCleanupResult = nil
                         }
                     )
                 }
@@ -63,6 +124,7 @@ struct DashboardView: View {
         .toolbar {
             ToolbarItem {
                 Button {
+                    appState.refreshStorage()
                     Task { await appState.refreshRepositories() }
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
@@ -93,12 +155,21 @@ struct DashboardView: View {
                             Text(isEnabled ? "本地 Mac 运行器已开启" : (hasManagedRepos ? "GitHub 云端回退模式" : "等待接管首个工作流"))
                                 .font(.title3.weight(.semibold))
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.85)
 
                             StatusPill(
-                                title: snapshot.isTransitioning ? "切换中…" : (isEnabled ? "运行中" : (hasManagedRepos ? "待机" : "待配置")),
+                                title: snapshot.isDraining ? "排空中…" : (snapshot.isTransitioning ? "切换中…" : (isEnabled ? "运行中" : (hasManagedRepos ? "待机" : "待配置"))),
                                 showDot: true,
-                                tint: tint
+                                tint: snapshot.isDraining ? .blue : tint
                             )
+
+                            if isEnabled {
+                                StatusPill(
+                                    title: "槽位 \(snapshot.activeConcurrencyCount)/\(snapshot.maxConcurrencyLimit)",
+                                    systemImage: "square.stack.3d.up",
+                                    tint: .blue
+                                )
+                            }
 
                             if appState.isPreventingSleep {
                                 StatusPill(
@@ -138,6 +209,11 @@ struct DashboardView: View {
                         .controlSize(.large)
                         .labelsHidden()
                         .accessibilityLabel("本地 Mac 运行器开关")
+                        .accessibilityHint(
+                            hasManagedRepos
+                                ? (isEnabled ? "关闭后将停止本地接管并切回 GitHub 云端运行器" : "开启后将在本地 Mac 优先执行已接管仓库的 macOS 作业")
+                                : "当前尚无已接管仓库，请先前往仓库页面发起接管 PR"
+                        )
                         .disabled(snapshot.isTransitioning || (!isEnabled && !hasManagedRepos))
                         .help(hasManagedRepos ? "切换本地 Mac 运行器与 GitHub 云端回退模式" : "请先前往“仓库”页面接管并合并至少一个 macOS 工作流 PR")
                     }
@@ -193,6 +269,66 @@ struct DashboardView: View {
         return "已接管仓库当前处于云端回退模式，macOS 工作流将自动由 GitHub 托管云端运行器执行。"
     }
 
+    private func downloadProgressCard(_ progress: RunnerBinaryDownloadProgress) -> some View {
+        let stageTitle: String
+        switch progress.stage {
+        case .downloading:
+            if let version = progress.version, !version.isEmpty {
+                stageTitle = "正在下载运行器组件 v\(version)"
+            } else {
+                stageTitle = progress.stage.displayTitle
+            }
+        case .checkingRelease, .verifying, .extracting, .completed, .fallbackToCache, .cancelled, .failed:
+            stageTitle = progress.stage.displayTitle
+        }
+
+        return SurfaceCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    IconBadge(
+                        systemImage: "arrow.down.circle.fill",
+                        tint: .blue,
+                        size: 30,
+                        iconSize: 15
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(stageTitle)
+                            .font(.callout.weight(.semibold))
+                        Text(downloadDetailText(progress))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("取消下载", role: .cancel) {
+                        appState.cancelDownload()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if let fraction = progress.progressFraction, progress.stage == .downloading {
+                    ProgressView(value: fraction)
+                        .progressViewStyle(.linear)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                }
+            }
+        }
+    }
+
+    private func downloadDetailText(_ progress: RunnerBinaryDownloadProgress) -> String {
+        if progress.stage == .downloading {
+            let received = StorageManager.formatBytes(progress.downloadedBytes)
+            if let total = progress.totalBytes, total > 0 {
+                let pct = Int((Double(progress.downloadedBytes) / Double(total) * 100).rounded())
+                return "已下载 \(received) / \(StorageManager.formatBytes(total))（\(pct)%）"
+            }
+            return "已下载 \(received)"
+        }
+        return progress.message.isEmpty ? "请稍候…" : progress.message
+    }
+
     private var summaryMetricsStrip: some View {
         let sessions = appState.coordinatorSnapshot.activeSessions
         let runningJobs = sessions.filter { $0.state == .runningJob }.count
@@ -204,7 +340,10 @@ struct DashboardView: View {
                 value: "\(appState.managedRepositories.count)",
                 subtitle: "已发现 \(appState.repoStates.count) 个仓库",
                 systemImage: "checkmark.shield.fill",
-                tint: .blue
+                tint: .blue,
+                onTap: {
+                    appState.navigateToRepositories(filter: .managed)
+                }
             )
 
             MetricTile(
@@ -214,7 +353,10 @@ struct DashboardView: View {
                     ? "暂无监听中的运行器"
                     : "\(listeningCount) 个监听中 • 共 \(sessions.count) 个会话",
                 systemImage: "bolt.fill",
-                tint: runningJobs > 0 ? .orange : .green
+                tint: runningJobs > 0 ? .orange : .green,
+                onTap: {
+                    appState.navigateToLogs()
+                }
             )
 
             MetricTile(
@@ -222,13 +364,17 @@ struct DashboardView: View {
                 value: StorageManager.formatBytes(appState.storageBreakdown.reclaimableSandboxesBytes),
                 subtitle: "总计占用 \(StorageManager.formatBytes(appState.storageBreakdown.totalBytes))",
                 systemImage: "internaldrive",
-                tint: .indigo
+                tint: .indigo,
+                onTap: {
+                    appState.navigateToStorage()
+                }
             )
         }
     }
 
     private var activeRunnersSection: some View {
         let sessions = appState.coordinatorSnapshot.activeSessions
+        let runningJobs = sessions.filter { $0.state == .runningJob }.count
 
         return VStack(alignment: .leading, spacing: 10) {
             SectionHeader(
@@ -237,9 +383,9 @@ struct DashboardView: View {
             ) {
                 if !sessions.isEmpty {
                     StatusPill(
-                        title: "\(sessions.count) 个在线",
+                        title: runningJobs > 0 ? "\(runningJobs) 个执行中" : "\(sessions.count) 个在线",
                         showDot: true,
-                        tint: .green
+                        tint: runningJobs > 0 ? .orange : .green
                     )
                 }
             }
@@ -323,11 +469,24 @@ struct DashboardView: View {
                 )
                 onboardingStepRow(
                     stepNumber: 2,
-                    title: "接管至少一个 macOS 工作流并合并 PR",
-                    subtitle: "点击“前往仓库接管”，为目标工作流发起一次性路由 PR 并在 GitHub 合并。",
+                    title: appState.lastCreatedPR.map { "合并已创建的接管 PR #\($0.number)" } ?? "接管至少一个 macOS 工作流并合并 PR",
+                    subtitle: appState.lastCreatedPR != nil
+                        ? "已发起接管 Pull Request，请在 GitHub 合并该 PR 后返回应用点击刷新。"
+                        : "点击“前往仓库接管”，为目标工作流发起一次性路由 PR 并在 GitHub 合并。",
                     isCompleted: false,
                     isCurrent: true
                 )
+                if let pr = appState.lastCreatedPR {
+                    HStack {
+                        Link(destination: pr.htmlURL) {
+                            Label("在 GitHub 打开 PR #\(pr.number)", systemImage: "safari")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Spacer()
+                    }
+                    .padding(.leading, 34)
+                }
                 onboardingStepRow(
                     stepNumber: 3,
                     title: "返回仪表盘开启本地 Mac 运行器",
@@ -399,6 +558,14 @@ struct DashboardView: View {
                         tint: stateTint
                     )
 
+                    if session.isDraining {
+                        StatusPill(
+                            title: "排空中",
+                            systemImage: "hourglass",
+                            tint: .blue
+                        )
+                    }
+
                     if session.usingSandboxExec {
                         StatusPill(
                             title: "写入隔离",
@@ -424,6 +591,20 @@ struct DashboardView: View {
                         .foregroundStyle(session.currentJobName == nil ? Color.secondary : Color.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                }
+
+                if session.state == .failed, let failureSummary = session.lastMessage {
+                    HStack(spacing: 8) {
+                        Text(failureSummary)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                        Button("查看日志") {
+                            appState.navigateToLogs(filter: session.repositoryFullName)
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption2.weight(.semibold))
+                    }
                 }
             }
 

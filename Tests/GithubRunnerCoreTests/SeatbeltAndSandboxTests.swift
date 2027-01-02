@@ -1,4 +1,7 @@
 import XCTest
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 @testable import GithubRunnerCore
 
 final class SeatbeltAndSandboxTests: XCTestCase {
@@ -1687,6 +1690,104 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         detached = detachResult.isSuccess
     }
     #endif
+
+    func testChunkedFileSHA256MatchesInMemoryDigest() throws {
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sha256-chunk-test-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        var payload = Data()
+        let chunk = Data("GithubRunner-Streaming-SHA256-Verification-Block-0123456789\n".utf8)
+        for _ in 0..<2048 {
+            payload.append(chunk)
+        }
+        try payload.write(to: tempFile)
+
+        let memoryDigest = SHA256Hasher.hexDigest(of: payload)
+        let fileDigest = try SHA256Hasher.hexDigest(ofFileAt: tempFile, chunkSize: 16 * 1024)
+        XCTAssertEqual(fileDigest, memoryDigest)
+    }
+
+    func testRunnerBinaryManagerRetriesTransientErrorAndFallsBackToLocalCacheOnDownloadFailure() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerBinaryFallbackTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+
+        // 预先放置一个合法的本地缓存版本，验证下载失败时可全阶段回退
+        let cachedDir = paths.binariesURL.appendingPathComponent("actions-runner-2.320.0-arm64", isDirectory: true)
+        try FileManager.default.createDirectory(at: cachedDir, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: cachedDir.appendingPathComponent("config.sh"))
+        try Data("#!/bin/sh\n".utf8).write(to: cachedDir.appendingPathComponent("run.sh"))
+
+        let assetName = "actions-runner-osx-arm64-2.321.0.tar.gz"
+        let fakeDigest = String(repeating: "a", count: 64)
+        let release = GitHubRelease(
+            tagName: "v2.321.0",
+            body: "<!-- BEGIN SHA osx-arm64 -->\n\(fakeDigest)  \(assetName)\n<!-- END SHA osx-arm64 -->",
+            assets: [
+                GitHubReleaseAsset(
+                    name: assetName,
+                    browserDownloadURL: URL(string: "https://github.com/actions/runner/releases/download/v2.321.0/\(assetName)")!,
+                    size: 1024
+                )
+            ]
+        )
+
+        let attempts = BinaryDownloadAttemptBox()
+        let failingHTTP = FailingDownloadHTTPClient(attempts: attempts, statusCode: 503)
+        let manager = RunnerBinaryManager(
+            apiClient: ReleaseStubAPIClient(release: release),
+            httpClient: failingHTTP,
+            storagePaths: paths,
+            sleepNanoseconds: { _ in }
+        )
+
+        let installed = try await manager.ensureRunnerBinary(architecture: .arm64, onProgress: nil)
+        XCTAssertEqual(installed.version, "2.320.0")
+        XCTAssertEqual(installed.architecture, .arm64)
+        // 503 为瞬态错误，应触发重试（总尝试次数 > 1）后回退本地缓存
+        XCTAssertGreaterThan(attempts.count, 1)
+    }
+}
+
+private final class BinaryDownloadAttemptBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _count = 0
+    var count: Int { lock.withLock { _count } }
+    func increment() { lock.withLock { _count += 1 } }
+}
+
+private final class FailingDownloadHTTPClient: HTTPClient, @unchecked Sendable {
+    private let attempts: BinaryDownloadAttemptBox
+    private let statusCode: Int
+
+    init(attempts: BinaryDownloadAttemptBox, statusCode: Int) {
+        self.attempts = attempts
+        self.statusCode = statusCode
+    }
+
+    func send(_ request: URLRequest) async throws -> HTTPResponse {
+        HTTPResponse(statusCode: statusCode, body: Data())
+    }
+
+    func download(from url: URL, headers: [String: String]) async throws -> Data {
+        attempts.increment()
+        throw GitHubAPIError.httpError(statusCode: statusCode, message: "Service Unavailable")
+    }
+
+    func downloadToFile(
+        from url: URL,
+        to destinationURL: URL,
+        headers: [String: String],
+        timeoutInterval: TimeInterval,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    ) async throws {
+        attempts.increment()
+        throw GitHubAPIError.httpError(statusCode: statusCode, message: "Service Unavailable")
+    }
 }
 
 internal protocol ForwardingGitHubAPIClient: GitHubAPIClient {
