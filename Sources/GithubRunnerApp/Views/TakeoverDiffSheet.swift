@@ -136,7 +136,11 @@ struct TakeoverDiffSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
             } else {
-                Text("涉及作业：\(preview.patchResult.patchedJobNames.joined(separator: "、"))")
+                Text(
+                    preview.patchResult.patchedJobNames.isEmpty
+                        ? "无待修改作业"
+                        : "涉及作业：\(preview.patchResult.patchedJobNames.joined(separator: "、"))"
+                )
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

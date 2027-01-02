@@ -225,6 +225,7 @@ struct StorageSandboxView: View {
             RoundedRectangle(cornerRadius: 3, style: .continuous)
                 .fill(tint)
                 .frame(width: 4, height: 30)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -253,6 +254,15 @@ struct StorageSandboxView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(AppSurface.border.opacity(0.45), lineWidth: 0.75)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title)，\(subtitle)")
+        .accessibilityValue(
+            AccessibilityCopyFormatter.storageCategoryAccessibilityValue(
+                title: title,
+                bytes: bytes,
+                totalBytes: appState.storageBreakdown.totalBytes
+            )
         )
     }
 
@@ -370,6 +380,7 @@ struct StorageSandboxView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "applescript")
                         .foregroundStyle(status.tint)
+                        .accessibilityHidden(true)
                     Text("访达自动化权限（磁盘镜像打包）")
                         .font(.headline)
                     Spacer()
@@ -441,7 +452,7 @@ struct StorageSandboxView: View {
                             tint: appState.settings.autoCleanupAfterJob ? .green : .secondary
                         )
                         StatusPill(
-                            title: "配额 \(appState.settings.maxStorageBudgetGB) GB / 保留 \(appState.settings.sandboxRetentionDays) 天",
+                            title: "配额 \(Int(appState.settings.maxStorageBudgetGB)) GB / 保留 \(appState.settings.sandboxRetentionDays) 天",
                             tint: .indigo
                         )
                     }

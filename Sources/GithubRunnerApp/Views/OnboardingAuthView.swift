@@ -129,6 +129,7 @@ struct OnboardingAuthView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppSurface.windowBackground)
         .onAppear {
+            guard !appState.isAuthenticating, appState.authError == nil else { return }
             isTokenFieldFocused = true
         }
     }

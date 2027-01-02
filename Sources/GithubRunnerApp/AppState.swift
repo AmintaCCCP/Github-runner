@@ -785,6 +785,7 @@ public final class AppState: ObservableObject {
     public func removeSandbox(runID: String) {
         guard !isCleaningStorage else { return }
         let manager = storageManager
+        let targetSizeBytes = storageBreakdown.sandboxes.first(where: { $0.runID == runID })?.sizeBytes ?? 0
         isCleaningStorage = true
         Task.detached(priority: .utility) { [weak self] in
             var errorMessage: String?
@@ -807,7 +808,7 @@ public final class AppState: ObservableObject {
                     self.lastCleanupResult = CleanupResult(
                         removedSandboxIDs: [runID],
                         skippedActiveSandboxIDs: [],
-                        reclaimedBytes: 0,
+                        reclaimedBytes: targetSizeBytes,
                         errors: []
                     )
                 }

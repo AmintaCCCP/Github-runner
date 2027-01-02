@@ -52,7 +52,7 @@ struct DashboardView: View {
                     )
                 }
 
-                if let download = appState.coordinatorSnapshot.downloadProgress {
+                if let download = appState.coordinatorSnapshot.downloadProgress, download.isInProgress {
                     downloadProgressCard(download)
                 }
 
@@ -272,14 +272,14 @@ struct DashboardView: View {
     private func downloadProgressCard(_ progress: RunnerBinaryDownloadProgress) -> some View {
         let stageTitle: String
         switch progress.stage {
-        case .resolvingMetadata:
-            stageTitle = "正在查询运行器发行版本…"
         case .downloading:
-            stageTitle = "正在下载运行器组件 v\(progress.version)"
-        case .verifyingChecksum:
-            stageTitle = "正在校验 SHA-256 完整性…"
-        case .extracting:
-            stageTitle = "正在解压运行器组件…"
+            if let version = progress.version, !version.isEmpty {
+                stageTitle = "正在下载运行器组件 v\(version)"
+            } else {
+                stageTitle = progress.stage.displayTitle
+            }
+        case .checkingRelease, .verifying, .extracting, .completed, .fallbackToCache, .cancelled, .failed:
+            stageTitle = progress.stage.displayTitle
         }
 
         return SurfaceCard(padding: 14) {
@@ -306,7 +306,7 @@ struct DashboardView: View {
                     .controlSize(.small)
                 }
 
-                if let fraction = progress.fractionCompleted, progress.stage == .downloading {
+                if let fraction = progress.progressFraction, progress.stage == .downloading {
                     ProgressView(value: fraction)
                         .progressViewStyle(.linear)
                 } else {
@@ -319,14 +319,14 @@ struct DashboardView: View {
 
     private func downloadDetailText(_ progress: RunnerBinaryDownloadProgress) -> String {
         if progress.stage == .downloading {
-            let received = StorageManager.formatBytes(progress.bytesReceived)
+            let received = StorageManager.formatBytes(progress.downloadedBytes)
             if let total = progress.totalBytes, total > 0 {
-                let pct = Int((Double(progress.bytesReceived) / Double(total) * 100).rounded())
+                let pct = Int((Double(progress.downloadedBytes) / Double(total) * 100).rounded())
                 return "已下载 \(received) / \(StorageManager.formatBytes(total))（\(pct)%）"
             }
             return "已下载 \(received)"
         }
-        return progress.message ?? "请稍候…"
+        return progress.message.isEmpty ? "请稍候…" : progress.message
     }
 
     private var summaryMetricsStrip: some View {

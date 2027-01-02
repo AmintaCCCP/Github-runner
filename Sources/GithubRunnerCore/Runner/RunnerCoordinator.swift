@@ -273,8 +273,11 @@ public actor RunnerCoordinator {
         let arch = architecture
         let manager = binaryManager
         let task = Task<InstalledRunnerBinary, Error> { [weak self] in
-            try await manager.ensureRunnerBinary(architecture: arch, onDownloadProgress: { progress in
-                Task { await self?.handleBinaryDownloadProgress(progress) }
+            guard let coordinator = self else {
+                throw CancellationError()
+            }
+            return try await manager.ensureRunnerBinary(architecture: arch, onDownloadProgress: { progress in
+                Task { await coordinator.handleBinaryDownloadProgress(progress) }
             })
         }
         binaryDownloadTask = task
@@ -370,7 +373,7 @@ public actor RunnerCoordinator {
         dispatchedJobIDs.removeAll()
         repoRateLimitCounts.removeAll()
 
-        // 2. 受限并发重置全部托管仓库的 LOCAL_RUNNER_ENABLED=false，让新作业立即路由回云端
+        // 2. 受限并发重置全部已接管仓库的 LOCAL_RUNNER_ENABLED=false，让新作业立即路由回云端
         _ = await setLocalRunnerVariableConcurrently(
             for: managedRepositories,
             enabled: false,
@@ -461,7 +464,7 @@ public actor RunnerCoordinator {
         repoETags.removeAll()
         dispatchedJobIDs.removeAll()
 
-        // 2. 并发将所有托管仓库切回云端
+        // 2. 并发将所有已接管仓库切回云端
         _ = await setLocalRunnerVariableConcurrently(
             for: managedRepositories,
             enabled: false,
@@ -575,7 +578,13 @@ public actor RunnerCoordinator {
                 value: "true"
             )
             if onDemandSchedulerTask == nil {
-                startOnDemandScheduler(for: managedRepositories, binary: binary)
+                let targetRepos: [Repository]
+                if let enabledIDs = settings.enabledRepoIDs {
+                    targetRepos = managedRepositories.filter { enabledIDs.contains($0.id) }
+                } else {
+                    targetRepos = managedRepositories
+                }
+                startOnDemandScheduler(for: targetRepos, binary: binary)
             }
         } else {
             startEphemeralLoop(for: repo, binary: binary)
@@ -1023,6 +1032,8 @@ public actor RunnerCoordinator {
                         )
                     }
                 }
+            } catch is CancellationError {
+                return true
             } catch {
                 let outcome = classifyFailure(error, sanitizedMessage: error.localizedDescription)
                 await handleOnDemandFailure(outcome: outcome, for: repo)

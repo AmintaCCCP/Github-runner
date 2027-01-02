@@ -80,17 +80,29 @@ struct MenuBarView: View {
                 )
             } else if let error = appState.globalSwitchError {
                 let hasNoManaged = appState.managedRepositories.isEmpty
+                let actionTitle: String = hasNoManaged
+                    ? "前往仓库接管"
+                    : (appState.globalSwitchErrorAction?.buttonTitle ?? "重试")
                 InlineBanner(
                     message: error,
                     systemImage: "exclamationmark.triangle.fill",
                     tint: .red,
-                    actionTitle: hasNoManaged ? "前往仓库接管" : "重试",
+                    actionTitle: actionTitle,
                     actionDisabled: !hasNoManaged && snapshot.isTransitioning,
                     onAction: {
                         if hasNoManaged {
                             appState.navigateToRepositories(filter: .macOS)
-                            NSApp.activate()
+                            NSApp.activate(ignoringOtherApps: true)
                             openWindow(id: "main")
+                        } else if let action = appState.globalSwitchErrorAction {
+                            appState.handleRecoveryAction(action)
+                            switch action {
+                            case .reauthenticate, .openStorage, .openLogs:
+                                NSApp.activate(ignoringOtherApps: true)
+                                openWindow(id: "main")
+                            case .retry, .openSettings, .openGitHubTokenPage:
+                                break
+                            }
                         } else {
                             Task { await appState.setGlobalSwitch(true) }
                         }

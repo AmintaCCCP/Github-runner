@@ -333,11 +333,12 @@ final class WorkflowTakeoverServiceTests: XCTestCase {
         await client.setUpdateFileError(GitHubAPIError.httpError(statusCode: 409, message: "Conflict"))
 
         let staleWorkflow = DiscoveredWorkflow(
+            repositoryFullName: "acme/demo",
             name: "ci.yml",
             path: ".github/workflows/ci.yml",
             sha: "stale-sha-001",
             content: sampleUnmanagedYAML,
-            macOSJobs: [MacOSJobMatch(jobName: "build", originalRunsOn: "macos-14", lineNumber: 5)],
+            macOSJobs: [MacOSJobMatch(jobName: "build", originalRunsOn: "macos-14")],
             status: .unmanaged
         )
 
@@ -356,7 +357,7 @@ final class WorkflowTakeoverServiceTests: XCTestCase {
         }
 
         let deletedBranches = await client.deletedBranches
-        XCTAssertEqual(deletedBranches, ["github-runner/takeover-ci"])
+        XCTAssertEqual(deletedBranches, ["local-runner/enable-ci"])
     }
 }
 

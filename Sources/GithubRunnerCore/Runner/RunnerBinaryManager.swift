@@ -335,7 +335,8 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
         destinationURL: URL,
         emit: @escaping @Sendable (RunnerBinaryDownloadProgress) -> Void
     ) async throws {
-        let totalAttempts = maxDownloadRetries + 1
+        let maxRetries = self.maxDownloadRetries
+        let totalAttempts = maxRetries + 1
         let expectedSize: Int64? = asset.size > 0 ? asset.size : nil
         var lastError: Error?
 
@@ -360,7 +361,7 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
                     totalBytes: expectedSize,
                     progressFraction: 0,
                     retryAttempt: attempt - 1,
-                    maxRetryAttempts: maxDownloadRetries,
+                    maxRetryAttempts: maxRetries,
                     message: attemptMessage
                 )
             )
@@ -387,7 +388,7 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
                             downloadedBytes: downloaded,
                             totalBytes: total,
                             retryAttempt: attempt - 1,
-                            maxRetryAttempts: maxDownloadRetries,
+                            maxRetryAttempts: maxRetries,
                             message: "正在下载 actions/runner v\(version)\(pctText)..."
                         )
                     )
@@ -414,7 +415,7 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
                         totalBytes: expectedSize,
                         progressFraction: 0,
                         retryAttempt: attempt,
-                        maxRetryAttempts: maxDownloadRetries,
+                        maxRetryAttempts: maxRetries,
                         message: "下载临时中断，约 \(waitSecondsInt) 秒后进行第 \(attempt + 1)/\(totalAttempts) 次重试..."
                     )
                 )
@@ -574,7 +575,7 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
               !version.contains("/"),
               !version.contains("\\"),
               version.range(of: #"^[0-9]+(\.[0-9]+)*(-[A-Za-z0-9._-]+)?$"#, options: .regularExpression) != nil else {
-            throw RunnerBinaryError.invalidReleaseMetadata("Invalid release tag '\(tagName)'")
+            throw RunnerBinaryError.invalidReleaseMetadata("无效的发布版本标签“\(tagName)”")
         }
         return version
     }
@@ -585,7 +586,7 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
               !name.contains("/"),
               !name.contains("\\"),
               !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            throw RunnerBinaryError.invalidReleaseMetadata("Invalid release asset name '\(name)'")
+            throw RunnerBinaryError.invalidReleaseMetadata("无效的发布安装包文件名“\(name)”")
         }
     }
 
@@ -598,14 +599,14 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
         let parentResolved = targetURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
         let leafName = targetURL.lastPathComponent
         guard !leafName.isEmpty, leafName != ".", leafName != "..", !leafName.contains("/"), !leafName.contains("\\") else {
-            throw RunnerBinaryError.invalidReleaseMetadata("Path escapes binaries directory: \(targetURL.path)")
+            throw RunnerBinaryError.invalidReleaseMetadata("路径超出运行器二进制目录边界：\(targetURL.path)")
         }
         let candidatePath = URL(fileURLWithPath: parentResolved, isDirectory: true)
             .appendingPathComponent(leafName)
             .standardizedFileURL.path
         let expectedPrefix = baseResolved.hasSuffix("/") ? baseResolved : baseResolved + "/"
         guard candidatePath.hasPrefix(expectedPrefix), candidatePath != baseResolved else {
-            throw RunnerBinaryError.invalidReleaseMetadata("Path escapes binaries directory: \(targetURL.path)")
+            throw RunnerBinaryError.invalidReleaseMetadata("路径超出运行器二进制目录边界：\(targetURL.path)")
         }
     }
 

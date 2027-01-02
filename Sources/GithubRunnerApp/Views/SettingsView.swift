@@ -140,7 +140,7 @@ struct SettingsView: View {
                 in: 5...200,
                 step: 5
             ) {
-                Text("本地存储空间配额上限：\(appState.settings.maxStorageBudgetGB) GB")
+                Text("本地存储空间配额上限：\(Int(appState.settings.maxStorageBudgetGB)) GB")
             }
 
             Stepper(
@@ -206,7 +206,7 @@ struct SettingsView: View {
         } header: {
             Text("电源守卫与防休眠")
         } footer: {
-            Text("合盖或进入休眠前会自动将受管仓库切换回 GitHub 云端运行器，避免构建任务在云端无限排队。")
+            Text("合盖或进入休眠前会自动将已接管仓库切换回 GitHub 云端运行器，避免构建任务在云端无限排队。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

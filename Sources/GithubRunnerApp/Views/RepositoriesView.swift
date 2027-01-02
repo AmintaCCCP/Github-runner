@@ -285,7 +285,7 @@ struct RepositoriesView: View {
                             .foregroundStyle(healthStatus.lifecycleState == .paused ? .red : .orange)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(healthStatus.lastError ?? "该仓库的本地运行器暂时不可用")
+                            Text(healthStatus.lastErrorMessage ?? "该仓库的本地运行器暂时不可用")
                                 .font(.caption)
                                 .foregroundStyle(.primary)
                                 .lineLimit(2)
