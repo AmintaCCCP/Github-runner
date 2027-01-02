@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import GithubRunnerCore
 
@@ -115,20 +116,33 @@ struct DashboardView: View {
                 summaryMetricsStrip
 
                 activeRunnersSection
+
+                recentCompletedJobsSection
+
+                environmentPreflightSection
             }
             .padding(24)
         }
         .background(AppSurface.windowBackground)
         .transaction { $0.animation = nil }
         .navigationTitle("仪表盘")
+        .task {
+            if appState.preflightChecks.isEmpty && !appState.isRunningPreflight {
+                await appState.runEnvironmentPreflight()
+            }
+        }
         .toolbar {
             ToolbarItem {
                 Button {
                     appState.refreshStorage()
-                    Task { await appState.refreshRepositories() }
+                    Task {
+                        await appState.refreshRepositories()
+                        await appState.runEnvironmentPreflight()
+                    }
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                 }
+                .help("刷新仓库、存储与环境预检（⌘R）")
                 .disabled(appState.isLoadingRepos)
             }
         }
@@ -478,7 +492,9 @@ struct DashboardView: View {
                 )
                 if let pr = appState.lastCreatedPR {
                     HStack {
-                        Link(destination: pr.htmlURL) {
+                        Button {
+                            appState.openSafeGitHubURL(pr.htmlURL)
+                        } label: {
                             Label("在 GitHub 打开 PR #\(pr.number)", systemImage: "safari")
                         }
                         .buttonStyle(.bordered)
@@ -610,13 +626,233 @@ struct DashboardView: View {
 
             Spacer(minLength: 10)
 
-            Text(session.startedAt, style: .relative)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(minWidth: 92, alignment: .trailing)
+            HStack(spacing: 6) {
+                if let actionsURL = session.actionsURL, GitHubURLSafety.isSafeGitHubURL(actionsURL) {
+                    Button {
+                        appState.openSafeGitHubURL(actionsURL)
+                    } label: {
+                        Label("打开 Actions", systemImage: "safari")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("在浏览器中安全打开此作业对应的 GitHub Actions 页面")
+                }
+
+                Button(role: .destructive) {
+                    Task { await appState.stopSession(runID: session.id, forceKill: false) }
+                } label: {
+                    Label("停止会话", systemImage: "stop.circle")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(session.state == .stopping || session.state == .cleaningUp)
+                .help("仅停止当前单个运行器会话，不影响其他作业与全局开关")
+
+                Text(session.startedAt, style: .relative)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(minWidth: 74, alignment: .trailing)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    private var recentCompletedJobsSection: some View {
+        let recentJobs = Array(appState.coordinatorSnapshot.completedJobs.prefix(5))
+        return VStack(alignment: .leading, spacing: 10) {
+            SectionHeader(
+                "最近完成的作业",
+                subtitle: "展示最近 5 条已归档作业，支持快速回放日志或前往历史列表。"
+            ) {
+                Button {
+                    appState.navigateToJobHistory()
+                } label: {
+                    Label("查看全部", systemImage: "clock.arrow.circlepath")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            SurfaceCard(padding: recentJobs.isEmpty ? 16 : 0) {
+                if recentJobs.isEmpty {
+                    Text("尚无已完成的本地作业记录。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(recentJobs.enumerated()), id: \.element.id) { index, record in
+                            if index > 0 {
+                                Divider().padding(.leading, 16)
+                            }
+                            HStack(spacing: 10) {
+                                Image(systemName: record.status == .succeeded ? "checkmark.circle.fill" : (record.status == .failed ? "xmark.octagon.fill" : "stop.circle.fill"))
+                                    .foregroundStyle(record.status == .succeeded ? .green : (record.status == .failed ? .red : .orange))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(record.repositoryFullName)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                    Text(record.jobName ?? record.runnerName)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 8)
+                                Text(record.finishedAt, style: .relative)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Button("查看日志") {
+                                    appState.navigateToSessionLogs(runID: record.runID)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var environmentPreflightSection: some View {
+        let checks = appState.preflightChecks
+        let passedCount = checks.filter { $0.status == .passed }.count
+
+        return VStack(alignment: .leading, spacing: 10) {
+            SectionHeader(
+                "宿主机环境预检",
+                subtitle: "异步检测 Xcode CLT、Git、GitHub 令牌、运行器缓存、磁盘空间与自动化权限。"
+            ) {
+                HStack(spacing: 8) {
+                    if !checks.isEmpty {
+                        StatusPill(
+                            title: "\(passedCount)/\(checks.count) 通过",
+                            tint: passedCount == checks.count ? .green : .orange
+                        )
+                    }
+                    Button {
+                        Task { await appState.runEnvironmentPreflight() }
+                    } label: {
+                        if appState.isRunningPreflight {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("重新检测", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isRunningPreflight)
+                }
+            }
+
+            SurfaceCard(padding: checks.isEmpty ? 16 : 0) {
+                if checks.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("正在执行宿主机环境预检…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(checks.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 {
+                                Divider().padding(.leading, 48)
+                            }
+                            preflightRow(item)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func preflightRow(_ item: PreflightCheckItem) -> some View {
+        let tint: Color
+        let icon: String
+        switch item.status {
+        case .passed:
+            tint = .green
+            icon = "checkmark.circle.fill"
+        case .warning:
+            tint = .orange
+            icon = "exclamationmark.triangle.fill"
+        case .failed:
+            tint = .red
+            icon = "xmark.octagon.fill"
+        case .checking:
+            tint = .secondary
+            icon = "clock.fill"
+        }
+
+        return HStack(alignment: .center, spacing: 12) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.subheadline.weight(.medium))
+                Text(item.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let remediation = item.remediation, !remediation.isEmpty {
+                    Text(remediation)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 8)
+            preflightActionButton(item)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private func preflightActionButton(_ item: PreflightCheckItem) -> some View {
+        switch item.actionKind {
+        case .none:
+            EmptyView()
+        case .copyCommand(let command):
+            Button("复制安装命令") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(command, forType: .string)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        case .openStorage:
+            Button("前往存储") {
+                appState.navigateToStorage()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        case .openAutomationSettings:
+            Button("系统设置") {
+                appState.openAutomationPrivacySettings()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        case .openGitHubTokenPage:
+            Button("令牌设置") {
+                if let url = URL(string: "https://github.com/settings/tokens") {
+                    appState.openSafeGitHubURL(url)
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        case .recheck:
+            Button("重试") {
+                Task { await appState.runEnvironmentPreflight() }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
     }
 }

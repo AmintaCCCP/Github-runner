@@ -1024,115 +1024,55 @@ final class WorkflowAnalyzerAndPatcherTests: XCTestCase {
         let dupPatch = patcher.patch(yaml: duplicateJobYAML, workflowPath: ".github/workflows/dup.yml")
         XCTAssertTrue(dupPatch.changed)
     }
-}
 
-final class FakeGitHubAPIClient: GitHubAPIClient, @unchecked Sendable {
-    var variables: [String: String] = [:]
-    var createdBranches: [String] = []
-    var updatedFiles: [(path: String, content: String, branch: String)] = []
-    var registrationTokenRequests = 0
-    var removeTokenRequests = 0
-    var deletedRunnerIDs: [Int] = []
-    var releaseOverride: GitHubRelease?
-    var releaseAssetDigest: String?
+    func testSwiftNativeRegexHandlesNonASCIICommentsMultilineAndMixedCaseSHA256() {
+        let yaml = """
+        # 中文注释：包含非 ASCII 字符 🚀 与全角符号（测试）
+        name: 多语言构建
+        on: push
+        jobs:
+          build:
+            runs-on: ${{ matrix.os }}
+            strategy:
+              matrix:
+                os:
+                  - macos-15 # 注释
+                  - ubuntu-latest
+            steps:
+              - run: echo "完成"
+        """
+        let analyzer = WorkflowAnalyzer()
+        let analysis = analyzer.analyze(yaml: yaml)
+        XCTAssertTrue(analysis.hasMacOSJobs)
+        XCTAssertEqual(analysis.macOSJobs.map(\.jobName), ["build"])
 
-    func validateToken() async throws -> GitHubUser {
-        GitHubUser(id: 1, login: "acme")
-    }
-
-    func listRepositories(page: Int, perPage: Int) async throws -> [Repository] { [] }
-    func listWorkflowFiles(owner: String, repo: String) async throws -> [GitHubContentItem] { [] }
-    func getFileContent(owner: String, repo: String, path: String, ref: String?) async throws -> GitHubContentItem {
-        GitHubContentItem(name: "ci.yml", path: path, sha: "abc", type: "file")
-    }
-    func listOpenPullRequests(owner: String, repo: String) async throws -> [PullRequestSummary] { [] }
-
-    func getActionsVariable(owner: String, repo: String, name: String) async throws -> ActionsVariable? {
-        guard let val = variables["\(owner)/\(repo):\(name)"] else { return nil }
-        return ActionsVariable(name: name, value: val)
-    }
-
-    func upsertActionsVariable(owner: String, repo: String, name: String, value: String) async throws {
-        variables["\(owner)/\(repo):\(name)"] = value
-    }
-
-    func getBranchSHA(owner: String, repo: String, branch: String) async throws -> String {
-        "basesha123"
-    }
-
-    func createBranch(owner: String, repo: String, branchName: String, fromSHA: String) async throws {
-        createdBranches.append(branchName)
-    }
-
-    func updateFile(
-        owner: String,
-        repo: String,
-        path: String,
-        content: String,
-        sha: String,
-        branch: String,
-        message: String
-    ) async throws {
-        updatedFiles.append((path, content, branch))
-    }
-
-    func createPullRequest(
-        owner: String,
-        repo: String,
-        title: String,
-        body: String,
-        head: String,
-        base: String
-    ) async throws -> PullRequestSummary {
-        PullRequestSummary(
-            id: 99,
-            number: 99,
-            title: title,
-            state: "open",
-            htmlURL: URL(string: "https://github.com/\(owner)/\(repo)/pull/99")!,
-            head: PullRequestRef(ref: head, sha: "headsha"),
-            base: PullRequestRef(ref: base, sha: "basesha123")
-        )
-    }
-
-    func createRegistrationToken(owner: String, repo: String) async throws -> RunnerTokenResponse {
-        registrationTokenRequests += 1
-        return RunnerTokenResponse(token: "REG_TOKEN_\(registrationTokenRequests)")
-    }
-
-    func createRemoveToken(owner: String, repo: String) async throws -> RunnerTokenResponse {
-        removeTokenRequests += 1
-        return RunnerTokenResponse(token: "REM_TOKEN_\(removeTokenRequests)")
-    }
-
-    func listSelfHostedRunners(owner: String, repo: String) async throws -> [SelfHostedRunner] {
-        []
-    }
-
-    func deleteSelfHostedRunner(owner: String, repo: String, runnerID: Int) async throws {
-        deletedRunnerIDs.append(runnerID)
-    }
-
-    func latestActionsRunnerRelease() async throws -> GitHubRelease {
-        if let releaseOverride {
-            return releaseOverride
-        }
-        return GitHubRelease(
+        let mixedSHA = "AbCdEf0123456789" + String(repeating: "aB", count: 24)
+        XCTAssertEqual(mixedSHA.count, 64)
+        let release = GitHubRelease(
             tagName: "v2.321.0",
+            body: """
+            中文说明：发布包校验
+            <!-- BEGIN SHA osx-arm64 -->
+            \(mixedSHA)  actions-runner-osx-arm64-2.321.0.tar.gz
+            <!-- END SHA osx-arm64 -->
+            """,
             assets: [
                 GitHubReleaseAsset(
                     name: "actions-runner-osx-arm64-2.321.0.tar.gz",
                     browserDownloadURL: URL(string: "https://example.com/arm64.tar.gz")!,
-                    size: 1024,
-                    digest: releaseAssetDigest
-                ),
-                GitHubReleaseAsset(
-                    name: "actions-runner-osx-x64-2.321.0.tar.gz",
-                    browserDownloadURL: URL(string: "https://example.com/x64.tar.gz")!,
-                    size: 1024,
-                    digest: releaseAssetDigest
+                    size: 1024
                 )
             ]
         )
+        let manager = RunnerBinaryManager(
+            apiClient: FakeGitHubAPIClient(),
+            httpClient: MockHTTPClient { _ in HTTPResponse(statusCode: 200, body: Data()) },
+            storagePaths: AppStoragePaths(baseURL: FileManager.default.temporaryDirectory)
+        )
+        let extracted = manager.extractExpectedSHA256(
+            asset: release.assets[0],
+            releaseBody: release.body
+        )
+        XCTAssertEqual(extracted, mixedSHA.lowercased())
     }
 }

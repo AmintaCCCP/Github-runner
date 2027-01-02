@@ -178,7 +178,7 @@ public final class PowerAssertionManager {
     fileprivate func scheduleDebouncedPowerRefresh() {
         debounceTask?.cancel()
         debounceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 600_000_000)
+            try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled else { return }
             self?.refreshPowerStatus()
         }

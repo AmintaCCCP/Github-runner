@@ -13,6 +13,8 @@ public struct SeatbeltProfileConfiguration: Equatable, Sendable {
     public let extraReadPaths: [String]
     public let extraWritePaths: [String]
     public let appStorageRoot: URL?
+    /// 当前作业已启用的托管型持久化缓存子目录（仅对这些受控子目录放行读写，继续隔离 Logs/Binaries/清单/其他沙箱）。
+    public let allowedPersistentCachePaths: [String]
 
     public init(
         sandboxRoot: URL,
@@ -21,7 +23,8 @@ public struct SeatbeltProfileConfiguration: Equatable, Sendable {
         allowNetwork: Bool = true,
         extraReadPaths: [String] = [],
         extraWritePaths: [String] = [],
-        appStorageRoot: URL? = nil
+        appStorageRoot: URL? = nil,
+        allowedPersistentCachePaths: [String] = []
     ) {
         self.sandboxRoot = sandboxRoot
         self.runnerBinaryDirectory = runnerBinaryDirectory
@@ -30,6 +33,7 @@ public struct SeatbeltProfileConfiguration: Equatable, Sendable {
         self.extraReadPaths = extraReadPaths
         self.extraWritePaths = extraWritePaths
         self.appStorageRoot = appStorageRoot
+        self.allowedPersistentCachePaths = allowedPersistentCachePaths
     }
 }
 
@@ -102,27 +106,37 @@ public struct SeatbeltProfileBuilder: Sendable {
 
     public func buildProfile(for config: SeatbeltProfileConfiguration) -> String {
         let appStorageRoot = resolveAppStorageRoot(for: config)
-        let sandboxPaths = standardizedAndResolvedPaths(for: config.sandboxRoot)
-        let runnerPaths = standardizedAndResolvedPaths(for: config.runnerBinaryDirectory)
+        let sandboxPaths = SandboxPathNormalizer.standardizedAndResolvedPaths(for: config.sandboxRoot)
+        let runnerPaths = SandboxPathNormalizer.standardizedAndResolvedPaths(for: config.runnerBinaryDirectory)
         let deniedReadDirs = buildDeniedReadDirectories(
             hostHomeDirectory: config.hostHomeDirectory,
             appStorageRoot: appStorageRoot
         )
-        let deniedReadFiles = buildHostHomeFiles(
+        let deniedReadFiles = buildHostHomePaths(
             hostHomeDirectory: config.hostHomeDirectory,
-            filenames: Self.protectedCredentialFiles
+            relativePaths: Self.protectedCredentialFiles,
+            isDirectory: false
         )
         let deniedWriteDirs = buildDeniedWritePaths(
             hostHomeDirectory: config.hostHomeDirectory,
             runnerBinaryDirectory: config.runnerBinaryDirectory,
             appStorageRoot: appStorageRoot
         )
-        let deniedWriteFiles = buildHostHomeFiles(
+        let deniedWriteFiles = buildHostHomePaths(
             hostHomeDirectory: config.hostHomeDirectory,
-            filenames: Self.protectedShellConfigFiles + Self.protectedCredentialFiles
+            relativePaths: Self.protectedShellConfigFiles + Self.protectedCredentialFiles,
+            isDirectory: false
         )
-        let tamperProtectedSubpaths = buildTamperProtectedSubpaths(sandboxRoot: config.sandboxRoot)
-        let tamperProtectedLiterals = buildTamperProtectedLiterals(sandboxRoot: config.sandboxRoot)
+        let tamperProtectedSubpaths = buildTamperProtectedPaths(
+            sandboxRoot: config.sandboxRoot,
+            relativePaths: Self.tamperProtectedRelativeDirectories,
+            isDirectory: true
+        )
+        let tamperProtectedLiterals = buildTamperProtectedPaths(
+            sandboxRoot: config.sandboxRoot,
+            relativePaths: Self.tamperProtectedRelativeFiles,
+            isDirectory: false
+        )
 
         var lines: [String] = [
             "(version 1)",
@@ -160,14 +174,20 @@ public struct SeatbeltProfileBuilder: Sendable {
         lines.append("  (subpath \"/private/etc\")")
         lines.append("  (subpath \"/private/var/db\")")
 
+        let normalizedExtraReadPaths = normalizeAllowlistPaths(config.extraReadPaths)
+        let normalizedExtraWritePaths = normalizeAllowlistPaths(config.extraWritePaths)
+        let normalizedPersistentCachePaths = normalizeAllowlistPaths(config.allowedPersistentCachePaths)
+
         for path in runnerPaths {
             lines.append("  (subpath \"\(escapeSchemeString(path))\")")
         }
         for path in sandboxPaths {
             lines.append("  (subpath \"\(escapeSchemeString(path))\")")
         }
-
-        for extraRead in config.extraReadPaths where !extraRead.isEmpty {
+        for cachePath in normalizedPersistentCachePaths {
+            lines.append("  (subpath \"\(escapeSchemeString(cachePath))\")")
+        }
+        for extraRead in normalizedExtraReadPaths {
             lines.append("  (subpath \"\(escapeSchemeString(extraRead))\")")
         }
         lines.append(")")
@@ -184,12 +204,15 @@ public struct SeatbeltProfileBuilder: Sendable {
         lines.append(")")
         lines.append("")
 
-        lines.append(";; Explicitly allow writes inside the per-run sandbox (and any extraWritePaths) after the deny block")
+        lines.append(";; Explicitly allow writes inside the per-run sandbox, enabled persistent caches, and extraWritePaths after the deny block")
         lines.append("(allow file-write*")
         for path in sandboxPaths {
             lines.append("  (subpath \"\(escapeSchemeString(path))\")")
         }
-        for extraWrite in config.extraWritePaths where !extraWrite.isEmpty {
+        for cachePath in normalizedPersistentCachePaths {
+            lines.append("  (subpath \"\(escapeSchemeString(cachePath))\")")
+        }
+        for extraWrite in normalizedExtraWritePaths {
             lines.append("  (subpath \"\(escapeSchemeString(extraWrite))\")")
         }
         lines.append(")")
@@ -225,52 +248,21 @@ public struct SeatbeltProfileBuilder: Sendable {
         raw
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
     }
 
-    private func standardizedAndResolvedPaths(for url: URL) -> [String] {
-        var seen: Set<String> = []
-        var result: [String] = []
+    private static let tamperProtectedRelativeFiles: [String] = [
+        "profile.sb",
+        "runner/config.sh",
+        "runner/run.sh",
+        "runner/env.sh"
+    ]
 
-        func appendWithPrivateAlias(_ rawPath: String) {
-            let trimmed = rawPath.count > 1 && rawPath.hasSuffix("/")
-                ? String(rawPath.dropLast())
-                : rawPath
-            if seen.insert(trimmed).inserted {
-                result.append(trimmed)
-            }
-
-            // macOS Foundation 的 resolvingSymlinksInPath() 会移除 /var、/tmp、/etc 的 /private 前缀，
-            // 但 Seatbelt 内核按真实 vnode 路径（/private/var 等）匹配，必须同时生成两种形式。
-            for prefix in ["/var", "/tmp", "/etc"] {
-                if trimmed == prefix || trimmed.hasPrefix(prefix + "/") {
-                    let privateVariant = "/private" + trimmed
-                    if seen.insert(privateVariant).inserted {
-                        result.append(privateVariant)
-                    }
-                } else if trimmed == "/private" + prefix || trimmed.hasPrefix("/private" + prefix + "/") {
-                    let shortVariant = String(trimmed.dropFirst("/private".count))
-                    if seen.insert(shortVariant).inserted {
-                        result.append(shortVariant)
-                    }
-                }
-            }
-        }
-
-        let standardized = url.standardizedFileURL.path
-        appendWithPrivateAlias(standardized)
-
-        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
-        appendWithPrivateAlias(resolved)
-
-        #if canImport(Darwin) || canImport(Glibc)
-        if let realCPath = realpath(standardized, nil) {
-            defer { free(realCPath) }
-            appendWithPrivateAlias(String(cString: realCPath))
-        }
-        #endif
-
-        return result
-    }
+    private static let tamperProtectedRelativeDirectories: [String] = [
+        "runner/bin",
+        "runner/externals"
+    ]
 
     /// 解析应用存储根目录：优先使用显式传入的 `appStorageRoot`，否则在 `sandboxRoot` 父目录名为 `Sandboxes` 时自动推导其上一级目录。
     private func resolveAppStorageRoot(for config: SeatbeltProfileConfiguration) -> URL? {
@@ -294,9 +286,10 @@ public struct SeatbeltProfileBuilder: Sendable {
             }
         }
 
-        let homeDirs = buildHostHomeSubdirectories(
+        let homeDirs = buildHostHomePaths(
             hostHomeDirectory: hostHomeDirectory,
-            subdirectories: Self.protectedHomeSubdirectories + Self.protectedCredentialSubdirectories
+            relativePaths: Self.protectedHomeSubdirectories + Self.protectedCredentialSubdirectories,
+            isDirectory: true
         )
         for path in homeDirs {
             appendUnique(path)
@@ -305,7 +298,7 @@ public struct SeatbeltProfileBuilder: Sendable {
         // 拒绝读取整个应用数据根目录（隔离 run-manifest.json、completed-jobs.json、Logs/ 与其他并发沙箱），
         // 后续在 (allow file-read* ...) 中利用最后匹配生效语义仅放行当前 sandboxRoot 与 runnerBinaryDirectory。
         if let appStorageRoot {
-            for path in standardizedAndResolvedPaths(for: appStorageRoot) {
+            for path in SandboxPathNormalizer.standardizedAndResolvedPaths(for: appStorageRoot) {
                 appendUnique(path)
             }
         }
@@ -327,11 +320,12 @@ public struct SeatbeltProfileBuilder: Sendable {
             }
         }
 
-        let homeDirs = buildHostHomeSubdirectories(
+        let homeDirs = buildHostHomePaths(
             hostHomeDirectory: hostHomeDirectory,
-            subdirectories: Self.protectedHomeSubdirectories
+            relativePaths: Self.protectedHomeSubdirectories
                 + Self.protectedCredentialSubdirectories
-                + Self.protectedPersistenceSubdirectories
+                + Self.protectedPersistenceSubdirectories,
+            isDirectory: true
         )
         for path in homeDirs {
             appendUnique(path)
@@ -339,18 +333,18 @@ public struct SeatbeltProfileBuilder: Sendable {
 
         // 拒绝写入整个应用数据根目录，后续在 (allow file-write* ...) 中仅放行当前 sandboxRoot。
         if let appStorageRoot {
-            for path in standardizedAndResolvedPaths(for: appStorageRoot) {
+            for path in SandboxPathNormalizer.standardizedAndResolvedPaths(for: appStorageRoot) {
                 appendUnique(path)
             }
         }
 
         // 禁止写入共享 runner 二进制缓存目录及其父级 Binaries 目录
-        for path in standardizedAndResolvedPaths(for: runnerBinaryDirectory) {
+        for path in SandboxPathNormalizer.standardizedAndResolvedPaths(for: runnerBinaryDirectory) {
             appendUnique(path)
         }
         let parentBinaryDir = runnerBinaryDirectory.standardizedFileURL.deletingLastPathComponent()
         if parentBinaryDir.lastPathComponent == "Binaries" {
-            for path in standardizedAndResolvedPaths(for: parentBinaryDir) {
+            for path in SandboxPathNormalizer.standardizedAndResolvedPaths(for: parentBinaryDir) {
                 appendUnique(path)
             }
         }
@@ -362,58 +356,22 @@ public struct SeatbeltProfileBuilder: Sendable {
         return paths
     }
 
-    private func buildHostHomeSubdirectories(hostHomeDirectory: URL, subdirectories: [String]) -> [String] {
+    /// 统一收集宿主机主目录下的受保护相对子目录或文件，并展开符号链接与 `/private` 别名。
+    private func buildHostHomePaths(
+        hostHomeDirectory: URL,
+        relativePaths: [String],
+        isDirectory: Bool
+    ) -> [String] {
         var seen: Set<String> = []
         var paths: [String] = []
 
-        let homeBases = standardizedAndResolvedPaths(for: hostHomeDirectory)
-        for subdirectory in subdirectories {
+        let homeBases = SandboxPathNormalizer.standardizedAndResolvedPaths(for: hostHomeDirectory)
+        for relativePath in relativePaths {
             for base in homeBases {
                 let candidateURL = URL(fileURLWithPath: base, isDirectory: true)
-                    .appendingPathComponent(subdirectory, isDirectory: true)
-                for path in standardizedAndResolvedPaths(for: candidateURL) {
-                    if seen.insert(path).inserted {
-                        paths.append(path)
-                    }
-                }
-            }
-        }
-        return paths
-    }
-
-    private func buildHostHomeFiles(hostHomeDirectory: URL, filenames: [String]) -> [String] {
-        var seen: Set<String> = []
-        var paths: [String] = []
-
-        let homeBases = standardizedAndResolvedPaths(for: hostHomeDirectory)
-        for filename in filenames {
-            for base in homeBases {
-                let candidateURL = URL(fileURLWithPath: base, isDirectory: true)
-                    .appendingPathComponent(filename, isDirectory: false)
-                for path in standardizedAndResolvedPaths(for: candidateURL) {
-                    if seen.insert(path).inserted {
-                        paths.append(path)
-                    }
-                }
-            }
-        }
-        return paths
-    }
-
-    private func buildTamperProtectedLiterals(sandboxRoot: URL) -> [String] {
-        var seen: Set<String> = []
-        var paths: [String] = []
-        let relativeFiles = [
-            "profile.sb",
-            "runner/config.sh",
-            "runner/run.sh",
-            "runner/env.sh"
-        ]
-        for base in standardizedAndResolvedPaths(for: sandboxRoot) {
-            let baseURL = URL(fileURLWithPath: base, isDirectory: true)
-            for rel in relativeFiles {
-                let path = baseURL.appendingPathComponent(rel, isDirectory: false).standardizedFileURL.path
-                if seen.insert(path).inserted {
+                    .appendingPathComponent(relativePath, isDirectory: isDirectory)
+                for path in SandboxPathNormalizer.standardizedAndResolvedPaths(for: candidateURL)
+                where seen.insert(path).inserted {
                     paths.append(path)
                 }
             }
@@ -421,17 +379,34 @@ public struct SeatbeltProfileBuilder: Sendable {
         return paths
     }
 
-    private func buildTamperProtectedSubpaths(sandboxRoot: URL) -> [String] {
+    /// 对白名单与持久化缓存路径统一复用 `SandboxPathNormalizer` 补齐 `/private` 别名并按顺序去重。
+    private func normalizeAllowlistPaths(_ rawPaths: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in rawPaths {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            for variant in SandboxPathNormalizer.canonicalPrefixes(for: trimmed)
+            where seen.insert(variant).inserted {
+                result.append(variant)
+            }
+        }
+        return result
+    }
+
+    /// 统一收集沙箱根目录下防篡改的相对文件或子目录路径。
+    private func buildTamperProtectedPaths(
+        sandboxRoot: URL,
+        relativePaths: [String],
+        isDirectory: Bool
+    ) -> [String] {
         var seen: Set<String> = []
         var paths: [String] = []
-        let relativeDirs = [
-            "runner/bin",
-            "runner/externals"
-        ]
-        for base in standardizedAndResolvedPaths(for: sandboxRoot) {
+
+        for base in SandboxPathNormalizer.standardizedAndResolvedPaths(for: sandboxRoot) {
             let baseURL = URL(fileURLWithPath: base, isDirectory: true)
-            for rel in relativeDirs {
-                let path = baseURL.appendingPathComponent(rel, isDirectory: true).standardizedFileURL.path
+            for rel in relativePaths {
+                let path = baseURL.appendingPathComponent(rel, isDirectory: isDirectory).standardizedFileURL.path
                 if seen.insert(path).inserted {
                     paths.append(path)
                 }

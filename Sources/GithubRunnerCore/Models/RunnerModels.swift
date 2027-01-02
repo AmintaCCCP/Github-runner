@@ -47,6 +47,28 @@ public enum RunnerLabelPolicy: Sendable {
     }
 }
 
+/// GitHub 外链安全校验策略：仅允许 HTTPS 协议且主机名为 `github.com` 或其合法子域，防止恶意链接跳转。
+public enum GitHubURLSafety: Sendable {
+    public static func isSafeGitHubURL(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              let rawHost = components.host?.lowercased(),
+              !rawHost.isEmpty else {
+            return false
+        }
+        if rawHost == "github.com" {
+            return true
+        }
+        guard rawHost.hasSuffix(".github.com") else {
+            return false
+        }
+        let prefix = rawHost.dropLast(".github.com".count)
+        return !prefix.isEmpty && !prefix.hasPrefix(".") && !prefix.hasSuffix(".")
+    }
+}
+
 public enum HostArchitecture: String, Codable, Equatable, Sendable {
     case arm64
     case x64
@@ -122,6 +144,8 @@ public struct ActiveRunnerSession: Identifiable, Equatable, Sendable {
     public var usingSandboxExec: Bool
     public var lastMessage: String?
     public var isDraining: Bool
+    /// 该活跃会话关联的 GitHub Actions 作业或仓库页面链接。
+    public var actionsURL: URL?
 
     public init(
         id: String,
@@ -133,7 +157,8 @@ public struct ActiveRunnerSession: Identifiable, Equatable, Sendable {
         currentJobName: String? = nil,
         usingSandboxExec: Bool = false,
         lastMessage: String? = nil,
-        isDraining: Bool = false
+        isDraining: Bool = false,
+        actionsURL: URL? = nil
     ) {
         self.id = id
         self.repositoryFullName = repositoryFullName
@@ -145,6 +170,7 @@ public struct ActiveRunnerSession: Identifiable, Equatable, Sendable {
         self.usingSandboxExec = usingSandboxExec
         self.lastMessage = lastMessage
         self.isDraining = isDraining
+        self.actionsURL = actionsURL
     }
 }
 
@@ -316,6 +342,279 @@ public struct RunnerLogEntry: Identifiable, Equatable, Sendable {
     }
 }
 
+/// 托管型持久化缓存分类（与 `SharedCache/` 子目录一一对应）。
+public enum PersistentCacheCategory: String, CaseIterable, Codable, Identifiable, Sendable {
+    case toolCache = "tool-cache"
+    case swiftPM = "swiftpm"
+    case cargo = "cargo"
+    case rustup = "rustup"
+    case npm = "npm"
+    case pnpm = "pnpm"
+    case xdgCache = "xdg-cache"
+    case clang = "clang"
+    case derivedData = "derived-data"
+
+    public var id: String { rawValue }
+
+    /// 分类中文展示名称。
+    public var displayName: String {
+        switch self {
+        case .toolCache: return "Actions 工具缓存（tool-cache）"
+        case .swiftPM: return "SwiftPM 依赖缓存"
+        case .cargo: return "Cargo 依赖缓存"
+        case .rustup: return "Rustup 工具链缓存"
+        case .npm: return "npm 包缓存"
+        case .pnpm: return "pnpm 存储与缓存"
+        case .xdgCache: return "XDG 通用缓存"
+        case .clang: return "Clang 模块缓存"
+        case .derivedData: return "Xcode DerivedData"
+        }
+    }
+
+    /// 分类简短说明。
+    public var summaryDescription: String {
+        switch self {
+        case .toolCache: return "复用 setup-node / setup-python 等下载的运行时工具。"
+        case .swiftPM: return "跨作业复用 Swift Package Manager 源码与二进制缓存。"
+        case .cargo: return "跨作业复用 Rust crate 索引与下载包。"
+        case .rustup: return "持久化 Rust 工具链组件（体积较大，默认关闭）。"
+        case .npm: return "跨作业复用 npm 下载缓存。"
+        case .pnpm: return "跨作业复用 pnpm 全局存储与可执行目录。"
+        case .xdgCache: return "通用 CLI 工具的 XDG_CACHE_HOME 缓存（默认关闭）。"
+        case .clang: return "按仓库与并发槽位隔离的 Clang 模块缓存（默认关闭）。"
+        case .derivedData: return "按仓库与并发槽位隔离的 Xcode 构建中间产物（默认关闭）。"
+        }
+    }
+
+    /// 默认启用的缓存类别集合。
+    public static let defaultEnabledCategories: Set<PersistentCacheCategory> = [
+        .toolCache,
+        .swiftPM,
+        .cargo,
+        .npm,
+        .pnpm
+    ]
+
+    /// 是否需要按仓库标识与并发槽位做隔离以适配多并发构建。
+    public var requiresRepositoryAndSlotIsolation: Bool {
+        self == .clang || self == .derivedData
+    }
+}
+
+/// 托管型持久化构建与工具缓存配置模型。
+public struct PersistentCacheSettings: Codable, Equatable, Sendable {
+    public static let defaultMaxCacheBudgetGB: Double = 10.0
+    public static let defaultRetentionDays: Int = 14
+
+    public var isEnabled: Bool
+    public var enabledCategories: Set<PersistentCacheCategory>
+    public var maxCacheBudgetGB: Double
+    public var retentionDays: Int
+
+    public init(
+        isEnabled: Bool = false,
+        enabledCategories: Set<PersistentCacheCategory> = PersistentCacheCategory.defaultEnabledCategories,
+        maxCacheBudgetGB: Double = PersistentCacheSettings.defaultMaxCacheBudgetGB,
+        retentionDays: Int = PersistentCacheSettings.defaultRetentionDays
+    ) {
+        self.isEnabled = isEnabled
+        self.enabledCategories = enabledCategories
+        self.maxCacheBudgetGB = max(1, maxCacheBudgetGB)
+        self.retentionDays = max(1, retentionDays)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled
+        case enabledCategories
+        case maxCacheBudgetGB
+        case retentionDays
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        self.enabledCategories = try container.decodeIfPresent(Set<PersistentCacheCategory>.self, forKey: .enabledCategories)
+            ?? PersistentCacheCategory.defaultEnabledCategories
+        self.maxCacheBudgetGB = max(
+            1,
+            try container.decodeIfPresent(Double.self, forKey: .maxCacheBudgetGB)
+                ?? PersistentCacheSettings.defaultMaxCacheBudgetGB
+        )
+        self.retentionDays = max(
+            1,
+            try container.decodeIfPresent(Int.self, forKey: .retentionDays)
+                ?? PersistentCacheSettings.defaultRetentionDays
+        )
+    }
+
+    public func isCategoryEnabled(_ category: PersistentCacheCategory) -> Bool {
+        isEnabled && enabledCategories.contains(category)
+    }
+
+    public mutating func setCategory(_ category: PersistentCacheCategory, enabled: Bool) {
+        if enabled {
+            enabledCategories.insert(category)
+        } else {
+            enabledCategories.remove(category)
+        }
+    }
+}
+
+/// 网络代理模式。
+public enum ProxyMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case system
+    case manual
+    case direct
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .manual: return "手动配置"
+        case .direct: return "禁用代理（直连）"
+        }
+    }
+}
+
+/// 网络代理配置（密码不落盘于此，统一保存于默认登录钥匙串）。
+public struct ProxyConfiguration: Codable, Equatable, Sendable {
+    public var mode: ProxyMode
+    public var httpProxy: String
+    public var httpsProxy: String
+    public var noProxy: String
+    public var username: String
+
+    public init(
+        mode: ProxyMode = .system,
+        httpProxy: String = "",
+        httpsProxy: String = "",
+        noProxy: String = "",
+        username: String = ""
+    ) {
+        self.mode = mode
+        self.httpProxy = httpProxy
+        self.httpsProxy = httpsProxy
+        self.noProxy = noProxy
+        self.username = username
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode
+        case httpProxy
+        case httpsProxy
+        case noProxy
+        case username
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.mode = try container.decodeIfPresent(ProxyMode.self, forKey: .mode) ?? .system
+        self.httpProxy = try container.decodeIfPresent(String.self, forKey: .httpProxy) ?? ""
+        self.httpsProxy = try container.decodeIfPresent(String.self, forKey: .httpsProxy) ?? ""
+        self.noProxy = try container.decodeIfPresent(String.self, forKey: .noProxy) ?? ""
+        self.username = try container.decodeIfPresent(String.self, forKey: .username) ?? ""
+    }
+
+    /// 解析代理地址的主机与端口（支持 `host:port` 与 `http://host:port` 两种写法）。
+    public static func parseHostAndPort(from raw: String, defaultPort: Int = 8080) -> (host: String, port: Int)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard let components = URLComponents(string: normalized),
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        let port = components.port ?? defaultPort
+        guard port > 0 && port <= 65535 else { return nil }
+        return (host, port)
+    }
+
+    /// 构造注入环境变量的代理 URL（按需附带百分号编码后的用户名与密码）。
+    public static func buildProxyURLString(
+        raw: String,
+        username: String,
+        password: String?
+    ) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard var components = URLComponents(string: normalized),
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanUser.isEmpty {
+            let strictCredentialAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+            components.percentEncodedUser = cleanUser.addingPercentEncoding(withAllowedCharacters: strictCredentialAllowed) ?? cleanUser
+            if let password, !password.isEmpty {
+                components.percentEncodedPassword = password.addingPercentEncoding(withAllowedCharacters: strictCredentialAllowed) ?? password
+            }
+        }
+        return components.string
+    }
+
+    /// 拆分 `noProxy` 逗号分隔列表为排除主机数组。
+    public var noProxyExceptionsList: [String] {
+        noProxy
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+}
+
+/// 自定义环境变量条目（当 `isSecret == true` 时，`AppSettings` 中仅持久化空字符串占位，真实密文存放在钥匙串）。
+public struct CustomEnvironmentEntry: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public var key: String
+    public var value: String
+    public var isSecret: Bool
+    public var isEnabled: Bool
+
+    public init(
+        id: UUID = UUID(),
+        key: String,
+        value: String = "",
+        isSecret: Bool = false,
+        isEnabled: Bool = true
+    ) {
+        self.id = id
+        self.key = key
+        self.value = isSecret ? "" : value
+        self.isSecret = isSecret
+        self.isEnabled = isEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case key
+        case value
+        case isSecret
+        case isEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.key = try container.decodeIfPresent(String.self, forKey: .key) ?? ""
+        self.isSecret = try container.decodeIfPresent(Bool.self, forKey: .isSecret) ?? false
+        let decodedValue = try container.decodeIfPresent(String.self, forKey: .value) ?? ""
+        self.value = self.isSecret ? "" : decodedValue
+        self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(key, forKey: .key)
+        try container.encode(isSecret ? "" : value, forKey: .value)
+        try container.encode(isSecret, forKey: .isSecret)
+        try container.encode(isEnabled, forKey: .isEnabled)
+    }
+}
+
 public struct AppSettings: Codable, Equatable, Sendable {
     public var runnerLabel: String
     public var useSandboxExec: Bool
@@ -331,6 +630,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var maxStorageBudgetGB: Double
     public var sandboxRetentionDays: Int
     public var retainedBinaryVersions: Int
+    /// 自定义统一存储根目录（`nil` 表示使用系统盘默认路径 `~/Library/Caches/GithubRunner`）。
+    public var customStorageRootPath: String?
+    /// 托管型持久化构建与工具缓存配置。
+    public var persistentCache: PersistentCacheSettings
+    /// 网络代理配置（同时作用于应用控制面与作业执行环境）。
+    public var proxyConfiguration: ProxyConfiguration
+    /// 用户自定义作业环境变量列表。
+    public var customEnvironmentVariables: [CustomEnvironmentEntry]
 
     public static let defaultRunnerLabel = "local-mac-runner"
     public static let actionsVariableName = "LOCAL_RUNNER_ENABLED"
@@ -356,7 +663,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         minFreeDiskSpaceGB: Double = AppSettings.defaultMinFreeDiskSpaceGB,
         maxStorageBudgetGB: Double = AppSettings.defaultMaxStorageBudgetGB,
         sandboxRetentionDays: Int = AppSettings.defaultSandboxRetentionDays,
-        retainedBinaryVersions: Int = AppSettings.defaultRetainedBinaryVersions
+        retainedBinaryVersions: Int = AppSettings.defaultRetainedBinaryVersions,
+        customStorageRootPath: String? = nil,
+        persistentCache: PersistentCacheSettings = PersistentCacheSettings(),
+        proxyConfiguration: ProxyConfiguration = ProxyConfiguration(),
+        customEnvironmentVariables: [CustomEnvironmentEntry] = []
     ) {
         self.runnerLabel = RunnerLabelPolicy.sanitizedOrDefault(runnerLabel)
         self.useSandboxExec = useSandboxExec
@@ -372,6 +683,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.maxStorageBudgetGB = max(0, maxStorageBudgetGB)
         self.sandboxRetentionDays = max(1, sandboxRetentionDays)
         self.retainedBinaryVersions = max(1, retainedBinaryVersions)
+        self.customStorageRootPath = customStorageRootPath
+        self.persistentCache = persistentCache
+        self.proxyConfiguration = proxyConfiguration
+        self.customEnvironmentVariables = customEnvironmentVariables
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -389,6 +704,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case maxStorageBudgetGB
         case sandboxRetentionDays
         case retainedBinaryVersions
+        case customStorageRootPath
+        case persistentCache
+        case proxyConfiguration
+        case customEnvironmentVariables
     }
 
     public init(from decoder: Decoder) throws {
@@ -410,9 +729,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
         let alreadyMigrated = try container.decodeIfPresent(Bool.self, forKey: .sandboxExecDefaultMigrated) ?? false
         if !alreadyMigrated {
-            // One-time upgrade migration: earlier builds persisted `useSandboxExec: true` by default,
-            // which causes macOS appleeventsd/Finder to reject osascript (-10004). Reset once to `false`
-            // while preserving any future explicit opt-in by the user.
+            // 一次性升级迁移：早期版本默认持久化了 `useSandboxExec: true`，
+            // 会导致 macOS appleeventsd/Finder 拒绝 osascript（-10004）。首次迁移重置为 `false`，保留用户后续显式开启。
             self.useSandboxExec = false
             self.sandboxExecDefaultMigrated = true
         } else {
@@ -450,6 +768,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
             try container.decodeIfPresent(Int.self, forKey: .retainedBinaryVersions)
                 ?? AppSettings.defaultRetainedBinaryVersions
         )
+        let rawCustomRoot = try container.decodeIfPresent(String.self, forKey: .customStorageRootPath)
+        self.customStorageRootPath = (rawCustomRoot?.isEmpty == false) ? rawCustomRoot : nil
+        self.persistentCache = try container.decodeIfPresent(PersistentCacheSettings.self, forKey: .persistentCache)
+            ?? PersistentCacheSettings()
+        self.proxyConfiguration = try container.decodeIfPresent(ProxyConfiguration.self, forKey: .proxyConfiguration)
+            ?? ProxyConfiguration()
+        self.customEnvironmentVariables = try container.decodeIfPresent([CustomEnvironmentEntry].self, forKey: .customEnvironmentVariables)
+            ?? []
     }
 
     public static func decodeWithMigration(from data: Data) throws -> (settings: AppSettings, didMigrate: Bool) {
@@ -485,6 +811,34 @@ public struct AppSettings: Codable, Equatable, Sendable {
         }
     }
 
+    /// 判断指定仓库是否在本地运行器启用集合中（`enabledRepoIDs == nil` 表示全部已接管仓库默认启用）。
+    public func isRepositoryEnabled(_ repoID: Int) -> Bool {
+        guard let enabledRepoIDs else { return true }
+        return enabledRepoIDs.contains(repoID)
+    }
+
+    /// 返回更新单仓库本地开关后的新 `AppSettings`；首次关闭单仓库时从全部已接管仓库 ID 集合初始化。
+    public func updatingRepositoryEnabled(
+        _ repoID: Int,
+        enabled: Bool,
+        allManagedRepoIDs: [Int]
+    ) -> AppSettings {
+        var copy = self
+        if var existing = copy.enabledRepoIDs {
+            if enabled {
+                existing.insert(repoID)
+            } else {
+                existing.remove(repoID)
+            }
+            copy.enabledRepoIDs = existing
+        } else if !enabled {
+            var initialized = Set(allManagedRepoIDs)
+            initialized.remove(repoID)
+            copy.enabledRepoIDs = initialized
+        }
+        return copy
+    }
+
     private static func logInvalidRunnerLabelFallback(_ invalidLabel: String) {
         let preview = invalidLabel
             .replacingOccurrences(of: "\r", with: "\\r")
@@ -516,16 +870,63 @@ public struct SandboxDirectoryInfo: Identifiable, Equatable, Sendable {
     }
 }
 
+/// 单类托管型持久化缓存的磁盘占用信息。
+public struct PersistentCacheCategoryUsage: Identifiable, Equatable, Sendable {
+    public var id: PersistentCacheCategory { category }
+    public let category: PersistentCacheCategory
+    public let url: URL
+    public let sizeBytes: Int64
+    public let modifiedAt: Date?
+    public let isInUse: Bool
+
+    public init(
+        category: PersistentCacheCategory,
+        url: URL,
+        sizeBytes: Int64,
+        modifiedAt: Date? = nil,
+        isInUse: Bool = false
+    ) {
+        self.category = category
+        self.url = url
+        self.sizeBytes = sizeBytes
+        self.modifiedAt = modifiedAt
+        self.isInUse = isInUse
+    }
+}
+
+/// 持久化缓存回收或清理结果。
+public struct PersistentCacheCleanupResult: Equatable, Sendable {
+    public let removedPaths: [String]
+    public let skippedActivePaths: [String]
+    public let reclaimedBytes: Int64
+    public let errors: [String]
+
+    public init(
+        removedPaths: [String] = [],
+        skippedActivePaths: [String] = [],
+        reclaimedBytes: Int64 = 0,
+        errors: [String] = []
+    ) {
+        self.removedPaths = removedPaths
+        self.skippedActivePaths = skippedActivePaths
+        self.reclaimedBytes = reclaimedBytes
+        self.errors = errors
+    }
+}
+
 public struct StorageBreakdown: Equatable, Sendable {
     public let runnerBinariesBytes: Int64
     public let activeSandboxesBytes: Int64
     public let reclaimableSandboxesBytes: Int64
     public let logsBytes: Int64
+    public let persistentCacheBytes: Int64
+    public let persistentCacheCategories: [PersistentCacheCategoryUsage]
     public let sandboxes: [SandboxDirectoryInfo]
     public let volumeAvailableBytes: Int64?
+    public let isTargetVolumeOffline: Bool
 
     public var totalBytes: Int64 {
-        runnerBinariesBytes + activeSandboxesBytes + reclaimableSandboxesBytes + logsBytes
+        runnerBinariesBytes + activeSandboxesBytes + reclaimableSandboxesBytes + logsBytes + persistentCacheBytes
     }
 
     public var reclaimableTotalBytes: Int64 {
@@ -537,15 +938,21 @@ public struct StorageBreakdown: Equatable, Sendable {
         activeSandboxesBytes: Int64 = 0,
         reclaimableSandboxesBytes: Int64 = 0,
         logsBytes: Int64 = 0,
+        persistentCacheBytes: Int64 = 0,
+        persistentCacheCategories: [PersistentCacheCategoryUsage] = [],
         sandboxes: [SandboxDirectoryInfo] = [],
-        volumeAvailableBytes: Int64? = nil
+        volumeAvailableBytes: Int64? = nil,
+        isTargetVolumeOffline: Bool = false
     ) {
         self.runnerBinariesBytes = runnerBinariesBytes
         self.activeSandboxesBytes = activeSandboxesBytes
         self.reclaimableSandboxesBytes = reclaimableSandboxesBytes
         self.logsBytes = logsBytes
+        self.persistentCacheBytes = persistentCacheBytes
+        self.persistentCacheCategories = persistentCacheCategories
         self.sandboxes = sandboxes
         self.volumeAvailableBytes = volumeAvailableBytes
+        self.isTargetVolumeOffline = isTargetVolumeOffline
     }
 }
 
@@ -706,8 +1113,11 @@ public enum AccessibilityCopyFormatter {
         let active = formatter.string(fromByteCount: breakdown.activeSandboxesBytes)
         let reclaimable = formatter.string(fromByteCount: breakdown.reclaimableSandboxesBytes)
         let logs = formatter.string(fromByteCount: breakdown.logsBytes)
-        var summary = "总占用 \(total)，其中运行器二进制 \(binaries)，活跃沙箱 \(active)，可回收沙箱 \(reclaimable)，运行日志 \(logs)"
-        if let available = breakdown.volumeAvailableBytes {
+        let sharedCache = formatter.string(fromByteCount: breakdown.persistentCacheBytes)
+        var summary = "总占用 \(total)，其中运行器二进制 \(binaries)，活跃沙箱 \(active)，可回收沙箱 \(reclaimable)，持久化缓存 \(sharedCache)，运行日志 \(logs)"
+        if breakdown.isTargetVolumeOffline {
+            summary += "，目标外置卷当前已离线"
+        } else if let available = breakdown.volumeAvailableBytes {
             summary += "，磁盘可用空间 \(formatter.string(fromByteCount: available))"
         }
         return summary

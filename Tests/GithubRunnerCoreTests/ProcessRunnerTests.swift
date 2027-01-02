@@ -74,7 +74,7 @@ final class ProcessRunnerTests: XCTestCase {
 
     func testFoundationProcessHandleTerminateGracefullyEscalatesToSIGKILLWhenSIGTERMIsIgnored() async throws {
         let runner = FoundationProcessRunner()
-        let readyBox = ReadyLineBox()
+        let readyBox = LockedBox<Bool>(false)
         let handle = try runner.spawn(
             executablePath: "/bin/sh",
             arguments: ["-c", "trap '' TERM; echo READY; sleep 30"],
@@ -82,15 +82,15 @@ final class ProcessRunnerTests: XCTestCase {
             environment: nil
         ) { line in
             if line.contains("READY") {
-                readyBox.markReady()
+                readyBox.set(true)
             }
         }
 
         let readyDeadline = Date().addingTimeInterval(3.0)
-        while !readyBox.isReady && Date() < readyDeadline {
-            try await Task.sleep(nanoseconds: 20_000_000)
+        while !readyBox.value && Date() < readyDeadline {
+            try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertTrue(readyBox.isReady, "Expected spawned shell to signal READY after installing TERM trap")
+        XCTAssertTrue(readyBox.value, "Expected spawned shell to signal READY after installing TERM trap")
 
         let start = Date()
         let exitCode = await handle.terminateGracefully(gracePeriodNanoseconds: 300_000_000)
@@ -102,7 +102,7 @@ final class ProcessRunnerTests: XCTestCase {
 
     func testFoundationProcessHandleProcessGroupTerminationKillsGrandchildProcesses() async throws {
         let runner = FoundationProcessRunner()
-        let pidBox = ChildPIDBox()
+        let pidBox = LockedBox<Int32?>(nil)
         let handle = try runner.spawn(
             executablePath: "/bin/sh",
             arguments: ["-c", "sleep 30 & echo CHILD:$!; wait"],
@@ -118,10 +118,10 @@ final class ProcessRunnerTests: XCTestCase {
         }
 
         let deadline = Date().addingTimeInterval(3.0)
-        while pidBox.pid == nil && Date() < deadline {
-            try await Task.sleep(nanoseconds: 20_000_000)
+        while pidBox.value == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
         }
-        let childPID = try XCTUnwrap(pidBox.pid, "Expected child PID to be printed by shell")
+        let childPID = try XCTUnwrap(pidBox.value, "Expected child PID to be printed by shell")
 
         _ = await handle.terminateGracefully(gracePeriodNanoseconds: 300_000_000)
 
@@ -129,7 +129,7 @@ final class ProcessRunnerTests: XCTestCase {
         // 给内核短暂时间回收子进程
         let reapDeadline = Date().addingTimeInterval(2.0)
         while kill(childPID, 0) == 0 && Date() < reapDeadline {
-            try await Task.sleep(nanoseconds: 30_000_000)
+            try await Task.sleep(for: .milliseconds(30))
         }
         if let pgid = handle.processGroupIdentifier {
             XCTAssertGreaterThan(pgid, 0)
@@ -152,39 +152,5 @@ final class ProcessRunnerTests: XCTestCase {
         let (code1, code2) = await (first, second)
         XCTAssertEqual(code1, 0)
         XCTAssertEqual(code2, 0)
-    }
-}
-
-private final class ReadyLineBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var ready = false
-
-    var isReady: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return ready
-    }
-
-    func markReady() {
-        lock.lock()
-        ready = true
-        lock.unlock()
-    }
-}
-
-private final class ChildPIDBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Int32?
-
-    var pid: Int32? {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
-
-    func set(_ newValue: Int32) {
-        lock.lock()
-        value = newValue
-        lock.unlock()
     }
 }

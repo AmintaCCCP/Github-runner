@@ -142,35 +142,34 @@ private final class SessionOutputChannel: @unchecked Sendable {
     }
 
     func enqueue(_ line: String) {
-        lock.lock()
-        guard !isClosed else {
-            lock.unlock()
-            return
+        let continuation: CheckedContinuation<Void, Never>? = lock.withLock {
+            guard !isClosed else { return nil }
+            if buffer.count - head >= maxBufferedLines {
+                head += 1
+            }
+            buffer.append(line)
+            if head >= 1024 && head * 2 >= buffer.count {
+                buffer.removeFirst(head)
+                head = 0
+            }
+            let pending = waiter
+            waiter = nil
+            return pending
         }
-        if buffer.count - head >= maxBufferedLines {
-            head += 1
-        }
-        buffer.append(line)
-        if head >= 1024 && head * 2 >= buffer.count {
-            buffer.removeFirst(head)
-            head = 0
-        }
-        let continuation = waiter
-        waiter = nil
-        lock.unlock()
         continuation?.resume()
     }
 
     func close() {
-        lock.lock()
-        isClosed = true
-        let continuation = waiter
-        waiter = nil
-        lock.unlock()
+        let continuation: CheckedContinuation<Void, Never>? = lock.withLock {
+            isClosed = true
+            let pending = waiter
+            waiter = nil
+            return pending
+        }
         continuation?.resume()
     }
 
-    /// 同步出队一批日志行，避免在异步上下文中直接调用 NSLock.lock()/unlock()。
+    /// 同步出队一批日志行，避免在异步上下文中直接进行手动加解锁。
     private func dequeueBatchSync(maxCount: Int) -> (batch: [String], isClosed: Bool) {
         lock.withLock {
             let available = buffer.count - head
@@ -234,16 +233,17 @@ private enum EphemeralCycleOutcome: Sendable {
 }
 
 public actor RunnerCoordinator {
-    private let apiClient: any GitHubAPIClient
-    private let binaryManager: any RunnerBinaryManaging
+    private var apiClient: any GitHubAPIClient
+    private var binaryManager: any RunnerBinaryManaging
     private let processRunner: any ProcessRunner
-    private let storageManager: StorageManager
+    private var storageManager: StorageManager
     private let sandboxBuilder: SandboxEnvironmentBuilder
     private let seatbeltBuilder: SeatbeltProfileBuilder
+    private let secretStore: (any EnvironmentSecretStore)?
     private let architecture: HostArchitecture
     private let sandboxExecPath: String
     private let maxLogEntries: Int
-    private let maxCyclesPerRepo: Int? // Optional limit for deterministic testing
+    private let maxCyclesPerRepo: Int? // 供确定性测试使用的可选循环上限
     private let outputFlushIntervalNanoseconds: UInt64
     private let maxAPIConcurrency: Int
     private let maxConsecutiveFailures: Int
@@ -252,7 +252,7 @@ public actor RunnerCoordinator {
     private let jitterFactor: @Sendable () -> Double
     private let networkMonitor: (any NetworkPathMonitoring)?
     private let slotPool: ConcurrencySlotPool
-    private let sessionLogWriter: SessionLogWriter
+    private var sessionLogWriter: SessionLogWriter
     private let processGroupOwnershipVerifier: @Sendable (Int32, RunnerRunManifestEntry) -> Bool
     private let processGroupSignalSender: @Sendable (Int32, Int32) -> Int32
     private let onDemandPollingEnabled: Bool
@@ -271,8 +271,13 @@ public actor RunnerCoordinator {
     private var managedRepositories: [Repository] = []
     private var activeSessions: [String: ActiveRunnerSession] = [:]
     private var activeHandles: [String: any RunningProcessHandle] = [:]
+    private var activeCachePathsByRunID: [String: Set<String>] = [:]
+    private var activeSlotIndexByRunID: [String: Int] = [:]
+    private var activeSessionSecrets: [String: [String]] = [:]
+    private var manuallyCancelledRunIDs: Set<String> = []
     private var repoLoopTasks: [String: Task<Void, Never>] = [:]
     private var onDemandSchedulerTask: Task<Void, Never>?
+    private var reconciliationTask: Task<Void, Never>?
     private var repoETags: [String: String] = [:]
     private var dispatchedJobIDs: [String: Set<Int>] = [:]
     private var repoRateLimitCounts: [String: Int] = [:]
@@ -305,6 +310,7 @@ public actor RunnerCoordinator {
         storageManager: StorageManager = StorageManager(),
         sandboxBuilder: SandboxEnvironmentBuilder = SandboxEnvironmentBuilder(),
         seatbeltBuilder: SeatbeltProfileBuilder = SeatbeltProfileBuilder(),
+        secretStore: (any EnvironmentSecretStore)? = nil,
         settings: AppSettings = AppSettings(),
         architecture: HostArchitecture = .current,
         sandboxExecPath: String = "/usr/bin/sandbox-exec",
@@ -328,6 +334,7 @@ public actor RunnerCoordinator {
         self.storageManager = storageManager
         self.sandboxBuilder = sandboxBuilder
         self.seatbeltBuilder = seatbeltBuilder
+        self.secretStore = secretStore
         self.settings = settings
         self.architecture = architecture
         self.sandboxExecPath = sandboxExecPath
@@ -339,7 +346,7 @@ public actor RunnerCoordinator {
         self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
         self.maxCompletedJobs = max(1, maxCompletedJobs)
         self.sleepNanoseconds = sleepNanoseconds ?? { ns in
-            try await Task.sleep(nanoseconds: ns)
+            try await Task.sleep(for: .nanoseconds(ns))
         }
         self.jitterFactor = jitterFactor ?? {
             Double.random(in: 0.8...1.2)
@@ -387,9 +394,216 @@ public actor RunnerCoordinator {
     }
 
     public func updateSettings(_ newSettings: AppSettings) {
+        let previousSettings = self.settings
         self.settings = newSettings
         let newLimit = newSettings.maxConcurrentRunners
         Task { await slotPool.updateLimit(newLimit) }
+
+        if isGlobalSwitchEnabled && !isTransitioning && !isDraining && previousSettings.enabledRepoIDs != newSettings.enabledRepoIDs {
+            let previousTask = reconciliationTask
+            reconciliationTask = Task { [weak self] in
+                await previousTask?.value
+                await self?.reconcileEnabledRepositoriesIfNeeded(
+                    previousSettings: previousSettings,
+                    newSettings: newSettings
+                )
+            }
+        }
+    }
+
+    /// 根据最新 `enabledRepoIDs` 增量调和单个仓库的启停状态（支持在运行时动态切换单仓开关而无需重启全局开关）。
+    public func reconcileEnabledRepositoriesIfNeeded(
+        previousSettings: AppSettings,
+        newSettings: AppSettings
+    ) async {
+        guard isGlobalSwitchEnabled && !isTransitioning && !isDraining else { return }
+
+        let newlyDisabledRepos = managedRepositories.filter { repo in
+            previousSettings.isRepositoryEnabled(repo.id) && !newSettings.isRepositoryEnabled(repo.id)
+        }
+        let newlyEnabledRepos = managedRepositories.filter { repo in
+            !previousSettings.isRepositoryEnabled(repo.id) && newSettings.isRepositoryEnabled(repo.id)
+        }
+        guard !newlyDisabledRepos.isEmpty || !newlyEnabledRepos.isEmpty else { return }
+
+        if !newlyDisabledRepos.isEmpty {
+            appendLog(
+                .info,
+                source: "协调器",
+                message: "正在为 \(newlyDisabledRepos.count) 个仓库停用本地运行器并回切云端..."
+            )
+            for repo in newlyDisabledRepos {
+                repoLoopTasks.removeValue(forKey: repo.fullName)?.cancel()
+                repoETags.removeValue(forKey: repo.fullName)
+                dispatchedJobIDs.removeValue(forKey: repo.fullName)
+                repoRateLimitCounts.removeValue(forKey: repo.fullName)
+            }
+
+            _ = await setLocalRunnerVariableConcurrently(
+                for: newlyDisabledRepos,
+                enabled: false,
+                stopOnFirstError: false
+            )
+
+            let disabledNames = Set(newlyDisabledRepos.map(\.fullName))
+            var idleSessionsToStop: [ActiveRunnerSession] = []
+            var idleHandlesToAwait: [(session: ActiveRunnerSession, handle: any RunningProcessHandle)] = []
+
+            for session in activeSessions.values where disabledNames.contains(session.repositoryFullName) {
+                if session.state == .runningJob {
+                    if var updated = activeSessions[session.id] {
+                        updated.isDraining = true
+                        activeSessions[session.id] = updated
+                    }
+                    repositoryStatuses[session.repositoryFullName] = RepositoryHealthStatus(
+                        repositoryFullName: session.repositoryFullName,
+                        lifecycleState: .draining
+                    )
+                } else {
+                    manuallyCancelledRunIDs.insert(session.id)
+                    idleSessionsToStop.append(session)
+                    if let handle = activeHandles.removeValue(forKey: session.id) {
+                        handle.terminate()
+                        idleHandlesToAwait.append((session, handle))
+                    }
+                    if var updated = activeSessions[session.id] {
+                        updated.state = .stopping
+                        updated.isDraining = false
+                        activeSessions[session.id] = updated
+                    }
+                }
+            }
+            emitSnapshot()
+
+            if !idleHandlesToAwait.isEmpty {
+                let graceNanoseconds = UInt64(min(max(1, settings.terminationGracePeriodSeconds), 5)) * 1_000_000_000
+                _ = await terminateHandlesConcurrently(idleHandlesToAwait, gracePeriodNanoseconds: graceNanoseconds)
+            }
+            if !idleSessionsToStop.isEmpty {
+                await cleanupSessionsConcurrently(idleSessionsToStop, autoCleanup: settings.autoCleanupAfterJob)
+                for session in idleSessionsToStop {
+                    manuallyCancelledRunIDs.remove(session.id)
+                    let repoObj = managedRepositories.first { $0.fullName == session.repositoryFullName }
+                    recordCompletedJob(
+                        session: session,
+                        status: .cancelled,
+                        exitCode: nil,
+                        actionsURL: session.actionsURL ?? repoObj.map { $0.htmlURL.appendingPathComponent("actions") },
+                        errorMessage: "已停用该仓库的本地运行器开关"
+                    )
+                    activeSessions.removeValue(forKey: session.id)
+                    releaseSessionRuntimeTracking(for: session.id)
+                }
+            }
+
+            for repo in newlyDisabledRepos {
+                let hasDrainingSession = activeSessions.values.contains { $0.repositoryFullName == repo.fullName }
+                if !hasDrainingSession {
+                    repositoryStatuses[repo.fullName] = RepositoryHealthStatus(
+                        repositoryFullName: repo.fullName,
+                        lifecycleState: .stopped
+                    )
+                }
+            }
+        }
+
+        if !newlyEnabledRepos.isEmpty {
+            appendLog(
+                .info,
+                source: "协调器",
+                message: "正在为 \(newlyEnabledRepos.count) 个仓库启用本地运行器..."
+            )
+            let (succeededRepos, _) = await setLocalRunnerVariableConcurrently(
+                for: newlyEnabledRepos,
+                enabled: true,
+                stopOnFirstError: false
+            )
+            let initialLifecycle: RepositoryLifecycleState = onDemandPollingEnabled ? .standby : .active
+            for repo in succeededRepos {
+                repositoryStatuses[repo.fullName] = RepositoryHealthStatus(
+                    repositoryFullName: repo.fullName,
+                    lifecycleState: initialLifecycle
+                )
+                if !onDemandPollingEnabled, let binary = installedBinary {
+                    startEphemeralLoop(for: repo, binary: binary)
+                }
+            }
+        }
+
+        if onDemandPollingEnabled, let binary = installedBinary {
+            let enabledRepos = managedRepositories.filter { settings.isRepositoryEnabled($0.id) }
+            if enabledRepos.isEmpty {
+                onDemandSchedulerTask?.cancel()
+                onDemandSchedulerTask = nil
+            } else {
+                startOnDemandScheduler(for: enabledRepos, binary: binary)
+            }
+        }
+
+        persistRunManifest()
+        emitSnapshot()
+    }
+
+    /// 精确停止单个活跃运行器会话，不影响其他会话或全局运行器总开关。
+    public func stopSession(runID: String, forceKill: Bool = false) async {
+        guard var session = activeSessions[runID] else { return }
+        manuallyCancelledRunIDs.insert(runID)
+        session.state = .stopping
+        session.isDraining = false
+        activeSessions[runID] = session
+
+        let actionLabel = forceKill ? "强制终止" : "手动停止"
+        appendLog(.warning, source: session.repositoryFullName, message: "正在\(actionLabel)运行器会话 \(runID)...", runID: runID)
+        emitSnapshot()
+
+        if let handle = activeHandles.removeValue(forKey: runID) {
+            let graceNanoseconds: UInt64 = forceKill
+                ? 0
+                : UInt64(min(max(1, settings.terminationGracePeriodSeconds), 5)) * 1_000_000_000
+            _ = await handle.terminateGracefully(gracePeriodNanoseconds: graceNanoseconds)
+        }
+    }
+
+    /// 检查指定运行 ID 是否仍存在落盘日志文件（用于日志回放降级提示）。
+    public func hasPersistedLogFile(forRunID runID: String) -> Bool {
+        guard let fileURL = try? storageManager.logFileURL(for: runID) else {
+            return false
+        }
+        return FileManager.default.fileExists(atPath: fileURL.path)
+    }
+
+    /// 安全切换存储根目录（仅当不存在活跃会话时允许切换，同步更新存储管理器、二进制管理器与日志写入器）。
+    @discardableResult
+    public func updateStorage(
+        storageManager newStorageManager: StorageManager,
+        binaryManager newBinaryManager: any RunnerBinaryManaging
+    ) -> Bool {
+        guard activeSessions.isEmpty else { return false }
+        self.storageManager = newStorageManager
+        self.binaryManager = newBinaryManager
+        self.sessionLogWriter = SessionLogWriter(logsDirectoryURL: newStorageManager.paths.logsURL)
+        self.installedBinary = nil
+        self.completedJobs = Array(newStorageManager.loadCompletedJobs().prefix(max(1, maxCompletedJobs)))
+        emitSnapshot()
+        return true
+    }
+
+    /// 代理配置变更后同步更新控制面 `GitHubAPIClient` 与 `RunnerBinaryManager`。
+    public func updateNetworkClients(
+        apiClient newAPIClient: any GitHubAPIClient,
+        binaryManager newBinaryManager: any RunnerBinaryManaging
+    ) {
+        self.apiClient = newAPIClient
+        self.binaryManager = newBinaryManager
+    }
+
+    /// 返回当前所有活跃作业正在使用的托管型持久化缓存路径集合（用于清理保护）。
+    public func activePersistentCachePaths() -> Set<String> {
+        var result: Set<String> = []
+        for paths in activeCachePathsByRunID.values {
+            result.formUnion(paths)
+        }
+        return result
     }
 
     /// 取消正在进行的 actions/runner 二进制包下载任务。
@@ -449,12 +663,7 @@ public actor RunnerCoordinator {
             emitSnapshot()
         }
 
-        let targetRepos: [Repository]
-        if let enabledIDs = settings.enabledRepoIDs {
-            targetRepos = repos.filter { enabledIDs.contains($0.id) }
-        } else {
-            targetRepos = repos
-        }
+        let targetRepos = repos.filter { settings.isRepositoryEnabled($0.id) }
 
         appendLog(.info, source: "协调器", message: "正在为 \(targetRepos.count) 个已接管仓库开启本地 macOS 运行器模式...")
 
@@ -551,15 +760,7 @@ public actor RunnerCoordinator {
         appendLog(.info, source: "协调器", message: "正在关闭本地 macOS 运行器模式并回切至 GitHub 云端运行器...")
 
         // 1. 立即取消按需调度器与全部仓库循环任务（包括处于退避休眠或排队中的任务）
-        onDemandSchedulerTask?.cancel()
-        onDemandSchedulerTask = nil
-        for (_, task) in repoLoopTasks {
-            task.cancel()
-        }
-        repoLoopTasks.removeAll()
-        repoETags.removeAll()
-        dispatchedJobIDs.removeAll()
-        repoRateLimitCounts.removeAll()
+        cancelSchedulingAndLoops()
 
         // 2. 受限并发重置全部已接管仓库的 LOCAL_RUNNER_ENABLED=false，让新作业立即路由回云端
         _ = await setLocalRunnerVariableConcurrently(
@@ -643,14 +844,7 @@ public actor RunnerCoordinator {
         appendLog(.info, source: "协调器", message: "正在进入优雅排空模式：新作业将立即回切云端，在途本地作业完成后自动停止...")
 
         // 1. 取消按需调度与后续循环，避免当前作业结束后继续注册新运行器
-        onDemandSchedulerTask?.cancel()
-        onDemandSchedulerTask = nil
-        for (_, task) in repoLoopTasks {
-            task.cancel()
-        }
-        repoLoopTasks.removeAll()
-        repoETags.removeAll()
-        dispatchedJobIDs.removeAll()
+        cancelSchedulingAndLoops()
 
         // 2. 并发将所有已接管仓库切回云端
         _ = await setLocalRunnerVariableConcurrently(
@@ -766,12 +960,7 @@ public actor RunnerCoordinator {
                 value: "true"
             )
             if onDemandSchedulerTask == nil {
-                let targetRepos: [Repository]
-                if let enabledIDs = settings.enabledRepoIDs {
-                    targetRepos = managedRepositories.filter { enabledIDs.contains($0.id) }
-                } else {
-                    targetRepos = managedRepositories
-                }
+                let targetRepos = managedRepositories.filter { settings.isRepositoryEnabled($0.id) }
                 startOnDemandScheduler(for: targetRepos, binary: binary)
             }
         } else {
@@ -833,16 +1022,12 @@ public actor RunnerCoordinator {
                 )
             }
 
-            let parts = entry.repositoryFullName.split(separator: "/")
-            if parts.count == 2 {
-                let owner = String(parts[0])
-                let repoName = String(parts[1])
-                if let runners = try? await apiClient.listSelfHostedRunners(owner: owner, repo: repoName) {
-                    for runner in runners where runner.name == entry.runnerName && runner.status.lowercased() == "offline" {
-                        try? await apiClient.deleteSelfHostedRunner(owner: owner, repo: repoName, runnerID: runner.id)
-                    }
-                }
-            }
+            try? await Self.deregisterRemoteRunner(
+                apiClient: apiClient,
+                repositoryFullName: entry.repositoryFullName,
+                runnerName: entry.runnerName,
+                offlineOnly: true
+            )
         }
 
         // 2. 当全局开关未开启时，将清单中开启过本地模式的仓库复位为 LOCAL_RUNNER_ENABLED=false
@@ -936,7 +1121,7 @@ public actor RunnerCoordinator {
         arguments: [String],
         expectedSandboxPath: String
     ) -> Bool {
-        let prefixes = canonicalSandboxPrefixes(for: expectedSandboxPath)
+        let prefixes = SandboxPathNormalizer.canonicalPrefixes(for: expectedSandboxPath)
         guard !prefixes.isEmpty else { return false }
 
         func isUnderSandbox(_ rawPath: String) -> Bool {
@@ -963,37 +1148,6 @@ public actor RunnerCoordinator {
         }
 
         return false
-    }
-
-    private nonisolated static func canonicalSandboxPrefixes(for rawPath: String) -> [String] {
-        guard !rawPath.isEmpty else { return [] }
-        var seen: Set<String> = []
-        var prefixes: [String] = []
-
-        func appendWithAliases(_ path: String) {
-            let trimmed = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
-            if seen.insert(trimmed).inserted {
-                prefixes.append(trimmed)
-            }
-            for aliasPrefix in ["/var", "/tmp", "/etc"] {
-                if trimmed == aliasPrefix || trimmed.hasPrefix(aliasPrefix + "/") {
-                    let privatePath = "/private" + trimmed
-                    if seen.insert(privatePath).inserted {
-                        prefixes.append(privatePath)
-                    }
-                } else if trimmed == "/private" + aliasPrefix || trimmed.hasPrefix("/private" + aliasPrefix + "/") {
-                    let shortPath = String(trimmed.dropFirst("/private".count))
-                    if seen.insert(shortPath).inserted {
-                        prefixes.append(shortPath)
-                    }
-                }
-            }
-        }
-
-        let url = URL(fileURLWithPath: rawPath, isDirectory: true)
-        appendWithAliases(url.standardizedFileURL.path)
-        appendWithAliases(url.resolvingSymlinksInPath().standardizedFileURL.path)
-        return prefixes
     }
 
     #if os(macOS)
@@ -1272,75 +1426,153 @@ public actor RunnerCoordinator {
             )
         case .cancelled:
             dispatchedJobIDs[repo.fullName]?.remove(jobID)
+            if settings.isRepositoryEnabled(repo.id) {
+                updateRepositoryStatus(
+                    repo.fullName,
+                    lifecycleState: .standby,
+                    consecutiveFailures: 0,
+                    failureKind: .none,
+                    errorMessage: nil,
+                    nextRetryAt: nil
+                )
+            } else {
+                updateRepositoryStatus(
+                    repo.fullName,
+                    lifecycleState: .stopped,
+                    consecutiveFailures: 0,
+                    failureKind: .none,
+                    errorMessage: nil,
+                    nextRetryAt: nil
+                )
+            }
         default:
             dispatchedJobIDs[repo.fullName]?.remove(jobID)
             await handleOnDemandFailure(outcome: outcome, for: repo)
         }
     }
 
-    private func handleOnDemandFailure(outcome: EphemeralCycleOutcome, for repo: Repository) async {
+    /// 统一表达单次运行器周期失败后的状态转移结果，供按需调度与常驻循环复用。
+    private enum FailureTransition {
+        case noOp
+        case stopLoop
+        case backingOff(delaySeconds: Double, consecutiveFailures: Int, consecutiveRateLimits: Int)
+    }
+
+    /// 统一处理 5 类失败结果的状态转移、熔断与退避计算，保持副作用顺序一致。
+    private func applyFailureOutcome(
+        _ outcome: EphemeralCycleOutcome,
+        for repo: Repository,
+        consecutiveFailures: Int,
+        consecutiveRateLimits: Int
+    ) async -> FailureTransition {
         switch outcome {
         case .succeeded, .cancelled:
-            return
+            return .noOp
         case .authExpired(let message):
+            // 401 鉴权失效：立即熔断全部仓库，避免高频无效请求
             await handleGlobalAuthFailure(sourceRepo: repo.fullName, message: message)
+            return .stopLoop
         case .repositoryFatal(let message):
-            let failures = (repositoryStatuses[repo.fullName]?.consecutiveFailures ?? 0) + 1
+            // 403(非限流)/404：仅暂停当前仓库并切回云端，不影响其他健康仓库
             await pauseRepositoryAndFallbackToCloud(
                 repo: repo,
                 failureKind: .repositoryPermissionOrNotFound,
-                consecutiveFailures: failures,
+                consecutiveFailures: consecutiveFailures + 1,
                 message: message
             )
+            return .stopLoop
         case .diskSpaceLow(let message):
-            let failures = (repositoryStatuses[repo.fullName]?.consecutiveFailures ?? 0) + 1
+            // 磁盘空间不足且回收后仍低于阈值：立即暂停避免 200ms 满盘空转
             await pauseRepositoryAndFallbackToCloud(
                 repo: repo,
                 failureKind: .diskSpaceLow,
-                consecutiveFailures: failures,
+                consecutiveFailures: consecutiveFailures + 1,
                 message: message
             )
+            return .stopLoop
         case .rateLimited(let message, let retryAfterSeconds, let resetAt):
-            let rateHits = (repoRateLimitCounts[repo.fullName] ?? 0) + 1
-            repoRateLimitCounts[repo.fullName] = rateHits
-            if rateHits >= Self.maxConsecutiveRateLimits {
+            let updatedRateLimits = consecutiveRateLimits + 1
+            if updatedRateLimits >= Self.maxConsecutiveRateLimits {
                 await pauseRepositoryAndFallbackToCloud(
                     repo: repo,
                     failureKind: .rateLimited,
-                    consecutiveFailures: repositoryStatuses[repo.fullName]?.consecutiveFailures ?? 0,
+                    consecutiveFailures: consecutiveFailures,
                     message: message
                 )
-                return
+                return .stopLoop
             }
-            let delaySeconds = computeRateLimitBackoffSeconds(retryAfterSeconds: retryAfterSeconds, resetAt: resetAt)
+            let delaySeconds = computeRateLimitBackoffSeconds(
+                retryAfterSeconds: retryAfterSeconds,
+                resetAt: resetAt
+            )
             updateRepositoryStatus(
                 repo.fullName,
                 lifecycleState: .backingOff,
-                consecutiveFailures: repositoryStatuses[repo.fullName]?.consecutiveFailures ?? 0,
+                consecutiveFailures: consecutiveFailures,
                 failureKind: .rateLimited,
                 errorMessage: message,
                 nextRetryAt: Date().addingTimeInterval(delaySeconds)
             )
+            return .backingOff(
+                delaySeconds: delaySeconds,
+                consecutiveFailures: consecutiveFailures,
+                consecutiveRateLimits: updatedRateLimits
+            )
         case .transientFailure(let message):
-            let failures = (repositoryStatuses[repo.fullName]?.consecutiveFailures ?? 0) + 1
-            if failures >= maxConsecutiveFailures {
+            let updatedFailures = consecutiveFailures + 1
+            if updatedFailures >= maxConsecutiveFailures {
                 await pauseRepositoryAndFallbackToCloud(
                     repo: repo,
                     failureKind: .transient,
-                    consecutiveFailures: failures,
+                    consecutiveFailures: updatedFailures,
                     message: message
                 )
-                return
+                return .stopLoop
             }
-            let delaySeconds = computeBackoffSeconds(consecutiveFailures: failures, isLongBackoff: false)
+            let delaySeconds = computeBackoffSeconds(consecutiveFailures: updatedFailures, isLongBackoff: false)
             updateRepositoryStatus(
                 repo.fullName,
                 lifecycleState: .backingOff,
-                consecutiveFailures: failures,
+                consecutiveFailures: updatedFailures,
                 failureKind: .transient,
                 errorMessage: message,
                 nextRetryAt: Date().addingTimeInterval(delaySeconds)
             )
+            return .backingOff(
+                delaySeconds: delaySeconds,
+                consecutiveFailures: updatedFailures,
+                consecutiveRateLimits: consecutiveRateLimits
+            )
+        }
+    }
+
+    /// 统一取消按需调度器与全部仓库循环，并清空轮询 ETag、已派发作业与限流计数状态。
+    private func cancelSchedulingAndLoops() {
+        onDemandSchedulerTask?.cancel()
+        onDemandSchedulerTask = nil
+        for (_, task) in repoLoopTasks {
+            task.cancel()
+        }
+        repoLoopTasks.removeAll()
+        repoETags.removeAll()
+        dispatchedJobIDs.removeAll()
+        repoRateLimitCounts.removeAll()
+    }
+
+    private func handleOnDemandFailure(outcome: EphemeralCycleOutcome, for repo: Repository) async {
+        let currentFailures = repositoryStatuses[repo.fullName]?.consecutiveFailures ?? 0
+        let currentRateLimits = repoRateLimitCounts[repo.fullName] ?? 0
+        if case .rateLimited = outcome {
+            repoRateLimitCounts[repo.fullName] = currentRateLimits + 1
+        }
+        let transition = await applyFailureOutcome(
+            outcome,
+            for: repo,
+            consecutiveFailures: currentFailures,
+            consecutiveRateLimits: currentRateLimits
+        )
+        if case .backingOff(_, _, let updatedRateLimits) = transition {
+            repoRateLimitCounts[repo.fullName] = updatedRateLimits
         }
     }
 
@@ -1401,86 +1633,26 @@ public actor RunnerCoordinator {
                 case .cancelled:
                     return
 
-                case .authExpired(let message):
-                    // 401 鉴权失效：立即熔断全部仓库，避免高频无效请求
-                    await self.handleGlobalAuthFailure(sourceRepo: repo.fullName, message: message)
-                    return
-
-                case .repositoryFatal(let message):
-                    // 403(非限流)/404：仅暂停当前仓库并切回云端，不影响其他健康仓库
-                    await self.pauseRepositoryAndFallbackToCloud(
-                        repo: repo,
-                        failureKind: .repositoryPermissionOrNotFound,
-                        consecutiveFailures: consecutiveFailures + 1,
-                        message: message
-                    )
-                    return
-
-                case .diskSpaceLow(let message):
-                    // 磁盘空间不足且回收后仍低于阈值：立即暂停避免 200ms 满盘空转
-                    await self.pauseRepositoryAndFallbackToCloud(
-                        repo: repo,
-                        failureKind: .diskSpaceLow,
-                        consecutiveFailures: consecutiveFailures + 1,
-                        message: message
-                    )
-                    return
-
-                case .rateLimited(let message, let retryAfterSeconds, let resetAt):
-                    consecutiveRateLimits += 1
-                    if consecutiveRateLimits >= Self.maxConsecutiveRateLimits {
-                        await self.pauseRepositoryAndFallbackToCloud(
-                            repo: repo,
-                            failureKind: .rateLimited,
-                            consecutiveFailures: consecutiveFailures,
-                            message: message
-                        )
-                        return
-                    }
-                    let delaySeconds = self.computeRateLimitBackoffSeconds(
-                        retryAfterSeconds: retryAfterSeconds,
-                        resetAt: resetAt
-                    )
-                    let retryAt = Date().addingTimeInterval(delaySeconds)
-                    await self.updateRepositoryStatus(
-                        repo.fullName,
-                        lifecycleState: .backingOff,
+                case .authExpired, .repositoryFatal, .diskSpaceLow, .rateLimited, .transientFailure:
+                    let transition = await self.applyFailureOutcome(
+                        outcome,
+                        for: repo,
                         consecutiveFailures: consecutiveFailures,
-                        failureKind: .rateLimited,
-                        errorMessage: message,
-                        nextRetryAt: retryAt
+                        consecutiveRateLimits: consecutiveRateLimits
                     )
-                    do {
-                        try await self.sleepNanoseconds(UInt64(delaySeconds * 1_000_000_000))
-                    } catch {
+                    switch transition {
+                    case .noOp:
+                        break
+                    case .stopLoop:
                         return
-                    }
-
-                case .transientFailure(let message):
-                    consecutiveFailures += 1
-                    if consecutiveFailures >= self.maxConsecutiveFailures {
-                        await self.pauseRepositoryAndFallbackToCloud(
-                            repo: repo,
-                            failureKind: .transient,
-                            consecutiveFailures: consecutiveFailures,
-                            message: message
-                        )
-                        return
-                    }
-                    let delaySeconds = self.computeBackoffSeconds(consecutiveFailures: consecutiveFailures, isLongBackoff: false)
-                    let retryAt = Date().addingTimeInterval(delaySeconds)
-                    await self.updateRepositoryStatus(
-                        repo.fullName,
-                        lifecycleState: .backingOff,
-                        consecutiveFailures: consecutiveFailures,
-                        failureKind: .transient,
-                        errorMessage: message,
-                        nextRetryAt: retryAt
-                    )
-                    do {
-                        try await self.sleepNanoseconds(UInt64(delaySeconds * 1_000_000_000))
-                    } catch {
-                        return
+                    case .backingOff(let delaySeconds, let updatedFailures, let updatedRateLimits):
+                        consecutiveFailures = updatedFailures
+                        consecutiveRateLimits = updatedRateLimits
+                        do {
+                            try await self.sleepNanoseconds(UInt64(delaySeconds * 1_000_000_000))
+                        } catch {
+                            return
+                        }
                     }
                 }
             }
@@ -1555,9 +1727,14 @@ public actor RunnerCoordinator {
             }.value
 
             if !preflight.isSufficient {
-                let availText = preflight.availableBytes.map(StorageManager.formatBytes) ?? "未知"
-                let reqText = StorageManager.formatBytes(preflight.requiredBytes)
-                let msg = "磁盘可用空间不足（当前可用 \(availText)，至少需要 \(reqText)）。请先清理存储空间后重试。"
+                let msg: String
+                if preflight.isVolumeOffline {
+                    msg = "目标外置存储卷当前已离线或未挂载，已阻止启动新作业。请重新接入磁盘卷或在设置中恢复默认本地存储路径。"
+                } else {
+                    let availText = preflight.availableBytes.map(StorageManager.formatBytes) ?? "未知"
+                    let reqText = StorageManager.formatBytes(preflight.requiredBytes)
+                    msg = "磁盘可用空间不足（当前可用 \(availText)，至少需要 \(reqText)）。请先清理存储空间后重试。"
+                }
                 appendLog(.error, source: repo.fullName, message: msg, runID: runID)
                 return .diskSpaceLow(msg)
             }
@@ -1576,9 +1753,11 @@ public actor RunnerCoordinator {
             }
             try await slotPool.acquire()
             acquiredSlot = true
+            let slotIndex = allocateSlotIndex(for: runID)
             activeConcurrencyCount = await slotPool.currentInUse
 
             guard isGlobalSwitchEnabled && !Task.isCancelled else {
+                releaseSessionRuntimeTracking(for: runID)
                 await releaseSlotIfNeeded()
                 return .cancelled
             }
@@ -1587,22 +1766,36 @@ public actor RunnerCoordinator {
             let regToken = try await apiClient.createRegistrationToken(owner: repo.owner.login, repo: repo.name)
             sensitiveSecrets.append(regToken.token)
 
+            let resolvedSecrets = loadRuntimeSecretsForCurrentSettings()
+            sensitiveSecrets.append(contentsOf: resolvedSecrets.redactionSecrets)
+            activeSessionSecrets[runID] = sensitiveSecrets
+
             guard isGlobalSwitchEnabled && !Task.isCancelled else {
+                releaseSessionRuntimeTracking(for: runID)
                 await releaseSlotIfNeeded()
                 return .cancelled
             }
 
-            // 4. 在后台工具执行器上创建沙箱、检查 sandbox-exec、写入 Seatbelt 策略并复制 Runner 目录，不阻塞 actor
+            // 4. 在后台工具执行器上创建沙箱、持久化缓存目录、检查 sandbox-exec、写入 Seatbelt 策略并复制 Runner 目录，不阻塞 actor
             let appStorageRootURL = storageManager.paths.baseURL
             let sandboxesURL = storageManager.paths.sandboxesURL
+            let sharedCacheRootURL = storageManager.paths.sharedCacheURL
             let sbBuilder = sandboxBuilder
             let seatBuilder = seatbeltBuilder
             let execPathCheck = sandboxExecPath
             let currentSettings = settings
             let binaryDirURL = binary.directoryURL
+            let cacheContext = PersistentCacheContext(
+                sharedCacheRootURL: sharedCacheRootURL,
+                settings: currentSettings.persistentCache,
+                repositoryIdentifier: repo.fullName,
+                concurrencySlotIndex: slotIndex
+            )
 
-            let prepared = try await Task.detached(priority: .utility) { () -> (layout: SandboxLayout, canUseSandboxExec: Bool, cleanedCacheItems: [String]) in
+            let prepared = try await Task.detached(priority: .utility) { () -> (layout: SandboxLayout, canUseSandboxExec: Bool, cleanedCacheItems: [String], enabledCachePaths: [String]) in
                 let layout = try sbBuilder.createSandbox(under: sandboxesURL, runID: runID)
+                let enabledCacheURLs = try cacheContext.ensureEnabledDirectoriesExist()
+                let enabledCachePaths = enabledCacheURLs.map(\.path)
                 let canUse = currentSettings.useSandboxExec && FileManager.default.isExecutableFile(atPath: execPathCheck)
                 if canUse {
                     let seatbeltConfig = SeatbeltProfileConfiguration(
@@ -1611,17 +1804,19 @@ public actor RunnerCoordinator {
                         allowNetwork: true,
                         extraReadPaths: currentSettings.extraReadPaths,
                         extraWritePaths: currentSettings.extraWritePaths,
-                        appStorageRoot: appStorageRootURL
+                        appStorageRoot: appStorageRootURL,
+                        allowedPersistentCachePaths: enabledCachePaths
                     )
                     try seatBuilder.writeProfile(for: seatbeltConfig, to: layout.seatbeltProfileURL)
                 }
                 let cleaned = try Self.stageRunnerDirectoryOffActor(from: binaryDirURL, to: layout.runnerWorkingURL)
-                return (layout, canUse, cleaned)
+                return (layout, canUse, cleaned, enabledCachePaths)
             }.value
 
             createdSandboxLayout = prepared.layout
             let layout = prepared.layout
             let canUseSandboxExec = prepared.canUseSandboxExec
+            activeCachePathsByRunID[runID] = Set(prepared.enabledCachePaths)
 
             if !prepared.cleanedCacheItems.isEmpty {
                 appendLog(
@@ -1641,6 +1836,7 @@ public actor RunnerCoordinator {
                 if settings.autoCleanupAfterJob {
                     try? await storageManager.removeSandboxAsync(runID: runID)
                 }
+                releaseSessionRuntimeTracking(for: runID)
                 await releaseSlotIfNeeded()
                 return .cancelled
             }
@@ -1652,7 +1848,8 @@ public actor RunnerCoordinator {
                 sandboxURL: layout.rootURL,
                 startedAt: cycleStartedAt,
                 state: .registering,
-                usingSandboxExec: canUseSandboxExec
+                usingSandboxExec: canUseSandboxExec,
+                actionsURL: actionsURL
             )
             activeSessions[runID] = session
             updateRepositoryStatus(
@@ -1665,8 +1862,15 @@ public actor RunnerCoordinator {
             )
             emitSnapshot()
 
-            // 5. 构造净化后的沙箱环境变量；注册令牌通过环境变量 + stdin 传递，严禁通过命令行 --token 明文暴露
-            let runEnv = sandboxBuilder.buildEnvironment(for: layout)
+            // 5. 构造净化后的沙箱环境变量（合并持久化缓存、安全工具链、代理与自定义环境变量）；注册令牌通过环境变量 + stdin 传递，严禁通过命令行 --token 明文暴露
+            let runEnv = sandboxBuilder.buildEnvironment(
+                for: layout,
+                persistentCache: cacheContext,
+                proxyConfiguration: currentSettings.proxyConfiguration,
+                proxyPassword: resolvedSecrets.proxyPassword,
+                customEnvironmentVariables: currentSettings.customEnvironmentVariables,
+                secretValues: resolvedSecrets.customSecretValues
+            )
             var configEnv = runEnv
             configEnv["ACTIONS_RUNNER_INPUT_TOKEN"] = regToken.token
 
@@ -1695,12 +1899,23 @@ public actor RunnerCoordinator {
                 )
             }
 
-            guard isGlobalSwitchEnabled && !Task.isCancelled else {
+            let cancelledBeforeSpawn = manuallyCancelledRunIDs.remove(runID) != nil
+            guard isGlobalSwitchEnabled && !Task.isCancelled && !cancelledBeforeSpawn else {
                 await deregisterRunnerIfNeeded(session: session)
                 if settings.autoCleanupAfterJob {
                     try? await storageManager.removeSandboxAsync(runID: runID)
                 }
+                if cancelledBeforeSpawn {
+                    recordCompletedJob(
+                        session: session,
+                        status: .cancelled,
+                        exitCode: nil,
+                        actionsURL: actionsURL,
+                        errorMessage: "用户已手动停止该会话"
+                    )
+                }
                 activeSessions.removeValue(forKey: runID)
+                releaseSessionRuntimeTracking(for: runID)
                 await releaseSlotIfNeeded()
                 emitSnapshot()
                 return .cancelled
@@ -1753,10 +1968,15 @@ public actor RunnerCoordinator {
             appendLog(.info, source: repo.fullName, message: "Ephemeral runner \(runnerName) exited with code \(exitCode).", runID: runID)
 
             let finalSessionState = activeSessions[runID] ?? session
+            let wasManuallyCancelled = manuallyCancelledRunIDs.remove(runID) != nil
             if var finished = activeSessions[runID] {
                 finished.state = .cleaningUp
                 activeSessions[runID] = finished
                 emitSnapshot()
+            }
+
+            if wasManuallyCancelled {
+                await deregisterRunnerIfNeeded(session: finalSessionState)
             }
 
             if settings.autoCleanupAfterJob {
@@ -1765,17 +1985,34 @@ public actor RunnerCoordinator {
             }
             sessionLogWriter.finishSession(runID: runID)
 
-            let wasStoppedExternally = !isGlobalSwitchEnabled && !finalSessionState.isDraining
-            let jobStatus: CompletedJobStatus = exitCode == 0 ? .succeeded : (wasStoppedExternally ? .cancelled : .failed)
+            let wasStoppedExternally = wasManuallyCancelled || (!isGlobalSwitchEnabled && !finalSessionState.isDraining)
+            let jobStatus: CompletedJobStatus = wasManuallyCancelled
+                ? .cancelled
+                : (exitCode == 0 ? .succeeded : (wasStoppedExternally ? .cancelled : .failed))
+            let errorText: String?
+            if wasManuallyCancelled {
+                errorText = "用户已手动停止该会话"
+            } else if exitCode == 0 {
+                errorText = nil
+            } else {
+                errorText = "Runner exited with code \(exitCode)"
+            }
             recordCompletedJob(
                 session: finalSessionState,
                 status: jobStatus,
                 exitCode: exitCode,
                 actionsURL: actionsURL,
-                errorMessage: exitCode == 0 ? nil : "Runner exited with code \(exitCode)"
+                errorMessage: errorText
             )
 
             activeSessions.removeValue(forKey: runID)
+            releaseSessionRuntimeTracking(for: runID)
+            if finalSessionState.isDraining && !settings.isRepositoryEnabled(repo.id) {
+                repositoryStatuses[repo.fullName] = RepositoryHealthStatus(
+                    repositoryFullName: repo.fullName,
+                    lifecycleState: .stopped
+                )
+            }
             persistRunManifest()
             await releaseSlotIfNeeded()
 
@@ -1787,6 +2024,9 @@ public actor RunnerCoordinator {
 
             emitSnapshot()
 
+            if wasManuallyCancelled {
+                return .cancelled
+            }
             if exitCode == 0 || finalSessionState.isDraining || !isGlobalSwitchEnabled {
                 return .succeeded
             }
@@ -1798,6 +2038,7 @@ public actor RunnerCoordinator {
             }
             activeHandles.removeValue(forKey: runID)
             activeSessions.removeValue(forKey: runID)
+            releaseSessionRuntimeTracking(for: runID)
             await releaseSlotIfNeeded()
             emitSnapshot()
             return .cancelled
@@ -1814,7 +2055,8 @@ public actor RunnerCoordinator {
                 startedAt: cycleStartedAt,
                 state: .failed,
                 usingSandboxExec: settings.useSandboxExec,
-                lastMessage: sanitizedError
+                lastMessage: sanitizedError,
+                actionsURL: actionsURL
             )
 
             if var existing = activeSessions[runID] {
@@ -1837,6 +2079,7 @@ public actor RunnerCoordinator {
             }
             activeHandles.removeValue(forKey: runID)
             activeSessions.removeValue(forKey: runID)
+            releaseSessionRuntimeTracking(for: runID)
             await releaseSlotIfNeeded()
             emitSnapshot()
 
@@ -1890,14 +2133,7 @@ public actor RunnerCoordinator {
         isDraining = false
 
         // 取消按需调度器与全部仓库循环，避免 401 令牌风暴
-        onDemandSchedulerTask?.cancel()
-        onDemandSchedulerTask = nil
-        for (_, task) in repoLoopTasks {
-            task.cancel()
-        }
-        repoLoopTasks.removeAll()
-        repoETags.removeAll()
-        dispatchedJobIDs.removeAll()
+        cancelSchedulingAndLoops()
 
         // 终止并等待所有仍在运行的活跃子进程退出，清空会话与持久化清单
         let sessionsToStop = Array(activeSessions.values)
@@ -2009,11 +2245,13 @@ public actor RunnerCoordinator {
     private func handleRunnerOutputBatch(runID: String, repoFullName: String, lines: [String]) {
         guard !lines.isEmpty else { return }
         let now = Date()
+        let redactionSecrets = collectRedactionSecrets(for: runID)
         var entries: [RunnerLogEntry] = []
         entries.reserveCapacity(lines.count)
 
         var detectedJobName: String?
-        for line in lines {
+        for rawLine in lines {
+            let line = redactionSecrets.isEmpty ? rawLine : SessionLogWriter.redact(rawLine, secrets: redactionSecrets)
             let entry = RunnerLogEntry(timestamp: now, level: .runner, source: repoFullName, message: line, runID: runID)
             entries.append(entry)
             if line.contains("Running job:"), let range = line.range(of: "Running job:") {
@@ -2051,18 +2289,37 @@ public actor RunnerCoordinator {
         }
     }
 
-    /// 统一通过 GitHub REST API 注销临时运行器，彻底消除在宿主机无沙箱执行沙箱内 `config.sh` 的风险。
-    private func deregisterRunnerIfNeeded(session: ActiveRunnerSession) async {
-        let parts = session.repositoryFullName.split(separator: "/")
+    /// 统一通过 GitHub REST API 注销远端自托管运行器，供启动对账、单会话结束与并发清理共同复用。
+    private nonisolated static func deregisterRemoteRunner(
+        apiClient: any GitHubAPIClient,
+        repositoryFullName: String,
+        runnerName: String,
+        offlineOnly: Bool
+    ) async throws {
+        let parts = repositoryFullName.split(separator: "/")
         guard parts.count == 2 else { return }
         let owner = String(parts[0])
         let repo = String(parts[1])
 
-        do {
-            let runners = try await apiClient.listSelfHostedRunners(owner: owner, repo: repo)
-            if let match = runners.first(where: { $0.name == session.runnerName }) {
-                try await apiClient.deleteSelfHostedRunner(owner: owner, repo: repo, runnerID: match.id)
+        let runners = try await apiClient.listSelfHostedRunners(owner: owner, repo: repo)
+        if offlineOnly {
+            for runner in runners where runner.name == runnerName && runner.status.lowercased() == "offline" {
+                try? await apiClient.deleteSelfHostedRunner(owner: owner, repo: repo, runnerID: runner.id)
             }
+        } else if let match = runners.first(where: { $0.name == runnerName }) {
+            try await apiClient.deleteSelfHostedRunner(owner: owner, repo: repo, runnerID: match.id)
+        }
+    }
+
+    /// 统一通过 GitHub REST API 注销临时运行器，彻底消除在宿主机无沙箱执行沙箱内 `config.sh` 的风险。
+    private func deregisterRunnerIfNeeded(session: ActiveRunnerSession) async {
+        do {
+            try await Self.deregisterRemoteRunner(
+                apiClient: apiClient,
+                repositoryFullName: session.repositoryFullName,
+                runnerName: session.runnerName,
+                offlineOnly: false
+            )
         } catch {
             appendLog(.warning, source: session.repositoryFullName, message: "Best-effort API deregistration for \(session.runnerName): \(error.localizedDescription)", runID: session.id)
         }
@@ -2169,18 +2426,15 @@ public actor RunnerCoordinator {
                 guard let session = iterator.next() else { return }
                 group.addTask {
                     var warningMessage: String?
-                    let parts = session.repositoryFullName.split(separator: "/")
-                    if parts.count == 2 {
-                        let owner = String(parts[0])
-                        let repo = String(parts[1])
-                        do {
-                            let runners = try await api.listSelfHostedRunners(owner: owner, repo: repo)
-                            if let match = runners.first(where: { $0.name == session.runnerName }) {
-                                try await api.deleteSelfHostedRunner(owner: owner, repo: repo, runnerID: match.id)
-                            }
-                        } catch {
-                            warningMessage = "Best-effort API deregistration for \(session.runnerName): \(error.localizedDescription)"
-                        }
+                    do {
+                        try await Self.deregisterRemoteRunner(
+                            apiClient: api,
+                            repositoryFullName: session.repositoryFullName,
+                            runnerName: session.runnerName,
+                            offlineOnly: false
+                        )
+                    } catch {
+                        warningMessage = "Best-effort API deregistration for \(session.runnerName): \(error.localizedDescription)"
                     }
                     if autoCleanup {
                         try? await storage.removeSandboxAsync(runID: session.id)
@@ -2306,7 +2560,9 @@ public actor RunnerCoordinator {
             )
         }
         let manifest = RunnerRunManifest(
-            enabledRepositories: isGlobalSwitchEnabled ? managedRepositories.map(\.fullName) : [],
+            enabledRepositories: isGlobalSwitchEnabled
+                ? managedRepositories.filter { settings.isRepositoryEnabled($0.id) }.map(\.fullName)
+                : [],
             activeEntries: entries,
             updatedAt: Date()
         )
@@ -2326,8 +2582,69 @@ public actor RunnerCoordinator {
         storageManager.clearRunManifest()
     }
 
+    private func allocateSlotIndex(for runID: String) -> Int {
+        let used = Set(activeSlotIndexByRunID.values)
+        var candidate = 0
+        while used.contains(candidate) {
+            candidate += 1
+        }
+        activeSlotIndexByRunID[runID] = candidate
+        return candidate
+    }
+
+    private func releaseSessionRuntimeTracking(for runID: String) {
+        activeCachePathsByRunID.removeValue(forKey: runID)
+        activeSlotIndexByRunID.removeValue(forKey: runID)
+        activeSessionSecrets.removeValue(forKey: runID)
+    }
+
+    private func loadRuntimeSecretsForCurrentSettings() -> (
+        proxyPassword: String?,
+        customSecretValues: [UUID: String],
+        redactionSecrets: [String]
+    ) {
+        guard let secretStore else {
+            return (nil, [:], [])
+        }
+        var redactionSecrets: [String] = []
+        let proxyPassword = (try? secretStore.loadProxyPassword()) ?? nil
+        if let proxyPassword, !proxyPassword.isEmpty {
+            redactionSecrets.append(proxyPassword)
+            if let encoded = proxyPassword.addingPercentEncoding(withAllowedCharacters: .urlPasswordAllowed),
+               !encoded.isEmpty,
+               encoded != proxyPassword {
+                redactionSecrets.append(encoded)
+            }
+        }
+
+        var customSecretValues: [UUID: String] = [:]
+        for entry in settings.customEnvironmentVariables where entry.isEnabled && entry.isSecret {
+            if let value = (try? secretStore.loadCustomEnvironmentSecret(for: entry.id)) ?? nil, !value.isEmpty {
+                customSecretValues[entry.id] = value
+                redactionSecrets.append(value)
+            }
+        }
+        return (proxyPassword, customSecretValues, redactionSecrets)
+    }
+
+    private func collectRedactionSecrets(for runID: String?) -> [String] {
+        var secrets: [String] = []
+        if let runID, let sessionSecrets = activeSessionSecrets[runID] {
+            secrets.append(contentsOf: sessionSecrets)
+        } else {
+            for values in activeSessionSecrets.values {
+                secrets.append(contentsOf: values)
+            }
+        }
+        return secrets
+    }
+
     private func appendLogEntry(_ level: LogLevel, source: String, message: String, runID: String? = nil) {
-        let entry = RunnerLogEntry(level: level, source: source, message: message, runID: runID)
+        let redactionSecrets = collectRedactionSecrets(for: runID)
+        let sanitizedMessage = redactionSecrets.isEmpty
+            ? message
+            : SessionLogWriter.redact(message, secrets: redactionSecrets)
+        let entry = RunnerLogEntry(level: level, source: source, message: sanitizedMessage, runID: runID)
         logBuffer.append(entry)
         logRevision &+= 1
         if onLogUpdate != nil {
@@ -2342,7 +2659,7 @@ public actor RunnerCoordinator {
                 timestamp: entry.timestamp,
                 level: level,
                 source: source,
-                message: message
+                message: sanitizedMessage
             )
         }
     }
@@ -2382,7 +2699,7 @@ public actor RunnerCoordinator {
         guard pendingSnapshotFlushTask == nil else { return }
         let interval = outputFlushIntervalNanoseconds
         pendingSnapshotFlushTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: interval)
+            try? await Task.sleep(for: .nanoseconds(interval))
             guard !Task.isCancelled else { return }
             await self?.flushPendingSnapshotIfNeeded()
         }

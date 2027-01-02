@@ -1,0 +1,109 @@
+name: 'macOS 构建、测试、严格检查与签名校验'
+description: '统一封装 Swift 版本哈希、SwiftPM 缓存、构建、带错误注解的单元测试、严格 SwiftLint 门禁、DMG 打包及应用签名校验。'
+
+inputs:
+  cache-prefix:
+    description: 'SwiftPM 构建缓存键前缀（例如 local、macos-15、macos-26、release）'
+    required: true
+  run-build:
+    description: '是否在单元测试前执行独立的 swift build 步骤'
+    required: false
+    default: 'true'
+  run-swiftlint:
+    description: '是否执行严格模式 SwiftLint 静态检查门禁'
+    required: false
+    default: 'true'
+  version:
+    description: '可选应用语义化版本号；传入时透传给 scripts/build-dmg.sh 并校验 CFBundleShortVersionString'
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Show Swift Version
+      id: swift-version
+      shell: bash
+      run: |
+        set -euo pipefail
+        swift --version
+        SWIFT_HASH="$(swift --version | head -n 1 | shasum -a 256 | awk '{print $1}')"
+        echo "version=${SWIFT_HASH}" >> "$GITHUB_OUTPUT"
+
+    - name: Cache SwiftPM Build
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .build
+        key: ${{ runner.os }}-${{ inputs.cache-prefix }}-swift-${{ steps.swift-version.outputs.version }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ inputs.cache-prefix }}-swift-${{ steps.swift-version.outputs.version }}-
+
+    - name: Build
+      if: inputs.run-build == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        swift build
+
+    - name: Run Unit Tests
+      shell: bash
+      run: |
+        set -euo pipefail
+        LOG_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/swift-test.XXXXXX.log")"
+        trap 'rm -f "${LOG_FILE}"' EXIT
+        if ! swift test 2>&1 | tee "${LOG_FILE}"; then
+          grep -E '(error:|failed|XCTAssert)' "${LOG_FILE}" | head -n 30 | while IFS= read -r line; do
+            echo "::error::${line}"
+          done
+          exit 1
+        fi
+
+    - name: SwiftLint (Strict)
+      if: inputs.run-swiftlint == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v swiftlint >/dev/null 2>&1; then
+          if [ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" ] && command -v brew >/dev/null 2>&1; then
+            echo "当前云端 Runner 未预装 swiftlint，正在通过 Homebrew 安装..."
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install swiftlint
+          elif command -v brew >/dev/null 2>&1; then
+            echo "当前本地 Runner 未预装 swiftlint，正在通过 Homebrew 安装..."
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install swiftlint
+          else
+            echo "::error::未检测到 swiftlint 且当前环境无 Homebrew，请在宿主机预装 swiftlint（brew install swiftlint）后重试。"
+            exit 1
+          fi
+        fi
+        swiftlint lint --strict --config .swiftlint.yml
+
+    - name: Build Ad-hoc Signed .app & Package .dmg
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        chmod +x scripts/build-app.sh scripts/build-dmg.sh
+        if [ -n "${VERSION}" ]; then
+          ./scripts/build-dmg.sh "${VERSION}"
+        else
+          ./scripts/build-dmg.sh
+        fi
+
+    - name: Verify App Icon, Info.plist & Ad-hoc Code Signature
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        test -s dist/GithubRunner.app/Contents/Resources/AppIcon.icns
+        plutil -lint dist/GithubRunner.app/Contents/Info.plist
+        ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' dist/GithubRunner.app/Contents/Info.plist)"
+        test "${ICON_FILE}" = "AppIcon"
+        AE_USAGE="$(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' dist/GithubRunner.app/Contents/Info.plist)"
+        test -n "${AE_USAGE}"
+        if [ -n "${VERSION}" ]; then
+          BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/GithubRunner.app/Contents/Info.plist)"
+          test "${BUNDLE_VERSION}" = "${VERSION}"
+        fi
+        codesign --verify --deep --strict dist/GithubRunner.app

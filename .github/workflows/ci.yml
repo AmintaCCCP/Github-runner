@@ -2,6 +2,9 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
+      - stitch/macos-local-github-runner-app-jm0-5acb3606-a1f3-436e-ad99-a5daf6d01fa5
   pull_request:
   workflow_dispatch:
 
@@ -88,7 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           ruby -EUTF-8 -KU -ryaml -e '
-            files = Dir.glob(".github/workflows/*.yml") + [".swiftlint.yml", ".pre-commit-config.yaml"].select { |f| File.exist?(f) }
+            files = Dir.glob(".github/workflows/*.yml") + Dir.glob(".github/actions/*/action.yml") + [".swiftlint.yml", ".pre-commit-config.yaml"].select { |f| File.exist?(f) }
             files.each do |file|
               doc = YAML.load_file(file)
               raise "YAML 解析为空: #{file}" unless doc.is_a?(Hash)
@@ -119,63 +122,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Show Swift Version
-        id: swift-version
-        run: |
-          set -euo pipefail
-          swift --version
-          SWIFT_HASH="$(swift --version | head -n 1 | shasum -a 256 | awk '{print $1}')"
-          echo "version=${SWIFT_HASH}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache SwiftPM Build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Build, Test, Lint & Verify
+        uses: ./.github/actions/macos-build-verify
         with:
-          path: .build
-          key: ${{ runner.os }}-local-swift-${{ steps.swift-version.outputs.version }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
-          restore-keys: |
-            ${{ runner.os }}-local-swift-${{ steps.swift-version.outputs.version }}-
-
-      - name: Build
-        run: swift build
-
-      - name: Run Unit Tests
-        run: |
-          set -euo pipefail
-          LOG_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/swift-test.XXXXXX.log")"
-          trap 'rm -f "${LOG_FILE}"' EXIT
-          if ! swift test 2>&1 | tee "${LOG_FILE}"; then
-            grep -E '(error:|failed|XCTAssert)' "${LOG_FILE}" | head -n 30 | while IFS= read -r line; do
-              echo "::error::${line}"
-            done
-            exit 1
-          fi
-
-      - name: SwiftLint (Advisory)
-        run: |
-          if command -v swiftlint >/dev/null 2>&1; then
-            swiftlint lint --config .swiftlint.yml || echo "::warning::SwiftLint 发现代码风格建议，请运行 make lint 查看详情"
-          else
-            echo "当前环境未安装 swiftlint，跳过 SwiftLint 建议检查。"
-          fi
-
-      - name: Build Ad-hoc Signed .app & Package .dmg
-        run: |
-          chmod +x scripts/build-app.sh scripts/build-dmg.sh
-          ./scripts/build-dmg.sh
-
-      - name: Verify App Icon, Info.plist & Ad-hoc Code Signature
-        run: |
-          set -euo pipefail
-          test -s dist/GithubRunner.app/Contents/Resources/AppIcon.icns
-          plutil -lint dist/GithubRunner.app/Contents/Info.plist
-          ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' dist/GithubRunner.app/Contents/Info.plist)"
-          test "${ICON_FILE}" = "AppIcon"
-          AE_USAGE="$(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' dist/GithubRunner.app/Contents/Info.plist)"
-          test -n "${AE_USAGE}"
-          codesign --verify --deep --strict dist/GithubRunner.app
+          cache-prefix: local
+          run-build: 'true'
+          run-swiftlint: 'true'
 
       - name: Archive .app Bundle as ZIP
         run: |
+          set -euo pipefail
           ditto -c -k --sequesterRsrc --keepParent dist/GithubRunner.app dist/GithubRunner.app.zip
 
       - name: Upload macOS DMG Installer Artifact
@@ -197,238 +153,30 @@ jobs:
     name: Build, Test & Package (macos-15)
     needs: resolve-macos-runner
     if: needs.resolve-macos-runner.outputs.use_local != 'true'
-    runs-on: macos-15
-    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
-    steps:
-      - name: Check Sibling Cloud Runner Status
-        id: race-check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          SIBLING_JOB_NAME: Build, Test & Package (macos-26)
-        run: |
-          set -euo pipefail
-          SKIP="false"
-          SIBLING_PASSED=$(curl -fsSL \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
-            | jq --arg name "${SIBLING_JOB_NAME}" '[.jobs[] | select(.name == $name and .status == "completed" and .conclusion == "success")] | length' 2>/dev/null || echo "0")
-          if [[ "${SIBLING_PASSED}" =~ ^[0-9]+$ ]] && [ "${SIBLING_PASSED}" -gt 0 ]; then
-            echo "同级云端分支（${SIBLING_JOB_NAME}）已完整通过，当前分支提前退出以节省 Runner 分钟数。"
-            SKIP="true"
-          fi
-          echo "skip=${SKIP}" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout
-        if: steps.race-check.outputs.skip != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Show Swift Version
-        id: swift-version
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
-          swift --version
-          SWIFT_HASH="$(swift --version | head -n 1 | shasum -a 256 | awk '{print $1}')"
-          echo "version=${SWIFT_HASH}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache SwiftPM Build
-        if: steps.race-check.outputs.skip != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .build
-          key: ${{ runner.os }}-macos-15-swift-${{ steps.swift-version.outputs.version }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
-          restore-keys: |
-            ${{ runner.os }}-macos-15-swift-${{ steps.swift-version.outputs.version }}-
-
-      - name: Build
-        if: steps.race-check.outputs.skip != 'true'
-        run: swift build
-
-      - name: Run Unit Tests
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
-          LOG_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/swift-test.XXXXXX.log")"
-          trap 'rm -f "${LOG_FILE}"' EXIT
-          if ! swift test 2>&1 | tee "${LOG_FILE}"; then
-            grep -E '(error:|failed|XCTAssert)' "${LOG_FILE}" | head -n 30 | while IFS= read -r line; do
-              echo "::error::${line}"
-            done
-            exit 1
-          fi
-
-      - name: SwiftLint (Advisory)
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          if command -v swiftlint >/dev/null 2>&1; then
-            swiftlint lint --config .swiftlint.yml || echo "::warning::SwiftLint 发现代码风格建议，请运行 make lint 查看详情"
-          else
-            echo "当前环境未安装 swiftlint，跳过 SwiftLint 建议检查。"
-          fi
-
-      - name: Build Ad-hoc Signed .app & Package .dmg
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          chmod +x scripts/build-app.sh scripts/build-dmg.sh
-          ./scripts/build-dmg.sh
-
-      - name: Verify App Icon, Info.plist & Ad-hoc Code Signature
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
-          test -s dist/GithubRunner.app/Contents/Resources/AppIcon.icns
-          plutil -lint dist/GithubRunner.app/Contents/Info.plist
-          ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' dist/GithubRunner.app/Contents/Info.plist)"
-          test "${ICON_FILE}" = "AppIcon"
-          AE_USAGE="$(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' dist/GithubRunner.app/Contents/Info.plist)"
-          test -n "${AE_USAGE}"
-          codesign --verify --deep --strict dist/GithubRunner.app
-
-      - name: Archive .app Bundle as ZIP
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          ditto -c -k --sequesterRsrc --keepParent dist/GithubRunner.app dist/GithubRunner.app.zip
-
-      - name: Upload macOS DMG Installer Artifact
-        if: steps.race-check.outputs.skip != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: GithubRunner-macOS-dmg-macos-15
-          path: dist/*.dmg
-          if-no-files-found: error
-
-      - name: Upload macOS App Bundle Artifact
-        if: steps.race-check.outputs.skip != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: GithubRunner-macOS-app-macos-15
-          path: dist/GithubRunner.app.zip
-          if-no-files-found: error
+    uses: ./.github/workflows/ci-macos-cloud-race.yml
+    with:
+      runs-on: macos-15
+      sibling-job-name: Build, Test & Package (macos-26) / Build, Test & Package
+      cache-prefix: macos-15
+      artifact-suffix: macos-15
 
   # 云端竞速路径 B：macos-26
   build-and-test-macos26:
     name: Build, Test & Package (macos-26)
     needs: resolve-macos-runner
     if: needs.resolve-macos-runner.outputs.use_local != 'true'
-    runs-on: macos-26
-    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
-    steps:
-      - name: Check Sibling Cloud Runner Status
-        id: race-check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          SIBLING_JOB_NAME: Build, Test & Package (macos-15)
-        run: |
-          set -euo pipefail
-          SKIP="false"
-          SIBLING_PASSED=$(curl -fsSL \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
-            | jq --arg name "${SIBLING_JOB_NAME}" '[.jobs[] | select(.name == $name and .status == "completed" and .conclusion == "success")] | length' 2>/dev/null || echo "0")
-          if [[ "${SIBLING_PASSED}" =~ ^[0-9]+$ ]] && [ "${SIBLING_PASSED}" -gt 0 ]; then
-            echo "同级云端分支（${SIBLING_JOB_NAME}）已完整通过，当前分支提前退出以节省 Runner 分钟数。"
-            SKIP="true"
-          fi
-          echo "skip=${SKIP}" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout
-        if: steps.race-check.outputs.skip != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Show Swift Version
-        id: swift-version
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
-          swift --version
-          SWIFT_HASH="$(swift --version | head -n 1 | shasum -a 256 | awk '{print $1}')"
-          echo "version=${SWIFT_HASH}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache SwiftPM Build
-        if: steps.race-check.outputs.skip != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .build
-          key: ${{ runner.os }}-macos-26-swift-${{ steps.swift-version.outputs.version }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
-          restore-keys: |
-            ${{ runner.os }}-macos-26-swift-${{ steps.swift-version.outputs.version }}-
-
-      - name: Build
-        if: steps.race-check.outputs.skip != 'true'
-        run: swift build
-
-      - name: Run Unit Tests
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
-          LOG_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/swift-test.XXXXXX.log")"
-          trap 'rm -f "${LOG_FILE}"' EXIT
-          if ! swift test 2>&1 | tee "${LOG_FILE}"; then
-            grep -E '(error:|failed|XCTAssert)' "${LOG_FILE}" | head -n 30 | while IFS= read -r line; do
-              echo "::error::${line}"
-            done
-            exit 1
-          fi
-
-      - name: SwiftLint (Advisory)
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          if command -v swiftlint >/dev/null 2>&1; then
-            swiftlint lint --config .swiftlint.yml || echo "::warning::SwiftLint 发现代码风格建议，请运行 make lint 查看详情"
-          else
-            echo "当前环境未安装 swiftlint，跳过 SwiftLint 建议检查。"
-          fi
-
-      - name: Build Ad-hoc Signed .app & Package .dmg
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          chmod +x scripts/build-app.sh scripts/build-dmg.sh
-          ./scripts/build-dmg.sh
-
-      - name: Verify App Icon, Info.plist & Ad-hoc Code Signature
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
-          test -s dist/GithubRunner.app/Contents/Resources/AppIcon.icns
-          plutil -lint dist/GithubRunner.app/Contents/Info.plist
-          ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' dist/GithubRunner.app/Contents/Info.plist)"
-          test "${ICON_FILE}" = "AppIcon"
-          AE_USAGE="$(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' dist/GithubRunner.app/Contents/Info.plist)"
-          test -n "${AE_USAGE}"
-          codesign --verify --deep --strict dist/GithubRunner.app
-
-      - name: Archive .app Bundle as ZIP
-        if: steps.race-check.outputs.skip != 'true'
-        run: |
-          ditto -c -k --sequesterRsrc --keepParent dist/GithubRunner.app dist/GithubRunner.app.zip
-
-      - name: Upload macOS DMG Installer Artifact
-        if: steps.race-check.outputs.skip != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: GithubRunner-macOS-dmg-macos-26
-          path: dist/*.dmg
-          if-no-files-found: error
-
-      - name: Upload macOS App Bundle Artifact
-        if: steps.race-check.outputs.skip != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: GithubRunner-macOS-app-macos-26
-          path: dist/GithubRunner.app.zip
-          if-no-files-found: error
+    uses: ./.github/workflows/ci-macos-cloud-race.yml
+    with:
+      runs-on: macos-26
+      sibling-job-name: Build, Test & Package (macos-15) / Build, Test & Package
+      cache-prefix: macos-26
+      artifact-suffix: macos-26
 
   # 必需汇聚门禁：分支保护应将 CI Gate 设为必需状态检查
   ci-gate:

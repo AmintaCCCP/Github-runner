@@ -5,6 +5,7 @@ public struct WorkflowPatchResult: Equatable, Sendable {
     public let patchedContent: String
     public let changed: Bool
     public let patchedJobNames: [String]
+    public let skippedJobs: [String: String]
     public let diff: String
 
     public init(
@@ -12,12 +13,14 @@ public struct WorkflowPatchResult: Equatable, Sendable {
         patchedContent: String,
         changed: Bool,
         patchedJobNames: [String],
+        skippedJobs: [String: String] = [:],
         diff: String
     ) {
         self.originalContent = originalContent
         self.patchedContent = patchedContent
         self.changed = changed
         self.patchedJobNames = patchedJobNames
+        self.skippedJobs = skippedJobs
         self.diff = diff
     }
 }
@@ -105,6 +108,360 @@ public struct WorkflowPatcher: Sendable {
             patchedJobNames: patchedJobNames,
             diff: diff
         )
+    }
+
+    /// 幂等回滚已接管的工作流：还原 `runs-on` 原始回退标签、仅移除 `resolve-macos-runner` 依赖，
+    /// 对已被手动修改的作业保守跳过并在 `skippedJobs` 中说明原因。
+    public func unpatch(
+        yaml: String,
+        workflowPath: String = ".github/workflows/ci.yml",
+        includeDiff: Bool = true
+    ) -> WorkflowPatchResult {
+        let parsed = analyzer.analyzeWithStructure(yaml: yaml)
+        let hasManagedTraces = parsed.analysis.isAlreadyManaged
+            || parsed.analysis.hasResolverJob
+            || yaml.contains(WorkflowAnalyzer.managedMarker)
+            || parsed.analysis.macOSJobs.contains(where: \.isManaged)
+
+        guard hasManagedTraces else {
+            return WorkflowPatchResult(
+                originalContent: yaml,
+                patchedContent: yaml,
+                changed: false,
+                patchedJobNames: [],
+                skippedJobs: [:],
+                diff: ""
+            )
+        }
+
+        var lines = parsed.lines
+        let hasTrailingNewline = parsed.hasTrailingNewline
+        var unpatchedJobNames: [String] = []
+        var skippedJobs: [String: String] = [:]
+
+        // 从底部向上回滚作业，确保行号索引保持有效
+        for block in parsed.jobBlocks.reversed() {
+            if block.name == WorkflowAnalyzer.resolverJobName {
+                continue
+            }
+            switch unpatchJobBlock(block: block, lines: &lines) {
+            case .unpatched:
+                unpatchedJobNames.insert(block.name, at: 0)
+            case .skipped(let reason):
+                skippedJobs[block.name] = reason
+            case .notManaged:
+                break
+            }
+        }
+
+        // 若没有任何剩余作业仍引用 resolve-macos-runner，则移除预检作业块及托管标记注释
+        let resolverStillReferenced = isResolverStillReferenced(in: lines)
+        if !resolverStillReferenced {
+            removeResolverJobBlock(from: &lines)
+        }
+
+        var restored = lines.joined(separator: "\n")
+        if hasTrailingNewline && !restored.isEmpty {
+            restored += "\n"
+        }
+
+        let changed = restored != yaml
+        let diff = (includeDiff && changed)
+            ? UnifiedDiffGenerator.generate(
+                original: yaml,
+                modified: restored,
+                path: workflowPath
+            )
+            : ""
+
+        return WorkflowPatchResult(
+            originalContent: yaml,
+            patchedContent: restored,
+            changed: changed,
+            patchedJobNames: unpatchedJobNames,
+            skippedJobs: skippedJobs,
+            diff: diff
+        )
+    }
+
+    /// 同步更新已接管工作流中的运行器自定义标签，不改动 `needs` 或原始云端回退标签。
+    public func updateRunnerLabel(
+        yaml: String,
+        workflowPath: String = ".github/workflows/ci.yml",
+        newRunnerLabel: String,
+        includeDiff: Bool = true
+    ) -> WorkflowPatchResult {
+        let safeLabel = RunnerLabelPolicy.sanitizedOrDefault(newRunnerLabel)
+        let parsed = analyzer.analyzeWithStructure(yaml: yaml)
+        let hasManagedTraces = parsed.analysis.hasResolverJob
+            || parsed.analysis.macOSJobs.contains(where: \.isManaged)
+
+        guard hasManagedTraces else {
+            return WorkflowPatchResult(
+                originalContent: yaml,
+                patchedContent: yaml,
+                changed: false,
+                patchedJobNames: [],
+                skippedJobs: [:],
+                diff: ""
+            )
+        }
+
+        var lines = parsed.lines
+        let hasTrailingNewline = parsed.hasTrailingNewline
+        var updatedJobNames: [String] = []
+        let localJSONPattern = #/fromJSON\('\["self-hosted",\s*"macOS",\s*"[^"]+"\]'\)/#
+        let replacementJSON = "fromJSON('[\"self-hosted\", \"macOS\", \"\(safeLabel)\"]')"
+
+        for block in parsed.jobBlocks {
+            if block.name == WorkflowAnalyzer.resolverJobName {
+                for idx in block.startLineIndex..<block.endLineIndex {
+                    let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+                    if trimmed.hasPrefix("RUNNER_LABEL:") {
+                        let indent = String(repeating: " ", count: analyzer.leadingSpaces(lines[idx]))
+                        lines[idx] = "\(indent)RUNNER_LABEL: \(safeLabel)"
+                    }
+                }
+                continue
+            }
+
+            var jobModified = false
+            for idx in block.startLineIndex..<block.endLineIndex {
+                guard analyzer.leadingSpaces(lines[idx]) == block.propertyIndent else { continue }
+                let cleaned = analyzer.stripComment(lines[idx]).trimmingCharacters(in: .whitespaces)
+                guard cleaned.hasPrefix("runs-on:") else { continue }
+                let originalLine = lines[idx]
+                let updatedLine = originalLine.replacing(localJSONPattern, with: replacementJSON)
+                if updatedLine != originalLine {
+                    lines[idx] = updatedLine
+                    jobModified = true
+                }
+            }
+            if jobModified {
+                updatedJobNames.append(block.name)
+            }
+        }
+
+        var updated = lines.joined(separator: "\n")
+        if hasTrailingNewline && !updated.isEmpty {
+            updated += "\n"
+        }
+
+        let changed = updated != yaml
+        let diff = (includeDiff && changed)
+            ? UnifiedDiffGenerator.generate(
+                original: yaml,
+                modified: updated,
+                path: workflowPath
+            )
+            : ""
+
+        return WorkflowPatchResult(
+            originalContent: yaml,
+            patchedContent: updated,
+            changed: changed,
+            patchedJobNames: updatedJobNames,
+            skippedJobs: [:],
+            diff: diff
+        )
+    }
+
+    // MARK: - Private Unpatching Helpers
+
+    private enum UnpatchJobOutcome {
+        case unpatched
+        case skipped(String)
+        case notManaged
+    }
+
+    private func unpatchJobBlock(block: WorkflowAnalyzer.JobBlock, lines: inout [String]) -> UnpatchJobOutcome {
+        let indentStr = String(repeating: " ", count: block.propertyIndent)
+        var runsOnLineIndex: Int?
+        var needsLineIndex: Int?
+
+        for i in block.startLineIndex..<block.endLineIndex {
+            if analyzer.leadingSpaces(lines[i]) != block.propertyIndent { continue }
+            let cleaned = analyzer.stripComment(lines[i]).trimmingCharacters(in: .whitespaces)
+            if cleaned.hasPrefix("runs-on:") {
+                runsOnLineIndex = i
+            } else if cleaned.hasPrefix("needs:") {
+                needsLineIndex = i
+            }
+        }
+
+        guard let runsOnIdx = runsOnLineIndex else { return .notManaged }
+        let rawRunsOn = analyzer.stripComment(lines[runsOnIdx]).trimmingCharacters(in: .whitespaces)
+        let runsOnRHS = String(rawRunsOn.dropFirst("runs-on:".count)).trimmingCharacters(in: .whitespaces)
+
+        let isManagedRunsOn = runsOnRHS.contains(WorkflowAnalyzer.resolverJobName)
+            || runsOnRHS.contains(AppSettings.actionsVariableName)
+        guard isManagedRunsOn else { return .notManaged }
+
+        guard let restoredRunsOn = extractOriginalRunsOn(from: runsOnRHS) else {
+            return .skipped("该作业的 runs-on 表达式已被手动修改，已保守跳过以防破坏现有工作流。")
+        }
+
+        // 先更新 runs-on，再移除 needs 中的 resolve-macos-runner（从大行号向小行号操作保持索引稳定）
+        lines[runsOnIdx] = "\(indentStr)runs-on: \(restoredRunsOn)"
+
+        if let needsIdx = needsLineIndex {
+            removeResolverFromNeeds(
+                needsLineIndex: needsIdx,
+                blockEnd: block.endLineIndex,
+                propertyIndent: block.propertyIndent,
+                lines: &lines
+            )
+        }
+
+        return .unpatched
+    }
+
+    private func extractOriginalRunsOn(from expression: String) -> String? {
+        let trimmed = expression.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("${{"), trimmed.hasSuffix("}}") else {
+            return nil
+        }
+        let inner = String(trimmed.dropFirst(3).dropLast(2)).trimmingCharacters(in: .whitespaces)
+
+        // 必须包含托管生成的标准本地路由片段
+        let localJSONPattern = #/fromJSON\('\["self-hosted",\s*"macOS",\s*"[^"]+"\]'\)\s*\|\|\s*(.+)$/#
+        guard let match = inner.firstMatch(of: localJSONPattern) else {
+            return nil
+        }
+
+        let fallbackPart = String(match.output.1).trimmingCharacters(in: .whitespaces)
+        guard !fallbackPart.isEmpty else { return nil }
+
+        // 1. matrix 变量回退
+        if fallbackPart.hasPrefix("matrix."),
+           fallbackPart.firstMatch(of: #/^matrix\.[A-Za-z0-9_.-]+$/#) != nil {
+            return "${{ \(fallbackPart) }}"
+        }
+
+        // 2. needs.*.outputs.* 回退
+        if fallbackPart.hasPrefix("needs."),
+           fallbackPart.firstMatch(of: #/^needs\.[A-Za-z0-9_-]+\.outputs\.[A-Za-z0-9_-]+$/#) != nil {
+            return "${{ \(fallbackPart) }}"
+        }
+
+        // 3. fromJSON('[...]') 数组回退
+        if fallbackPart.hasPrefix("fromJSON('"), fallbackPart.hasSuffix("')") {
+            let escapedJSON = String(fallbackPart.dropFirst("fromJSON('".count).dropLast("')".count))
+            let unescapedJSON = escapedJSON.replacingOccurrences(of: "''", with: "'")
+            guard let labels = try? JSONSerialization.jsonObject(with: Data(unescapedJSON.utf8)) as? [String],
+                  !labels.isEmpty else {
+                return nil
+            }
+            let formattedItems = labels.map(formatYAMLInlineLabel)
+            return "[\(formattedItems.joined(separator: ", "))]"
+        }
+
+        // 4. 单引号标量标签回退
+        if fallbackPart.hasPrefix("'"), fallbackPart.hasSuffix("'"), fallbackPart.count >= 2 {
+            let rawInner = String(fallbackPart.dropFirst().dropLast())
+            // 确保内部不存在未转义的孤立单引号（说明被手动拼接了其他表达式）
+            let withoutEscaped = rawInner.replacingOccurrences(of: "''", with: "")
+            guard !withoutEscaped.contains("'") else {
+                return nil
+            }
+            let label = rawInner.replacingOccurrences(of: "''", with: "'")
+            guard !label.isEmpty else { return nil }
+            return formatYAMLInlineLabel(label)
+        }
+
+        return nil
+    }
+
+    private func formatYAMLInlineLabel(_ label: String) -> String {
+        let needsQuotes = label.contains(":") || label.contains(",") || label.contains("[") || label.contains("]") || label.contains("#") || label.contains(" ")
+        guard needsQuotes else { return label }
+        let escaped = label.replacingOccurrences(of: "'", with: "''")
+        return "'\(escaped)'"
+    }
+
+    private func removeResolverFromNeeds(
+        needsLineIndex: Int,
+        blockEnd: Int,
+        propertyIndent: Int,
+        lines: inout [String]
+    ) {
+        let resolver = WorkflowAnalyzer.resolverJobName
+        let indentStr = String(repeating: " ", count: propertyIndent)
+        let rawNeeds = analyzer.stripComment(lines[needsLineIndex]).trimmingCharacters(in: .whitespaces)
+        let rhs = String(rawNeeds.dropFirst("needs:".count)).trimmingCharacters(in: .whitespaces)
+
+        if rhs.isEmpty {
+            // 多行 YAML 列表格式
+            var resolverItemIndex: Int?
+            var totalItemCount = 0
+            for j in (needsLineIndex + 1)..<min(blockEnd, lines.count) {
+                let subLine = lines[j]
+                let subTrimmed = analyzer.stripComment(subLine).trimmingCharacters(in: .whitespaces)
+                if subTrimmed.isEmpty { continue }
+                let subIndent = analyzer.leadingSpaces(subLine)
+                if subIndent < propertyIndent || (subIndent == propertyIndent && !subTrimmed.hasPrefix("-")) {
+                    break
+                }
+                if subTrimmed.hasPrefix("-") {
+                    totalItemCount += 1
+                    let item = analyzer.trimQuotes(String(subTrimmed.dropFirst()).trimmingCharacters(in: .whitespaces))
+                    if item == resolver {
+                        resolverItemIndex = j
+                    }
+                }
+            }
+            if let removeIdx = resolverItemIndex {
+                lines.remove(at: removeIdx)
+                if totalItemCount <= 1 {
+                    lines.remove(at: needsLineIndex)
+                }
+            }
+        } else if let items = analyzer.parseInlineArray(rhs) {
+            let remaining = items.filter { $0 != resolver }
+            guard remaining.count != items.count else { return }
+            if remaining.isEmpty {
+                lines.remove(at: needsLineIndex)
+            } else if remaining.count == 1 {
+                lines[needsLineIndex] = "\(indentStr)needs: \(remaining[0])"
+            } else {
+                lines[needsLineIndex] = "\(indentStr)needs: [\(remaining.joined(separator: ", "))]"
+            }
+        } else {
+            let existing = analyzer.trimQuotes(rhs)
+            if existing == resolver {
+                lines.remove(at: needsLineIndex)
+            }
+        }
+    }
+
+    private func isResolverStillReferenced(in lines: [String]) -> Bool {
+        let parsed = analyzer.analyzeWithStructure(yaml: lines.joined(separator: "\n"))
+        for block in parsed.jobBlocks where block.name != WorkflowAnalyzer.resolverJobName {
+            for idx in block.startLineIndex..<min(block.endLineIndex, lines.count) {
+                let cleaned = analyzer.stripComment(lines[idx])
+                if cleaned.contains(WorkflowAnalyzer.resolverJobName) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func removeResolverJobBlock(from lines: inout [String]) {
+        let parsed = analyzer.analyzeWithStructure(yaml: lines.joined(separator: "\n"))
+        if let resolverBlock = parsed.jobBlocks.first(where: { $0.name == WorkflowAnalyzer.resolverJobName }) {
+            var removeStart = resolverBlock.headerLineIndex
+            if removeStart > 0 && lines[removeStart - 1].trimmingCharacters(in: .whitespaces) == WorkflowAnalyzer.managedMarker {
+                removeStart -= 1
+            }
+            let removeEnd = min(resolverBlock.endLineIndex, lines.count)
+            if removeStart < removeEnd {
+                lines.removeSubrange(removeStart..<removeEnd)
+            }
+        }
+
+        // 清理残余的托管标记注释行
+        lines.removeAll { $0.trimmingCharacters(in: .whitespaces) == WorkflowAnalyzer.managedMarker }
     }
 
     // MARK: - Private Patching Helpers

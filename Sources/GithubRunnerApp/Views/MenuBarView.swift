@@ -34,17 +34,28 @@ struct MenuBarView: View {
                 Spacer(minLength: 6)
 
                 if appState.isAuthenticated {
-                    Toggle("本地 Mac 运行器", isOn: Binding(
-                        get: { snapshot.isGlobalSwitchEnabled },
-                        set: { enabled in
-                            Task { await appState.setGlobalSwitch(enabled) }
+                    HStack(spacing: 6) {
+                        if snapshot.isGlobalSwitchEnabled && !snapshot.isDraining && !snapshot.isTransitioning {
+                            Button("优雅排空") {
+                                Task { await appState.drainGracefully() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help("新作业立即回切云端，等待在途本地作业完成后自动停止")
                         }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-                    .accessibilityLabel("本地 Mac 运行器开关")
-                    .disabled(snapshot.isTransitioning)
+
+                        Toggle("本地 Mac 运行器", isOn: Binding(
+                            get: { snapshot.isGlobalSwitchEnabled },
+                            set: { enabled in
+                                Task { await appState.setGlobalSwitch(enabled) }
+                            }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .accessibilityLabel("本地 Mac 运行器开关")
+                        .disabled(snapshot.isTransitioning)
+                    }
                 }
             }
 
@@ -92,15 +103,15 @@ struct MenuBarView: View {
                     onAction: {
                         if hasNoManaged {
                             appState.navigateToRepositories(filter: .macOS)
-                            NSApp.activate(ignoringOtherApps: true)
+                            NSApp.activate()
                             openWindow(id: "main")
                         } else if let action = appState.globalSwitchErrorAction {
                             appState.handleRecoveryAction(action)
                             switch action {
                             case .reauthenticate, .openStorage, .openLogs:
-                                NSApp.activate(ignoringOtherApps: true)
+                                NSApp.activate()
                                 openWindow(id: "main")
-                            case .retry, .openSettings, .openGitHubTokenPage:
+                            case .retry, .openGitHubTokenPage:
                                 break
                             }
                         } else {
@@ -180,7 +191,29 @@ struct MenuBarView: View {
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
-                                        .frame(maxWidth: 118, alignment: .trailing)
+                                        .frame(maxWidth: 90, alignment: .trailing)
+
+                                    if let actionsURL = session.actionsURL, GitHubURLSafety.isSafeGitHubURL(actionsURL) {
+                                        Button {
+                                            appState.openSafeGitHubURL(actionsURL)
+                                        } label: {
+                                            Image(systemName: "safari")
+                                                .font(.caption2)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .help("打开 GitHub Actions")
+                                    }
+
+                                    Button {
+                                        Task { await appState.stopSession(runID: session.id, forceKill: false) }
+                                    } label: {
+                                        Image(systemName: "stop.circle")
+                                            .font(.caption2)
+                                            .foregroundStyle(.red)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .disabled(session.state == .stopping)
+                                    .help("停止当前会话")
                                 }
                                 .frame(minHeight: sessionRowHeight)
                                 .accessibilityElement(children: .combine)
@@ -202,6 +235,78 @@ struct MenuBarView: View {
                         .truncationMode(.tail)
                 }
                 .padding(.vertical, 2)
+            }
+
+            if appState.isAuthenticated && !appState.managedRepositories.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("已接管仓库开关")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(appState.managedRepositories.filter { appState.isRepositoryLocallyEnabled($0.id) }.count)/\(appState.managedRepositories.count)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(appState.managedRepositories.prefix(5)) { repo in
+                        HStack(spacing: 8) {
+                            Text(repo.fullName)
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Toggle("", isOn: Binding(
+                                get: { appState.isRepositoryLocallyEnabled(repo.id) },
+                                set: { enabled in
+                                    appState.setRepositoryLocallyEnabled(repo.id, enabled: enabled)
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .labelsHidden()
+                        }
+                    }
+                }
+            }
+
+            let recentJobs = Array(snapshot.completedJobs.prefix(3))
+            if !recentJobs.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("最近作业")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("全部") {
+                            appState.navigateToJobHistory()
+                            NSApp.activate()
+                            openWindow(id: "main")
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption2)
+                    }
+                    ForEach(recentJobs) { job in
+                        HStack(spacing: 6) {
+                            Image(systemName: job.status == .succeeded ? "checkmark.circle.fill" : (job.status == .failed ? "xmark.circle.fill" : "stop.circle.fill"))
+                                .font(.caption2)
+                                .foregroundStyle(job.status == .succeeded ? .green : (job.status == .failed ? .red : .orange))
+                            Text(job.repositoryFullName)
+                                .font(.caption2)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 4)
+                            Button("日志") {
+                                appState.navigateToSessionLogs(runID: job.runID)
+                                NSApp.activate()
+                                openWindow(id: "main")
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                        }
+                    }
+                }
             }
 
             Divider()

@@ -123,36 +123,37 @@ public final class FoundationProcessHandle: RunningProcessHandle, @unchecked Sen
     }
 
     private func finish(with status: Int32) {
-        let pendingWaiters: [CheckedContinuation<Int32, Never>]
-        lock.lock()
-        if exitedStatus != nil {
-            lock.unlock()
-            return
+        let pendingWaiters: [CheckedContinuation<Int32, Never>]? = lock.withLock {
+            if exitedStatus != nil {
+                return nil
+            }
+            exitedStatus = status
+            let pending = waiters
+            waiters.removeAll()
+            return pending
         }
-        exitedStatus = status
-        pendingWaiters = waiters
-        waiters.removeAll()
-        lock.unlock()
 
+        guard let pendingWaiters else { return }
         for waiter in pendingWaiters {
             waiter.resume(returning: status)
         }
     }
 
     private func currentExitStatus() -> Int32? {
-        lock.lock()
-        defer { lock.unlock() }
-        return exitedStatus
+        lock.withLock {
+            exitedStatus
+        }
     }
 
     public func terminate() {
-        lock.lock()
-        let alreadyTerminated = terminated
-        let alreadyExited = exitedStatus != nil
-        terminated = true
-        lock.unlock()
+        let shouldSendSignal = lock.withLock { () -> Bool in
+            let alreadyTerminated = terminated
+            let alreadyExited = exitedStatus != nil
+            terminated = true
+            return !alreadyTerminated && !alreadyExited
+        }
 
-        guard !alreadyTerminated, !alreadyExited, process.isRunning else { return }
+        guard shouldSendSignal, process.isRunning else { return }
         sendSignal(SIGTERM)
     }
 
@@ -177,16 +178,22 @@ public final class FoundationProcessHandle: RunningProcessHandle, @unchecked Sen
         #endif
     }
 
-    public func waitUntilExit() async -> Int32 {
-        await withCheckedContinuation { continuation in
-            lock.lock()
+    /// 同步登记进程退出等待续体；若进程已退出则返回退出码，由调用方在锁外立即恢复续体。
+    private func registerExitWaiterSync(_ continuation: CheckedContinuation<Int32, Never>) -> Int32? {
+        lock.withLock {
             if let status = exitedStatus {
-                lock.unlock()
-                continuation.resume(returning: status)
-                return
+                return status
             }
             waiters.append(continuation)
-            lock.unlock()
+            return nil
+        }
+    }
+
+    public func waitUntilExit() async -> Int32 {
+        await withCheckedContinuation { continuation in
+            if let status = registerExitWaiterSync(continuation) {
+                continuation.resume(returning: status)
+            }
         }
     }
 
@@ -197,7 +204,7 @@ public final class FoundationProcessHandle: RunningProcessHandle, @unchecked Sen
         }
 
         let killTimer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: gracePeriodNanoseconds)
+            try? await Task.sleep(for: .nanoseconds(gracePeriodNanoseconds))
             guard !Task.isCancelled else { return }
             self?.forceKill()
         }
@@ -271,11 +278,12 @@ public final class FoundationProcessRunner: ProcessRunner, Sendable {
             group.enter() // stderr 排空
 
             process.terminationHandler = { proc in
-                box.lock.lock()
-                let shouldLeave = !box.terminationLeft
-                box.terminationLeft = true
-                box.exitCode = proc.terminationStatus
-                box.lock.unlock()
+                let shouldLeave = box.lock.withLock { () -> Bool in
+                    let shouldLeave = !box.terminationLeft
+                    box.terminationLeft = true
+                    box.exitCode = proc.terminationStatus
+                    return shouldLeave
+                }
                 if shouldLeave {
                     group.leave()
                 }
@@ -305,15 +313,15 @@ public final class FoundationProcessRunner: ProcessRunner, Sendable {
                 defer { group.leave() }
                 do {
                     let data = try stdoutPipe.fileHandleForReading.readToEnd() ?? Data()
-                    box.lock.lock()
-                    box.stdoutData = data
-                    box.lock.unlock()
-                } catch {
-                    box.lock.lock()
-                    if box.readError == nil {
-                        box.readError = error
+                    box.lock.withLock {
+                        box.stdoutData = data
                     }
-                    box.lock.unlock()
+                } catch {
+                    box.lock.withLock {
+                        if box.readError == nil {
+                            box.readError = error
+                        }
+                    }
                 }
             }
 
@@ -321,25 +329,22 @@ public final class FoundationProcessRunner: ProcessRunner, Sendable {
                 defer { group.leave() }
                 do {
                     let data = try stderrPipe.fileHandleForReading.readToEnd() ?? Data()
-                    box.lock.lock()
-                    box.stderrData = data
-                    box.lock.unlock()
-                } catch {
-                    box.lock.lock()
-                    if box.readError == nil {
-                        box.readError = error
+                    box.lock.withLock {
+                        box.stderrData = data
                     }
-                    box.lock.unlock()
+                } catch {
+                    box.lock.withLock {
+                        if box.readError == nil {
+                            box.readError = error
+                        }
+                    }
                 }
             }
 
             group.notify(queue: .global(qos: .utility)) {
-                box.lock.lock()
-                let readError = box.readError
-                let exitCode = box.exitCode
-                let outData = box.stdoutData
-                let errData = box.stderrData
-                box.lock.unlock()
+                let (readError, exitCode, outData, errData) = box.lock.withLock {
+                    (box.readError, box.exitCode, box.stdoutData, box.stderrData)
+                }
 
                 if let readError {
                     continuation.resume(throwing: readError)
@@ -396,9 +401,9 @@ public final class FoundationProcessRunner: ProcessRunner, Sendable {
         #if canImport(Darwin) || canImport(Glibc)
         let pid = process.processIdentifier
         if pid > 0 {
-            let setResult = setpgid(pid, pid)
+            _ = setpgid(pid, pid)
             let actualPGID = getpgid(pid)
-            if (setResult == 0 || actualPGID == pid), actualPGID == pid, actualPGID != getpgrp() {
+            if actualPGID == pid, actualPGID != getpgrp() {
                 isolatedPGID = pid
             }
         }

@@ -28,12 +28,15 @@ public struct AppStoragePaths: Equatable, Sendable {
     public let binariesURL: URL
     public let sandboxesURL: URL
     public let logsURL: URL
+    /// 托管型持久化构建与工具缓存根目录（与 `Binaries`/`Sandboxes`/`Logs` 平级）。
+    public let sharedCacheURL: URL
 
     public init(baseURL: URL) {
         self.baseURL = baseURL
         self.binariesURL = baseURL.appendingPathComponent("Binaries", isDirectory: true)
         self.sandboxesURL = baseURL.appendingPathComponent("Sandboxes", isDirectory: true)
         self.logsURL = baseURL.appendingPathComponent("Logs", isDirectory: true)
+        self.sharedCacheURL = baseURL.appendingPathComponent("SharedCache", isDirectory: true)
     }
 
     public static func defaultMacOSPaths() -> AppStoragePaths {
@@ -42,9 +45,22 @@ public struct AppStoragePaths: Equatable, Sendable {
         return AppStoragePaths(baseURL: cachesDir.appendingPathComponent("GithubRunner", isDirectory: true))
     }
 
+    /// 根据可选自定义路径构造存储路径；为空或未配置时回退默认路径。
+    public static func resolved(customRootPath: String?) -> AppStoragePaths {
+        guard let customRootPath, !customRootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return defaultMacOSPaths()
+        }
+        return AppStoragePaths(baseURL: URL(fileURLWithPath: customRootPath, isDirectory: true))
+    }
+
+    /// 返回指定持久化缓存类别的子目录 URL。
+    public func sharedCacheURL(for category: PersistentCacheCategory) -> URL {
+        sharedCacheURL.appendingPathComponent(category.rawValue, isDirectory: true)
+    }
+
     public func ensureDirectoriesExist() throws {
         let fm = FileManager.default
-        for url in [baseURL, binariesURL, sandboxesURL, logsURL] {
+        for url in [baseURL, binariesURL, sandboxesURL, logsURL, sharedCacheURL] {
             try fm.createDirectory(at: url, withIntermediateDirectories: true)
         }
     }
@@ -55,17 +71,21 @@ public struct DiskSpacePreflightResult: Equatable, Sendable {
     public let availableBytes: Int64?
     public let requiredBytes: Int64
     public let cleanupResult: CleanupResult?
+    /// 目标外置卷是否已离线或为未挂载幽灵目录。
+    public let isVolumeOffline: Bool
 
     public init(
         isSufficient: Bool,
         availableBytes: Int64?,
         requiredBytes: Int64,
-        cleanupResult: CleanupResult? = nil
+        cleanupResult: CleanupResult? = nil,
+        isVolumeOffline: Bool = false
     ) {
         self.isSufficient = isSufficient
         self.availableBytes = availableBytes
         self.requiredBytes = requiredBytes
         self.cleanupResult = cleanupResult
+        self.isVolumeOffline = isVolumeOffline
     }
 }
 
@@ -182,24 +202,54 @@ public final class StorageManager: Sendable {
 
     public let paths: AppStoragePaths
     private let volumeAvailableBytesProvider: (@Sendable () -> Int64?)?
+    private let volumeMountChecker: @Sendable (String) -> ExternalVolumeMountState
 
     public init(
         paths: AppStoragePaths = .defaultMacOSPaths(),
-        volumeAvailableBytesProvider: (@Sendable () -> Int64?)? = nil
+        volumeAvailableBytesProvider: (@Sendable () -> Int64?)? = nil,
+        volumeMountChecker: (@Sendable (String) -> ExternalVolumeMountState)? = nil
     ) {
         self.paths = paths
         self.volumeAvailableBytesProvider = volumeAvailableBytesProvider
+        self.volumeMountChecker = volumeMountChecker ?? { mountPoint in
+            StorageRootValidator.defaultVolumeMountState(atMountPoint: mountPoint)
+        }
+    }
+
+    /// 检查当前存储根目录是否位于外置卷且处于离线/幽灵空目录状态。
+    public func isTargetVolumeOffline() -> Bool {
+        let standardizedPath = paths.baseURL.standardizedFileURL.path
+        if standardizedPath == "/Volumes" {
+            return true
+        }
+        guard let info = StorageRootValidator.externalVolumeInfo(for: standardizedPath) else {
+            return false
+        }
+        return volumeMountChecker(info.mountPoint) != .mountedDistinctVolume
     }
 
     public func volumeAvailableBytes() -> Int64? {
+        // 若目标外置卷已离线，严禁向上回溯到 /Volumes 误报系统盘空间
+        if isTargetVolumeOffline() {
+            return nil
+        }
         if let volumeAvailableBytesProvider {
             return volumeAvailableBytesProvider()
         }
         let fm = FileManager.default
+        let externalMountBoundary = StorageRootValidator.externalVolumeInfo(for: paths.baseURL.standardizedFileURL.path)?.mountPoint
         var candidate = paths.baseURL
         while !fm.fileExists(atPath: candidate.path) {
+            if let boundary = externalMountBoundary,
+               candidate.standardizedFileURL.path == boundary {
+                return nil
+            }
             let parent = candidate.deletingLastPathComponent()
             if parent.path == candidate.path { break }
+            if externalMountBoundary != nil,
+               parent.standardizedFileURL.path == "/Volumes" {
+                return nil
+            }
             candidate = parent
         }
         #if os(macOS)
@@ -222,10 +272,18 @@ public final class StorageManager: Sendable {
 
     public func computeStorageBreakdown(
         activeRunIDs: Set<String> = [],
+        activeCachePaths: Set<String> = [],
         shouldCancel: () -> Bool = { false }
     ) -> StorageBreakdown {
         guard !shouldCancel() else {
             return StorageBreakdown()
+        }
+        let volumeOffline = isTargetVolumeOffline()
+        if volumeOffline {
+            return StorageBreakdown(
+                volumeAvailableBytes: nil,
+                isTargetVolumeOffline: true
+            )
         }
         let binariesBytes = directorySize(at: paths.binariesURL, shouldCancel: shouldCancel)
         guard !shouldCancel() else {
@@ -234,6 +292,19 @@ public final class StorageManager: Sendable {
         let logsBytes = directorySize(at: paths.logsURL, shouldCancel: shouldCancel)
         guard !shouldCancel() else {
             return StorageBreakdown(runnerBinariesBytes: binariesBytes, logsBytes: logsBytes)
+        }
+
+        let (cacheTotalBytes, cacheCategories) = computePersistentCacheUsage(
+            activeCachePaths: activeCachePaths,
+            shouldCancel: shouldCancel
+        )
+        guard !shouldCancel() else {
+            return StorageBreakdown(
+                runnerBinariesBytes: binariesBytes,
+                logsBytes: logsBytes,
+                persistentCacheBytes: cacheTotalBytes,
+                persistentCacheCategories: cacheCategories
+            )
         }
 
         var activeBytes: Int64 = 0
@@ -278,18 +349,265 @@ public final class StorageManager: Sendable {
             activeSandboxesBytes: activeBytes,
             reclaimableSandboxesBytes: reclaimableBytes,
             logsBytes: logsBytes,
+            persistentCacheBytes: cacheTotalBytes,
+            persistentCacheCategories: cacheCategories,
             sandboxes: sandboxes,
-            volumeAvailableBytes: shouldCancel() ? nil : volumeAvailableBytes()
+            volumeAvailableBytes: shouldCancel() ? nil : volumeAvailableBytes(),
+            isTargetVolumeOffline: false
         )
     }
 
-    /// 启动前磁盘空间预检：当剩余空间低于阈值（默认 5 GB）时先尝试自动回收非活跃沙箱与旧版本二进制。
+    /// 统计 `SharedCache/` 下各类别持久化缓存的磁盘体积与使用状态。
+    public func computePersistentCacheUsage(
+        activeCachePaths: Set<String> = [],
+        shouldCancel: () -> Bool = { false }
+    ) -> (totalBytes: Int64, categories: [PersistentCacheCategoryUsage]) {
+        let normalizedActive = Set(activeCachePaths.map { Self.normalizePathWithoutTrailingSlash($0) })
+        var totalBytes: Int64 = 0
+        var usages: [PersistentCacheCategoryUsage] = []
+
+        for category in PersistentCacheCategory.allCases {
+            if shouldCancel() { break }
+            let categoryURL = paths.sharedCacheURL(for: category)
+            let size = directorySize(at: categoryURL, shouldCancel: shouldCancel)
+            if shouldCancel() { break }
+            let modifiedAt = (try? categoryURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            let cleanCatPath = Self.normalizePathWithoutTrailingSlash(categoryURL.standardizedFileURL.path)
+            let isInUse = normalizedActive.contains { activePath in
+                activePath == cleanCatPath || activePath.hasPrefix(cleanCatPath + "/")
+            }
+            totalBytes += size
+            usages.append(
+                PersistentCacheCategoryUsage(
+                    category: category,
+                    url: categoryURL,
+                    sizeBytes: size,
+                    modifiedAt: modifiedAt,
+                    isInUse: isInUse
+                )
+            )
+        }
+        return (totalBytes, usages)
+    }
+
+    /// 按独立配额上限与保留天数对 `SharedCache/` 执行 LRU 回收，严格保护活跃作业正在使用的缓存目录。
+    @discardableResult
+    public func reclaimPersistentCache(
+        maxBudgetBytes: Int64,
+        retentionDays: Int,
+        activeCachePaths: Set<String> = [],
+        now: Date = Date()
+    ) -> PersistentCacheCleanupResult {
+        guard !isTargetVolumeOffline() else {
+            return PersistentCacheCleanupResult(errors: ["目标外置卷当前未挂载，无法回收持久化缓存。"])
+        }
+        let fm = FileManager.default
+        let normalizedActive = Set(activeCachePaths.map { Self.normalizePathWithoutTrailingSlash($0) })
+
+        struct CacheEntryCandidate {
+            let url: URL
+            let normalizedPath: String
+            let modifiedAt: Date
+            let sizeBytes: Int64
+            let isActive: Bool
+        }
+
+        var candidates: [CacheEntryCandidate] = []
+        var skippedActive: [String] = []
+        var removedPaths: [String] = []
+        var reclaimed: Int64 = 0
+        var errors: [String] = []
+
+        func isProtectedByActive(_ path: String) -> Bool {
+            normalizedActive.contains { active in
+                active == path || active.hasPrefix(path + "/") || path.hasPrefix(active + "/")
+            }
+        }
+
+        for category in PersistentCacheCategory.allCases {
+            let categoryURL = paths.sharedCacheURL(for: category)
+            guard fm.fileExists(atPath: categoryURL.path), !Self.isSymbolicLink(atPath: categoryURL.path) else {
+                continue
+            }
+
+            if category.requiresRepositoryAndSlotIsolation,
+               let repoDirs = try? fm.contentsOfDirectory(
+                   at: categoryURL,
+                   includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                   options: [.skipsHiddenFiles]
+               ) {
+                for repoDir in repoDirs where !Self.isSymbolicLink(atPath: repoDir.path) {
+                    if let slotDirs = try? fm.contentsOfDirectory(
+                        at: repoDir,
+                        includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                        options: [.skipsHiddenFiles]
+                    ), !slotDirs.isEmpty {
+                        for slotDir in slotDirs where !Self.isSymbolicLink(atPath: slotDir.path) {
+                            let cleanPath = Self.normalizePathWithoutTrailingSlash(slotDir.standardizedFileURL.path)
+                            let values = try? slotDir.resourceValues(forKeys: [.contentModificationDateKey])
+                            let size = directorySize(at: slotDir)
+                            let active = isProtectedByActive(cleanPath)
+                            if active { skippedActive.append(cleanPath) }
+                            candidates.append(
+                                CacheEntryCandidate(
+                                    url: slotDir,
+                                    normalizedPath: cleanPath,
+                                    modifiedAt: values?.contentModificationDate ?? .distantPast,
+                                    sizeBytes: size,
+                                    isActive: active
+                                )
+                            )
+                        }
+                    } else {
+                        let cleanPath = Self.normalizePathWithoutTrailingSlash(repoDir.standardizedFileURL.path)
+                        let values = try? repoDir.resourceValues(forKeys: [.contentModificationDateKey])
+                        let size = directorySize(at: repoDir)
+                        let active = isProtectedByActive(cleanPath)
+                        if active { skippedActive.append(cleanPath) }
+                        candidates.append(
+                            CacheEntryCandidate(
+                                url: repoDir,
+                                normalizedPath: cleanPath,
+                                modifiedAt: values?.contentModificationDate ?? .distantPast,
+                                sizeBytes: size,
+                                isActive: active
+                            )
+                        )
+                    }
+                }
+            } else {
+                let cleanPath = Self.normalizePathWithoutTrailingSlash(categoryURL.standardizedFileURL.path)
+                let values = try? categoryURL.resourceValues(forKeys: [.contentModificationDateKey])
+                let size = directorySize(at: categoryURL)
+                guard size > 0 else { continue }
+                let active = isProtectedByActive(cleanPath)
+                if active { skippedActive.append(cleanPath) }
+                candidates.append(
+                    CacheEntryCandidate(
+                        url: categoryURL,
+                        normalizedPath: cleanPath,
+                        modifiedAt: values?.contentModificationDate ?? .distantPast,
+                        sizeBytes: size,
+                        isActive: active
+                    )
+                )
+            }
+        }
+
+        // 最旧优先（LRU）
+        candidates.sort { $0.modifiedAt < $1.modifiedAt }
+
+        let cutoffDate = retentionDays > 0
+            ? now.addingTimeInterval(-TimeInterval(retentionDays) * 86_400)
+            : .distantFuture
+
+        var remainingTotal = candidates.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        var survivors: [CacheEntryCandidate] = []
+
+        // 第一阶段：清理已超过保留天数的非活跃缓存条目
+        for candidate in candidates {
+            if !candidate.isActive && (retentionDays <= 0 || candidate.modifiedAt < cutoffDate) {
+                do {
+                    try fm.removeItem(at: candidate.url)
+                    removedPaths.append(candidate.normalizedPath)
+                    reclaimed += candidate.sizeBytes
+                    remainingTotal = max(0, remainingTotal - candidate.sizeBytes)
+                } catch {
+                    errors.append("清理过期缓存 \(candidate.url.lastPathComponent) 失败：\(error.localizedDescription)")
+                    survivors.append(candidate)
+                }
+            } else {
+                survivors.append(candidate)
+            }
+        }
+
+        // 第二阶段：若总占用仍超出独立缓存配额上限，按 LRU 淘汰最旧的非活跃缓存条目
+        if maxBudgetBytes >= 0 && remainingTotal > maxBudgetBytes {
+            for candidate in survivors where !candidate.isActive {
+                guard remainingTotal > maxBudgetBytes else { break }
+                do {
+                    try fm.removeItem(at: candidate.url)
+                    removedPaths.append(candidate.normalizedPath)
+                    reclaimed += candidate.sizeBytes
+                    remainingTotal = max(0, remainingTotal - candidate.sizeBytes)
+                } catch {
+                    errors.append("回收缓存目录 \(candidate.url.lastPathComponent) 失败：\(error.localizedDescription)")
+                }
+            }
+        }
+
+        return PersistentCacheCleanupResult(
+            removedPaths: removedPaths,
+            skippedActivePaths: skippedActive,
+            reclaimedBytes: reclaimed,
+            errors: errors
+        )
+    }
+
+    /// 手动清空全部或指定类别的托管型持久化缓存（受活跃作业保护的目录会自动跳过）。
+    @discardableResult
+    public func clearPersistentCache(
+        categories: Set<PersistentCacheCategory>? = nil,
+        activeCachePaths: Set<String> = []
+    ) -> PersistentCacheCleanupResult {
+        guard !isTargetVolumeOffline() else {
+            return PersistentCacheCleanupResult(errors: ["目标外置卷当前未挂载，无法清理持久化缓存。"])
+        }
+        let fm = FileManager.default
+        let targetCategories = categories ?? Set(PersistentCacheCategory.allCases)
+        let normalizedActive = Set(activeCachePaths.map { Self.normalizePathWithoutTrailingSlash($0) })
+
+        var removedPaths: [String] = []
+        var skippedActive: [String] = []
+        var reclaimed: Int64 = 0
+        var errors: [String] = []
+
+        for category in PersistentCacheCategory.allCases where targetCategories.contains(category) {
+            let categoryURL = paths.sharedCacheURL(for: category)
+            guard fm.fileExists(atPath: categoryURL.path), !Self.isSymbolicLink(atPath: categoryURL.path) else {
+                continue
+            }
+            let cleanPath = Self.normalizePathWithoutTrailingSlash(categoryURL.standardizedFileURL.path)
+            let isInUse = normalizedActive.contains { active in
+                active == cleanPath || active.hasPrefix(cleanPath + "/")
+            }
+            if isInUse {
+                skippedActive.append(cleanPath)
+                continue
+            }
+            let size = directorySize(at: categoryURL)
+            do {
+                try fm.removeItem(at: categoryURL)
+                removedPaths.append(cleanPath)
+                reclaimed += size
+            } catch {
+                errors.append("清理缓存类别 \(category.displayName) 失败：\(error.localizedDescription)")
+            }
+        }
+
+        return PersistentCacheCleanupResult(
+            removedPaths: removedPaths,
+            skippedActivePaths: skippedActive,
+            reclaimedBytes: reclaimed,
+            errors: errors
+        )
+    }
+
+    /// 启动前磁盘空间预检：优先检测目标外置卷是否离线；当剩余空间低于阈值（默认 5 GB）时先尝试自动回收非活跃沙箱与旧版本二进制。
     public func preflightDiskSpace(
         minFreeBytes: Int64 = StorageManager.defaultMinFreeDiskSpaceBytes,
         activeRunIDs: Set<String> = [],
         currentBinaryDirectoryName: String? = nil,
         retainedBinaryVersions: Int = AppSettings.defaultRetainedBinaryVersions
     ) -> DiskSpacePreflightResult {
+        if isTargetVolumeOffline() {
+            return DiskSpacePreflightResult(
+                isSufficient: false,
+                availableBytes: nil,
+                requiredBytes: minFreeBytes,
+                isVolumeOffline: true
+            )
+        }
         guard minFreeBytes > 0 else {
             return DiskSpacePreflightResult(
                 isSufficient: true,
@@ -642,16 +960,50 @@ public final class StorageManager: Sendable {
         }.value
     }
 
-    public func computeStorageBreakdownAsync(activeRunIDs: Set<String> = []) async -> StorageBreakdown {
+    public func computeStorageBreakdownAsync(
+        activeRunIDs: Set<String> = [],
+        activeCachePaths: Set<String> = []
+    ) async -> StorageBreakdown {
         let storage = self
         let worker = Task.detached(priority: .utility) {
-            storage.computeStorageBreakdown(activeRunIDs: activeRunIDs, shouldCancel: { Task.isCancelled })
+            storage.computeStorageBreakdown(
+                activeRunIDs: activeRunIDs,
+                activeCachePaths: activeCachePaths,
+                shouldCancel: { Task.isCancelled }
+            )
         }
         return await withTaskCancellationHandler {
             await worker.value
         } onCancel: {
             worker.cancel()
         }
+    }
+
+    @discardableResult
+    public func reclaimPersistentCacheAsync(
+        maxBudgetBytes: Int64,
+        retentionDays: Int,
+        activeCachePaths: Set<String> = []
+    ) async -> PersistentCacheCleanupResult {
+        let storage = self
+        return await Task.detached(priority: .utility) {
+            storage.reclaimPersistentCache(
+                maxBudgetBytes: maxBudgetBytes,
+                retentionDays: retentionDays,
+                activeCachePaths: activeCachePaths
+            )
+        }.value
+    }
+
+    @discardableResult
+    public func clearPersistentCacheAsync(
+        categories: Set<PersistentCacheCategory>? = nil,
+        activeCachePaths: Set<String> = []
+    ) async -> PersistentCacheCleanupResult {
+        let storage = self
+        return await Task.detached(priority: .utility) {
+            storage.clearPersistentCache(categories: categories, activeCachePaths: activeCachePaths)
+        }.value
     }
 
     @discardableResult
@@ -885,9 +1237,9 @@ public final class StorageManager: Sendable {
         }
 
         func string(fromByteCount bytes: Int64) -> String {
-            lock.lock()
-            defer { lock.unlock() }
-            return formatter.string(fromByteCount: bytes)
+            lock.withLock {
+                formatter.string(fromByteCount: bytes)
+            }
         }
     }
 

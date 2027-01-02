@@ -2,6 +2,9 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+#if canImport(CFNetwork)
+import CFNetwork
+#endif
 
 public struct HTTPResponse: Equatable, Sendable {
     public let statusCode: Int
@@ -59,9 +62,83 @@ public extension HTTPClient {
 
 public final class URLSessionHTTPClient: HTTPClient, Sendable {
     private let session: URLSession
+    private let ownsSession: Bool
 
     public init(session: URLSession = .shared) {
         self.session = session
+        self.ownsSession = false
+    }
+
+    /// 按代理配置构造专用 `URLSessionHTTPClient`（在 macOS 下应用 `connectionProxyDictionary`，Linux 下安全回退 `.default`）。
+    public init(
+        proxyConfiguration: ProxyConfiguration,
+        proxyPassword: String? = nil
+    ) {
+        let config = Self.makeSessionConfiguration(
+            for: proxyConfiguration,
+            proxyPassword: proxyPassword
+        )
+        self.session = URLSession(configuration: config)
+        self.ownsSession = true
+    }
+
+    deinit {
+        if ownsSession {
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    /// 根据代理配置生成对应的 `URLSessionConfiguration`。
+    public static func makeSessionConfiguration(
+        for proxyConfiguration: ProxyConfiguration,
+        proxyPassword: String? = nil
+    ) -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.default
+        #if !canImport(FoundationNetworking)
+        switch proxyConfiguration.mode {
+        case .system:
+            config.connectionProxyDictionary = nil
+        case .direct:
+            config.connectionProxyDictionary = [
+                kCFNetworkProxiesHTTPEnable as String: 0,
+                kCFNetworkProxiesHTTPSEnable as String: 0,
+                kCFNetworkProxiesSOCKSEnable as String: 0,
+                kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
+                kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0
+            ]
+        case .manual:
+            var proxyDict: [AnyHashable: Any] = [
+                kCFNetworkProxiesHTTPEnable as String: 0,
+                kCFNetworkProxiesHTTPSEnable as String: 0,
+                kCFNetworkProxiesSOCKSEnable as String: 0,
+                kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
+                kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0
+            ]
+            if let parsedHTTP = ProxyConfiguration.parseHostAndPort(from: proxyConfiguration.httpProxy, defaultPort: 8080) {
+                proxyDict[kCFNetworkProxiesHTTPEnable as String] = 1
+                proxyDict[kCFNetworkProxiesHTTPProxy as String] = parsedHTTP.host
+                proxyDict[kCFNetworkProxiesHTTPPort as String] = parsedHTTP.port
+            }
+            if let parsedHTTPS = ProxyConfiguration.parseHostAndPort(from: proxyConfiguration.httpsProxy, defaultPort: 8080) {
+                proxyDict[kCFNetworkProxiesHTTPSEnable as String] = 1
+                proxyDict[kCFNetworkProxiesHTTPSProxy as String] = parsedHTTPS.host
+                proxyDict[kCFNetworkProxiesHTTPSPort as String] = parsedHTTPS.port
+            }
+            let exceptions = proxyConfiguration.noProxyExceptionsList
+            if !exceptions.isEmpty {
+                proxyDict[kCFNetworkProxiesExceptionsList as String] = exceptions
+            }
+            let cleanUser = proxyConfiguration.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanUser.isEmpty {
+                proxyDict[kCFProxyUsernameKey as String] = cleanUser
+                if let proxyPassword, !proxyPassword.isEmpty {
+                    proxyDict[kCFProxyPasswordKey as String] = proxyPassword
+                }
+            }
+            config.connectionProxyDictionary = proxyDict
+        }
+        #endif
+        return config
     }
 
     public func send(_ request: URLRequest) async throws -> HTTPResponse {

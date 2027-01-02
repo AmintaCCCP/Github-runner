@@ -32,9 +32,32 @@ public final class SystemNetworkPathMonitor: NetworkPathMonitoring, @unchecked S
     }
 
     public var isSatisfied: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _isSatisfied
+        lock.withLock {
+            _isSatisfied
+        }
+    }
+
+    private enum WaiterRegistration {
+        case cancelled
+        case satisfied
+        case registered
+    }
+
+    /// 同步登记网络等待续体，确保续体恢复严格在锁外执行。
+    private func registerWaiterSync(
+        id: UUID,
+        continuation: CheckedContinuation<Void, Error>
+    ) -> WaiterRegistration {
+        lock.withLock {
+            if Task.isCancelled {
+                return .cancelled
+            }
+            if _isSatisfied {
+                return .satisfied
+            }
+            waiters.append((id: id, continuation: continuation))
+            return .registered
+        }
     }
 
     public func waitUntilSatisfied() async throws {
@@ -44,19 +67,14 @@ public final class SystemNetworkPathMonitor: NetworkPathMonitoring, @unchecked S
         let waiterID = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                lock.lock()
-                if Task.isCancelled {
-                    lock.unlock()
+                switch registerWaiterSync(id: waiterID, continuation: continuation) {
+                case .cancelled:
                     continuation.resume(throwing: CancellationError())
-                    return
-                }
-                if _isSatisfied {
-                    lock.unlock()
+                case .satisfied:
                     continuation.resume()
-                    return
+                case .registered:
+                    break
                 }
-                waiters.append((id: waiterID, continuation: continuation))
-                lock.unlock()
             }
         } onCancel: {
             self.cancelWaiter(id: waiterID)
@@ -64,14 +82,13 @@ public final class SystemNetworkPathMonitor: NetworkPathMonitoring, @unchecked S
     }
 
     private func handlePathUpdate(satisfied: Bool) {
-        var toResume: [CheckedContinuation<Void, Error>] = []
-        lock.lock()
-        _isSatisfied = satisfied
-        if satisfied && !waiters.isEmpty {
-            toResume = waiters.map(\.continuation)
+        let toResume: [CheckedContinuation<Void, Error>] = lock.withLock {
+            _isSatisfied = satisfied
+            guard satisfied && !waiters.isEmpty else { return [] }
+            let pending = waiters.map(\.continuation)
             waiters.removeAll()
+            return pending
         }
-        lock.unlock()
 
         for continuation in toResume {
             continuation.resume()
@@ -79,12 +96,12 @@ public final class SystemNetworkPathMonitor: NetworkPathMonitoring, @unchecked S
     }
 
     private func cancelWaiter(id: UUID) {
-        var target: CheckedContinuation<Void, Error>?
-        lock.lock()
-        if let index = waiters.firstIndex(where: { $0.id == id }) {
-            target = waiters.remove(at: index).continuation
+        let target: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+                return nil
+            }
+            return waiters.remove(at: index).continuation
         }
-        lock.unlock()
         target?.resume(throwing: CancellationError())
     }
 }

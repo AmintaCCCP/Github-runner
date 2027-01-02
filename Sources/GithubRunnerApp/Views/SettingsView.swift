@@ -10,9 +10,21 @@ struct SettingsView: View {
     @State private var showSignOutConfirmation = false
     @State private var showSandboxTechnicalDetails = false
     @State private var showAutomationTechnicalDetails = false
+    @State private var proxyPasswordDraft = ""
+    @State private var newEnvKey = ""
+    @State private var newEnvValue = ""
+    @State private var newEnvIsSecret = false
+    @State private var editingEnvID: UUID?
+    @State private var envFormError: String?
 
     private var labelValidationError: String? {
         RunnerLabelPolicy.validate(runnerLabelDraft)
+    }
+
+    private var liveEnvKeyValidationError: String? {
+        let trimmed = newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return SandboxEnvironmentBuilder.validateCustomEnvironmentKey(trimmed)
     }
 
     private var isLabelDirty: Bool {
@@ -23,13 +35,15 @@ struct SettingsView: View {
         Form {
             runnerIdentitySection
             sandboxAndHygieneSection
+            persistentCacheSection
+            proxyAndEnvironmentSection
             powerAndSleepSection
             startupAndNotificationsSection
             automationPermissionsSection
             githubAccountSection
         }
         .formStyle(.grouped)
-        .frame(minWidth: 560, maxWidth: 560, minHeight: 560)
+        .frame(minWidth: 580, maxWidth: 580, minHeight: 600)
         .onAppear {
             runnerLabelDraft = appState.settings.runnerLabel
             refreshAllSystemPermissions()
@@ -43,7 +57,7 @@ struct SettingsView: View {
                 commitRunnerLabelChange()
             }
         } message: {
-            Text("当前已有 \(appState.managedRepositories.count) 个已接管仓库的工作流指向旧标签“\(appState.settings.runnerLabel)”。修改为“\(runnerLabelDraft)”后，这些工作流将无法匹配新的本地运行器，需要手动更新或重新接管。")
+            Text("当前已有 \(appState.managedRepositories.count) 个已接管仓库的工作流指向旧标签“\(appState.settings.runnerLabel)”。保存为“\(runnerLabelDraft)”后，可点击下方“批量同步标签 PR”按钮一键为已接管仓库更新工作流标签。")
         }
         .alert("确认退出登录？", isPresented: $showSignOutConfirmation) {
             Button("取消", role: .cancel) {}
@@ -85,6 +99,43 @@ struct SettingsView: View {
                 Label(error, systemImage: "exclamationmark.circle.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
+            }
+
+            if !appState.managedRepositories.isEmpty {
+                HStack(spacing: 8) {
+                    Text("已接管 \(appState.managedRepositories.count) 个仓库，修改标签后可一键发起同步 PR。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        Task { await appState.syncRunnerLabelAcrossManagedRepositories() }
+                    } label: {
+                        if appState.isSyncingLabelsAcrossRepos {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("同步中…")
+                            }
+                        } else {
+                            Label("批量同步标签 PR", systemImage: "tag.fill")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isSyncingLabelsAcrossRepos || isLabelDirty)
+                }
+            }
+
+            if let syncMessage = appState.batchLabelSyncStatusMessage {
+                InlineBanner(
+                    message: syncMessage,
+                    systemImage: "checkmark.circle.fill",
+                    tint: .blue,
+                    onDismiss: {
+                        appState.batchLabelSyncStatusMessage = nil
+                    },
+                    compact: true
+                )
             }
         } header: {
             Text("运行器标识")
@@ -149,8 +200,340 @@ struct SettingsView: View {
             ) {
                 Text("非活跃沙箱最长保留天数：\(appState.settings.sandboxRetentionDays) 天")
             }
+
+            Divider()
+
+            LabeledContent("统一存储根目录") {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(appState.storageBasePath)
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    if appState.isExternalVolumeOffline {
+                        Text("外置磁盘卷未挂载")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    } else if let available = appState.storageBreakdown.volumeAvailableBytes {
+                        Text("所在卷剩余 \(StorageManager.formatBytes(available))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button("更改存储位置…") {
+                    pickCustomStorageRoot()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!appState.coordinatorSnapshot.activeSessions.isEmpty)
+
+                if appState.isUsingCustomStorageRoot {
+                    Button("恢复默认本地路径") {
+                        Task { await appState.resetStorageRootToDefault() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!appState.coordinatorSnapshot.activeSessions.isEmpty)
+                }
+
+                Button("重新检测卷状态") {
+                    appState.recheckStorageVolumeStatus()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer()
+            }
+
+            if appState.isExternalVolumeOffline {
+                InlineBanner(
+                    message: "当前配置的外置磁盘卷未挂载，已自动阻断新作业启动，避免误写入系统盘根目录。",
+                    systemImage: "externaldrive.badge.xmark",
+                    tint: .red,
+                    compact: true
+                )
+            }
+
+            if let switchError = appState.storageSwitchError {
+                InlineBanner(
+                    message: switchError,
+                    systemImage: "exclamationmark.triangle.fill",
+                    tint: .orange,
+                    onDismiss: {
+                        appState.storageSwitchError = nil
+                    },
+                    compact: true
+                )
+            }
+
+            Divider()
+
+            SeatbeltAllowlistEditorView(compact: true)
         } header: {
             Text("沙箱保护与磁盘维护")
+        }
+    }
+
+    // MARK: - 持久化构建与工具缓存
+
+    private var persistentCacheSection: some View {
+        Section {
+            Toggle("启用托管型持久化构建与工具缓存", isOn: $appState.settings.persistentCache.isEnabled)
+                .help("在单次作业沙箱之外独立维护跨作业复用的构建与工具缓存，不受单次沙箱清理影响。")
+
+            Stepper(
+                value: $appState.settings.persistentCache.maxCacheBudgetGB,
+                in: 1...200,
+                step: 1
+            ) {
+                Text("持久化缓存独立配额上限：\(Int(appState.settings.persistentCache.maxCacheBudgetGB)) GB")
+            }
+            .disabled(!appState.settings.persistentCache.isEnabled)
+
+            Stepper(
+                value: $appState.settings.persistentCache.retentionDays,
+                in: 1...90
+            ) {
+                Text("缓存最长保留天数：\(appState.settings.persistentCache.retentionDays) 天")
+            }
+            .disabled(!appState.settings.persistentCache.isEnabled)
+
+            ForEach(PersistentCacheCategory.allCases) { category in
+                Toggle(isOn: Binding(
+                    get: { appState.settings.persistentCache.enabledCategories.contains(category) },
+                    set: { enabled in
+                        appState.settings.persistentCache.setCategory(category, enabled: enabled)
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(category.displayName)
+                        Text(category.summaryDescription)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(!appState.settings.persistentCache.isEnabled)
+            }
+
+            HStack(spacing: 8) {
+                Text("当前已占用：\(StorageManager.formatBytes(appState.storageBreakdown.persistentCacheBytes))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("按配额回收") {
+                    appState.reclaimPersistentCacheNow()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isCleaningPersistentCache || appState.storageBreakdown.persistentCacheBytes == 0)
+
+                Button("清空全部缓存", role: .destructive) {
+                    appState.clearPersistentCache()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isCleaningPersistentCache || appState.storageBreakdown.persistentCacheBytes == 0)
+            }
+        } header: {
+            Text("持久化构建与工具缓存")
+        } footer: {
+            Text("Clang 模块缓存与 Xcode DerivedData 按仓库与并发槽位隔离存放，避免并发构建竞争。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - 网络代理与自定义环境变量
+
+    private var proxyAndEnvironmentSection: some View {
+        Section {
+            Picker("网络代理模式", selection: $appState.settings.proxyConfiguration.mode) {
+                ForEach(ProxyMode.allCases) { mode in
+                    Text(mode.displayTitle).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if appState.settings.proxyConfiguration.mode == .manual {
+                TextField(
+                    "HTTP 代理地址",
+                    text: $appState.settings.proxyConfiguration.httpProxy,
+                    prompt: Text("例如 http://127.0.0.1:7890")
+                )
+                TextField(
+                    "HTTPS 代理地址",
+                    text: $appState.settings.proxyConfiguration.httpsProxy,
+                    prompt: Text("例如 http://127.0.0.1:7890")
+                )
+                TextField(
+                    "免代理列表（NO_PROXY）",
+                    text: $appState.settings.proxyConfiguration.noProxy,
+                    prompt: Text("例如 localhost,127.0.0.1,.local")
+                )
+                TextField(
+                    "代理认证用户名（可选）",
+                    text: $appState.settings.proxyConfiguration.username
+                )
+
+                HStack(spacing: 8) {
+                    SecureField(
+                        appState.hasSavedProxyPassword ? "代理密码（钥匙串已保存，输入新值可覆盖）" : "代理认证密码（仅保存在系统钥匙串）",
+                        text: $proxyPasswordDraft
+                    )
+                    Button("保存密码") {
+                        appState.saveProxyPassword(proxyPasswordDraft)
+                        proxyPasswordDraft = ""
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(proxyPasswordDraft.isEmpty)
+
+                    if appState.hasSavedProxyPassword {
+                        Button("清除", role: .destructive) {
+                            appState.clearProxyPassword()
+                            proxyPasswordDraft = ""
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            if let secretError = appState.secretStoreError {
+                InlineBanner(
+                    message: secretError,
+                    systemImage: "key.slash.fill",
+                    tint: .red,
+                    onDismiss: {
+                        appState.secretStoreError = nil
+                    },
+                    compact: true
+                )
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("自定义作业环境变量")
+                    .font(.subheadline.weight(.medium))
+
+                if appState.settings.customEnvironmentVariables.isEmpty {
+                    Text("尚未添加自定义环境变量。添加后将注入本地作业运行环境，敏感变量仅存入系统钥匙串并在日志中自动脱敏。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ForEach(appState.settings.customEnvironmentVariables) { entry in
+                        HStack(spacing: 8) {
+                            Toggle("", isOn: Binding(
+                                get: { entry.isEnabled },
+                                set: { appState.toggleCustomEnvironmentVariable(id: entry.id, isEnabled: $0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.checkbox)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 6) {
+                                    Text(entry.key)
+                                        .font(.caption.monospaced().weight(.medium))
+                                    if entry.isSecret {
+                                        StatusPill(title: "钥匙串凭据", tint: .orange)
+                                    }
+                                }
+                                Text(entry.isSecret ? "••••••••（已安全保存于钥匙串）" : entry.value)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            Button("编辑") {
+                                editingEnvID = entry.id
+                                newEnvKey = entry.key
+                                newEnvValue = entry.isSecret ? "" : entry.value
+                                newEnvIsSecret = entry.isSecret
+                                envFormError = nil
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
+                            Button(role: .destructive) {
+                                if editingEnvID == entry.id {
+                                    resetCustomEnvForm()
+                                }
+                                appState.deleteCustomEnvironmentVariable(id: entry.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("删除环境变量 \(entry.key)")
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("变量名（例如 CI_MIRROR_URL）", text: $newEnvKey)
+                        .font(.callout.monospaced())
+
+                    if newEnvIsSecret {
+                        SecureField(
+                            editingEnvID != nil ? "输入新凭据值（留空则保留钥匙串原值）" : "敏感凭据值（仅存入钥匙串）",
+                            text: $newEnvValue
+                        )
+                    } else {
+                        TextField("变量值", text: $newEnvValue)
+                    }
+
+                    Toggle("作为敏感凭据保存至系统钥匙串（实时日志脱敏）", isOn: $newEnvIsSecret)
+                        .font(.caption)
+
+                    if let validationError = liveEnvKeyValidationError ?? envFormError {
+                        Label(validationError, systemImage: "exclamationmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button(editingEnvID == nil ? "添加环境变量" : "保存修改") {
+                            submitCustomEnvForm()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(
+                            newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                            liveEnvKeyValidationError != nil ||
+                            (newEnvIsSecret && editingEnvID == nil && newEnvValue.isEmpty)
+                        )
+
+                        if editingEnvID != nil {
+                            Button("取消编辑") {
+                                resetCustomEnvForm()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(AppSurface.windowBackground.opacity(0.65))
+                )
+            }
+        } header: {
+            Text("网络代理与自定义环境变量")
+        } footer: {
+            Text("代理配置将同时作用于主应用 GitHub API/二进制下载请求与本地作业子进程；HOME、TMPDIR、DYLD_* 等沙箱安全关键变量禁止被自定义覆盖。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -467,6 +850,44 @@ struct SettingsView: View {
         case .unknown, .unavailable:
             return .secondary
         }
+    }
+
+    private func pickCustomStorageRoot() {
+        let panel = NSOpenPanel()
+        panel.title = "选择统一本地存储根目录"
+        panel.prompt = "设为存储根目录"
+        panel.message = "路径不可包含空格或换行符，且不可选择系统目录或敏感凭据目录。"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            _ = await appState.switchStorageRoot(to: url.path)
+        }
+    }
+
+    private func submitCustomEnvForm() {
+        let error = appState.upsertCustomEnvironmentVariable(
+            id: editingEnvID,
+            key: newEnvKey,
+            value: newEnvValue,
+            isSecret: newEnvIsSecret
+        )
+        if let error {
+            envFormError = error
+        } else {
+            resetCustomEnvForm()
+        }
+    }
+
+    private func resetCustomEnvForm() {
+        editingEnvID = nil
+        newEnvKey = ""
+        newEnvValue = ""
+        newEnvIsSecret = false
+        envFormError = nil
     }
 
     private func refreshAllSystemPermissions() {

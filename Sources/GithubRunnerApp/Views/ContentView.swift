@@ -34,6 +34,8 @@ struct ContentView: View {
                         DashboardView()
                     case .repositories:
                         RepositoriesView()
+                    case .jobHistory:
+                        JobHistoryView()
                     case .storage:
                         StorageSandboxView()
                     case .logs:
@@ -90,6 +92,18 @@ struct ContentView: View {
             let managedCount = appState.managedRepositories.count
             if managedCount > 0 {
                 Text("\(managedCount)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.16), in: Capsule())
+            }
+        case .jobHistory:
+            let historyCount = appState.coordinatorSnapshot.completedJobs.count
+            if historyCount > 0 {
+                Text("\(historyCount)")
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

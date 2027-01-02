@@ -6,6 +6,7 @@ import GithubRunnerCore
 public enum SidebarItem: String, CaseIterable, Identifiable, Sendable {
     case dashboard = "仪表盘"
     case repositories = "仓库"
+    case jobHistory = "作业历史"
     case storage = "存储与沙箱"
     case logs = "活动日志"
 
@@ -15,6 +16,7 @@ public enum SidebarItem: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .dashboard: return "gauge.with.dots.needle.33percent"
         case .repositories: return "folder.badge.gearshape"
+        case .jobHistory: return "clock.arrow.circlepath"
         case .storage: return "internaldrive"
         case .logs: return "terminal"
         }
@@ -29,23 +31,65 @@ public enum RepoFilter: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
-public struct TakeoverPreviewContext: Identifiable {
-    public let id = UUID()
-    public let repository: Repository
+public struct WorkflowDiffPreviewItem: Identifiable, Sendable {
+    public let id: String
     public let workflow: DiscoveredWorkflow
     public let patchResult: WorkflowPatchResult
     /// 预先按行切分的 Diff 文本，避免 SwiftUI 每次重绘重新切分字符串。
     public let diffLines: [String]
+
+    public init(workflow: DiscoveredWorkflow, patchResult: WorkflowPatchResult) {
+        self.id = workflow.id
+        self.workflow = workflow
+        self.patchResult = patchResult
+        self.diffLines = patchResult.diff.components(separatedBy: .newlines)
+    }
+}
+
+public struct TakeoverPreviewContext: Identifiable {
+    public let id = UUID()
+    public let kind: WorkflowPullRequestKind
+    public let repository: Repository
+    public let items: [WorkflowDiffPreviewItem]
+    public let targetRunnerLabel: String?
+
+    public var workflow: DiscoveredWorkflow {
+        items[0].workflow
+    }
+
+    public var patchResult: WorkflowPatchResult {
+        items[0].patchResult
+    }
+
+    public var diffLines: [String] {
+        items[0].diffLines
+    }
+
+    public var hasAnyChanges: Bool {
+        items.contains { $0.patchResult.changed }
+    }
+
+    public init(
+        kind: WorkflowPullRequestKind = .takeover,
+        repository: Repository,
+        items: [WorkflowDiffPreviewItem],
+        targetRunnerLabel: String? = nil
+    ) {
+        self.kind = kind
+        self.repository = repository
+        self.items = items
+        self.targetRunnerLabel = targetRunnerLabel
+    }
 
     public init(
         repository: Repository,
         workflow: DiscoveredWorkflow,
         patchResult: WorkflowPatchResult
     ) {
+        self.kind = .takeover
         self.repository = repository
-        self.workflow = workflow
-        self.patchResult = patchResult
-        self.diffLines = patchResult.diff.components(separatedBy: .newlines)
+        self.items = [WorkflowDiffPreviewItem(workflow: workflow, patchResult: patchResult)]
+        self.targetRunnerLabel = nil
     }
 }
 
@@ -122,6 +166,7 @@ private struct SampleSeatbeltCacheKey: Equatable, Sendable {
     let useSandboxExec: Bool
     let extraReadPaths: [String]
     let extraWritePaths: [String]
+    let persistentCache: PersistentCacheSettings
     let basePath: String
     let sandboxesPath: String
     let binariesPath: String
@@ -131,18 +176,33 @@ private struct SampleSeatbeltCacheKey: Equatable, Sendable {
 public final class AppState: ObservableObject {
     public let logStore = LogStore()
 
-    // 导航与筛选单一数据源
+    // 导航、快捷键与日志回放单一数据源
     @Published public var selectedSection: SidebarItem? = .dashboard
     @Published public var selectedRepoFilter: RepoFilter = .all
+    @Published public var selectedLogRunID: String?
+    @Published public var searchFocusRequestCount: Int = 0
+    @Published public var clearLogsRequestCount: Int = 0
 
     // 认证与启动恢复
     @Published public var currentUser: GitHubUser?
+    @Published public private(set) var tokenValidationResult: TokenValidationResult?
     @Published public private(set) var isRestoringSession = true
     @Published public private(set) var hasSavedToken = false
     @Published public var isAuthenticating = false
     @Published public var authError: String?
     @Published public var authErrorDetails: [String] = []
     @Published public var authErrorAction: ErrorRecoveryAction?
+    @Published public private(set) var deviceFlowCode: GitHubDeviceCodeResponse?
+    @Published public private(set) var deviceFlowExpiresAt: Date?
+    @Published public private(set) var isPollingDeviceFlow = false
+
+    // 宿主机环境预检
+    @Published public private(set) var preflightChecks: [PreflightCheckItem] = []
+    @Published public private(set) var isRunningPreflight = false
+
+    // 跨仓库标签批量同步状态
+    @Published public var batchLabelSyncStatusMessage: String?
+    @Published public private(set) var isSyncingLabelsAcrossRepos = false
 
     // 仓库与工作流发现
     @Published public var repoStates: [RepositoryWorkflowState] = []
@@ -154,9 +214,6 @@ public final class AppState: ObservableObject {
     @Published public private(set) var hasMoreRepositories = false
     @Published public var repoError: String?
     @Published public var repoErrorDetails: [String] = []
-
-    // 日志跨页筛选联动
-    @Published public var pendingLogFilter: String?
 
     // 工作流接管 PR
     @Published public var takeoverPreview: TakeoverPreviewContext?
@@ -175,8 +232,16 @@ public final class AppState: ObservableObject {
     @Published public var storageBreakdown = StorageBreakdown()
     @Published public var lastCleanupResult: CleanupResult?
     @Published public private(set) var isCleaningStorage = false
+    @Published public var lastPersistentCacheCleanupResult: PersistentCacheCleanupResult?
+    @Published public private(set) var isCleaningPersistentCache = false
+    @Published public private(set) var storageRootValidation: StorageRootValidationResult?
+    @Published public var storageSwitchError: String?
     @Published public private(set) var sampleSeatbeltProfile: String = ""
     @Published public private(set) var isLoadingSampleSeatbeltProfile = false
+
+    // 代理与敏感环境变量钥匙串状态
+    @Published public private(set) var hasSavedProxyPassword = false
+    @Published public var secretStoreError: String?
 
     // 访达自动化权限
     @Published public private(set) var finderAutomationStatus: FinderAutomationStatus = .unknown
@@ -197,11 +262,15 @@ public final class AppState: ObservableObject {
             saveSettings()
             if oldValue.useSandboxExec != settings.useSandboxExec
                 || oldValue.extraReadPaths != settings.extraReadPaths
-                || oldValue.extraWritePaths != settings.extraWritePaths {
+                || oldValue.extraWritePaths != settings.extraWritePaths
+                || oldValue.persistentCache != settings.persistentCache {
                 cachedSeatbeltProfileKey = nil
                 if !sampleSeatbeltProfile.isEmpty || isLoadingSampleSeatbeltProfile {
                     refreshSampleSeatbeltProfileIfNeeded()
                 }
+            }
+            if oldValue.proxyConfiguration != settings.proxyConfiguration {
+                rebuildNetworkClientsForCurrentProxy()
             }
             if let coordinator {
                 let updated = settings
@@ -219,13 +288,17 @@ public final class AppState: ObservableObject {
     }
 
     private let tokenStore: any TokenStore
+    private let secretStore: any EnvironmentSecretStore
     private let ghCLIProvider: GHCLIAuthProvider
-    private let storageManager: StorageManager
+    private var storageManager: StorageManager
+    private let storageRootValidator = StorageRootValidator()
+    private let allowlistPolicy = SeatbeltAllowlistPolicy()
     private let seatbeltBuilder = SeatbeltProfileBuilder()
     private let settingsKey = AppSettings.userDefaultsKey
     private let powerAssertionManager = PowerAssertionManager()
     private let notificationManager = NotificationManager.shared
 
+    private var currentAuthToken: String?
     private var apiClient: (any GitHubAPIClient)?
     private var takeoverService: WorkflowTakeoverService?
     private var coordinator: RunnerCoordinator?
@@ -236,6 +309,8 @@ public final class AppState: ObservableObject {
     private var powerGuardTask: Task<Void, Never>?
     private var repoRefreshTask: Task<Void, Never>?
     private var seatbeltProfileTask: Task<Void, Never>?
+    private var deviceFlowTask: Task<Void, Never>?
+    private var preflightTask: Task<Void, Never>?
     private var cachedSeatbeltProfileKey: SampleSeatbeltCacheKey?
 
     private var hasAttemptedLaunchRestore = false
@@ -247,16 +322,28 @@ public final class AppState: ObservableObject {
 
     public init(
         tokenStore: any TokenStore = KeychainTokenStore(),
+        secretStore: any EnvironmentSecretStore = KeychainEnvironmentSecretStore(),
         ghCLIProvider: GHCLIAuthProvider = GHCLIAuthProvider(),
-        storageManager: StorageManager = StorageManager()
+        storageManager: StorageManager? = nil
     ) {
+        let loadedSettings = AppSettings.load(from: .standard, key: AppSettings.userDefaultsKey)
         self.tokenStore = tokenStore
+        self.secretStore = secretStore
         self.ghCLIProvider = ghCLIProvider
-        self.storageManager = storageManager
-        self.settings = AppSettings.load(from: .standard, key: settingsKey)
+        self.storageManager = storageManager ?? StorageManager(
+            paths: AppStoragePaths.resolved(customRootPath: loadedSettings.customStorageRootPath)
+        )
+        self.settings = loadedSettings
         self.integrationPreferences = AppIntegrationPreferences.load()
         self.powerStatus = powerAssertionManager.currentPowerStatus
         self.launchAtLoginStatus = LaunchAtLoginManager.currentStatus()
+        self.hasSavedProxyPassword = ((try? secretStore.loadProxyPassword()) ?? nil)?.isEmpty == false
+
+        if let customPath = loadedSettings.customStorageRootPath {
+            self.storageRootValidation = storageRootValidator.validate(customPath)
+        } else {
+            self.storageRootValidation = nil
+        }
 
         logStore.onRequestClear = { [weak self] in
             await self?.clearLogs()
@@ -271,6 +358,14 @@ public final class AppState: ObservableObject {
 
     public var isAuthenticated: Bool {
         currentUser != nil
+    }
+
+    public var oauthClientID: String? {
+        GitHubDeviceFlowAuthService.resolveClientID()
+    }
+
+    public var isOAuthDeviceFlowAvailable: Bool {
+        oauthClientID != nil
     }
 
     public var filteredRepoStates: [RepositoryWorkflowState] {
@@ -298,11 +393,30 @@ public final class AppState: ObservableObject {
         storageManager.paths.baseURL.path
     }
 
+    public var isUsingCustomStorageRoot: Bool {
+        settings.customStorageRootPath != nil
+    }
+
+    public var isExternalVolumeOffline: Bool {
+        if storageBreakdown.isTargetVolumeOffline {
+            return true
+        }
+        if let validation = storageRootValidation, validation.isExternalVolume && !validation.isVolumeMounted {
+            return true
+        }
+        return storageManager.isTargetVolumeOffline()
+    }
+
+    public var configuredAllowlistCount: Int {
+        settings.extraReadPaths.count + settings.extraWritePaths.count
+    }
+
     private func currentSampleSeatbeltCacheKey() -> SampleSeatbeltCacheKey {
         SampleSeatbeltCacheKey(
             useSandboxExec: settings.useSandboxExec,
             extraReadPaths: settings.extraReadPaths,
             extraWritePaths: settings.extraWritePaths,
+            persistentCache: settings.persistentCache,
             basePath: storageManager.paths.baseURL.path,
             sandboxesPath: storageManager.paths.sandboxesURL.path,
             binariesPath: storageManager.paths.binariesURL.path
@@ -323,12 +437,20 @@ public final class AppState: ObservableObject {
         let sandboxesURL = storageManager.paths.sandboxesURL
         let binariesURL = storageManager.paths.binariesURL
         let baseURL = storageManager.paths.baseURL
+        let sharedCacheURL = storageManager.paths.sharedCacheURL
         let extraReadPaths = settings.extraReadPaths
         let extraWritePaths = settings.extraWritePaths
+        let cacheSettings = settings.persistentCache
 
         seatbeltProfileTask = Task.detached(priority: .userInitiated) { [weak self] in
             let sampleSandbox = sandboxesURL.appendingPathComponent("run-example", isDirectory: true)
             let sampleBinary = binariesURL.appendingPathComponent("actions-runner", isDirectory: true)
+            let sampleCacheContext = PersistentCacheContext(
+                sharedCacheRootURL: sharedCacheURL,
+                settings: cacheSettings,
+                repositoryIdentifier: "owner/repo",
+                concurrencySlotIndex: 0
+            )
             let profile = builder.buildProfile(
                 for: SeatbeltProfileConfiguration(
                     sandboxRoot: sampleSandbox,
@@ -336,7 +458,8 @@ public final class AppState: ObservableObject {
                     allowNetwork: true,
                     extraReadPaths: extraReadPaths,
                     extraWritePaths: extraWritePaths,
-                    appStorageRoot: baseURL
+                    appStorageRoot: baseURL,
+                    allowedPersistentCachePaths: sampleCacheContext.enabledDirectoryURLs().map(\.path)
                 )
             )
             guard !Task.isCancelled else { return }
@@ -363,12 +486,99 @@ public final class AppState: ObservableObject {
         selectedSection = .storage
     }
 
+    public func navigateToJobHistory() {
+        selectedSection = .jobHistory
+    }
+
     public func navigateToLogs(filter: String? = nil) {
+        selectedLogRunID = nil
         if let filter, !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            pendingLogFilter = filter
             logStore.pendingFilter = filter
         }
         selectedSection = .logs
+    }
+
+    public func navigateToSessionLogs(runID: String) {
+        selectedLogRunID = runID
+        selectedSection = .logs
+    }
+
+    public func requestSearchFocus() {
+        searchFocusRequestCount &+= 1
+    }
+
+    public func requestClearLogs() {
+        clearLogsRequestCount &+= 1
+    }
+
+    public func refreshCurrentSection() async {
+        switch selectedSection ?? .dashboard {
+        case .dashboard:
+            refreshStorage()
+            await refreshRepositories()
+            await runEnvironmentPreflight()
+        case .repositories:
+            await refreshRepositories()
+        case .jobHistory:
+            await refreshRepositories()
+        case .storage:
+            refreshStorage()
+        case .logs:
+            break
+        }
+    }
+
+    /// 安全打开 GitHub 链接（仅允许 https://github.com 或 *.github.com，拒绝非法协议或凭据注入）。
+    public func openSafeGitHubURL(_ url: URL?) {
+        guard let url, GitHubURLSafety.isSafeGitHubURL(url) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    /// 加载指定运行 ID 的历史落盘日志（后台执行，同时返回磁盘文件是否仍存在以支持轮转降级提示）。
+    public func loadSessionLogs(forRunID runID: String) async -> (text: String, isPersistedFile: Bool) {
+        guard let coordinator else {
+            return ("", false)
+        }
+        let persisted = await coordinator.hasPersistedLogFile(forRunID: runID)
+        let text = (try? await coordinator.exportLogs(forRunID: runID)) ?? ""
+        return (text, persisted)
+    }
+
+    /// 判断单个托管仓库是否已启用本地运行器。
+    public func isRepositoryLocallyEnabled(_ repoID: Int) -> Bool {
+        settings.isRepositoryEnabled(repoID)
+    }
+
+    /// 切换单个托管仓库的本地运行器开关（全局开启时将由协调器增量调和）。
+    public func setRepositoryLocallyEnabled(_ repoID: Int, enabled: Bool) {
+        let allIDs = managedRepositories.map(\.id)
+        settings = settings.updatingRepositoryEnabled(
+            repoID,
+            enabled: enabled,
+            allManagedRepoIDs: allIDs
+        )
+    }
+
+    /// 精确停止单个活跃运行器会话，不影响其他运行器或全局开关。
+    public func stopSession(runID: String, forceKill: Bool = false) async {
+        guard let coordinator else { return }
+        await coordinator.stopSession(runID: runID, forceKill: forceKill)
+    }
+
+    /// 立即进入优雅排空模式：新作业切回云端，等待在途作业完成后自动停机。
+    public func drainGracefully() async {
+        guard let coordinator else { return }
+        isManualStopping = true
+        isPowerGuardManuallyOverridden = false
+        autoPausedReason = nil
+        let affectedRepos = coordinatorSnapshot.managedRepositories.isEmpty
+            ? managedRepositories
+            : coordinatorSnapshot.managedRepositories
+        await coordinator.drainAndStop()
+        powerAssertionManager.releaseAssertionIfNeeded()
+        isPreventingSleep = false
+        await refreshRepositoriesIncrementally(affectedRepos)
+        isManualStopping = false
     }
 
     public func handleRecoveryAction(_ action: ErrorRecoveryAction) {
@@ -387,16 +597,12 @@ public final class AppState: ObservableObject {
                 authErrorDetails = []
                 authErrorAction = nil
             }
-        case .openSettings:
-            openAutomationPrivacySettings()
         case .openStorage:
             navigateToStorage()
         case .openLogs:
             navigateToLogs()
         case .openGitHubTokenPage:
-            if let url = URL(string: "https://github.com/settings/tokens/new?scopes=repo,workflow&description=GithubRunner") {
-                NSWorkspace.shared.open(url)
-            }
+            openSafeGitHubURL(URL(string: "https://github.com/settings/tokens/new?scopes=repo,workflow&description=GithubRunner"))
         }
     }
 
@@ -449,24 +655,30 @@ public final class AppState: ObservableObject {
         authErrorAction = nil
         defer { isAuthenticating = false }
 
-        let client = DefaultGitHubAPIClient(token: trimmed)
+        let httpClient = makeHTTPClientForCurrentProxy()
+        let client = DefaultGitHubAPIClient(token: trimmed, httpClient: httpClient)
         do {
-            let user = try await client.validateToken()
+            let validation = try await client.validateTokenWithScopes()
+            let user = validation.user
             if persist {
                 try tokenStore.saveToken(trimmed)
                 hasSavedToken = true
             }
+            self.tokenValidationResult = validation
+            self.currentAuthToken = trimmed
             self.apiClient = client
             self.takeoverService = WorkflowTakeoverService(apiClient: client)
 
             let binaryManager = RunnerBinaryManager(
                 apiClient: client,
+                httpClient: httpClient,
                 storagePaths: storageManager.paths
             )
             let newCoordinator = RunnerCoordinator(
                 apiClient: client,
                 binaryManager: binaryManager,
                 storageManager: storageManager,
+                secretStore: secretStore,
                 settings: settings,
                 networkMonitor: SystemNetworkPathMonitor(),
                 onDemandPollingEnabled: true
@@ -488,12 +700,116 @@ public final class AppState: ObservableObject {
             await refreshRepositories()
             await newCoordinator.reconcileOnStartup(managedRepositories: managedRepositories)
             startPeriodicReclaimTask()
+            Task { [weak self] in
+                await self?.runEnvironmentPreflight()
+            }
         } catch {
             let mapped = SemanticCopy.mapError(error, fallback: "连接 GitHub 失败，请检查访问令牌后重试。")
             authError = mapped.message
             authErrorDetails = mapped.technicalDetails
             authErrorAction = mapped.recoveryAction
         }
+    }
+
+    /// 启动 GitHub OAuth Device Flow 浏览器一键登录。
+    public func startOAuthDeviceFlow() async {
+        guard let clientID = oauthClientID else {
+            authError = "当前构建未配置 GitHub OAuth Client ID，请使用 gh CLI 或个人访问令牌登录。"
+            authErrorDetails = []
+            authErrorAction = nil
+            return
+        }
+
+        cancelOAuthDeviceFlow()
+        isAuthenticating = true
+        isPollingDeviceFlow = true
+        authError = nil
+        authErrorDetails = []
+        authErrorAction = nil
+
+        let service = GitHubDeviceFlowAuthService(httpClient: makeHTTPClientForCurrentProxy())
+        deviceFlowTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isPollingDeviceFlow = false
+                self.isAuthenticating = false
+            }
+            do {
+                let code = try await service.requestDeviceCode(clientID: clientID)
+                guard !Task.isCancelled else { return }
+                self.deviceFlowCode = code
+                self.deviceFlowExpiresAt = Date().addingTimeInterval(TimeInterval(code.expiresIn))
+
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(code.userCode, forType: .string)
+                if GitHubURLSafety.isSafeGitHubURL(code.verificationURI) {
+                    NSWorkspace.shared.open(code.verificationURI)
+                }
+
+                let token = try await service.pollForAccessToken(
+                    clientID: clientID,
+                    deviceCode: code.deviceCode,
+                    interval: code.interval,
+                    expiresIn: code.expiresIn
+                )
+                guard !Task.isCancelled else { return }
+                self.deviceFlowCode = nil
+                self.deviceFlowExpiresAt = nil
+                await self.authenticate(token: token.accessToken, persist: true)
+            } catch is CancellationError {
+                return
+            } catch {
+                self.deviceFlowCode = nil
+                self.deviceFlowExpiresAt = nil
+                let mapped = SemanticCopy.mapError(error, fallback: "GitHub 浏览器 OAuth 授权失败，请重试或改用 PAT 登录。")
+                self.authError = mapped.message
+                self.authErrorDetails = mapped.technicalDetails
+                self.authErrorAction = mapped.recoveryAction
+            }
+        }
+    }
+
+    public func cancelOAuthDeviceFlow() {
+        deviceFlowTask?.cancel()
+        deviceFlowTask = nil
+        deviceFlowCode = nil
+        deviceFlowExpiresAt = nil
+        isPollingDeviceFlow = false
+        isAuthenticating = false
+    }
+
+    /// 异步执行 6 项宿主机环境预检（Xcode CLT、Git、GitHub 令牌与 API、运行器缓存、磁盘空间、访达自动化权限）。
+    public func runEnvironmentPreflight() async {
+        preflightTask?.cancel()
+        isRunningPreflight = true
+
+        let manager = storageManager
+        let client = apiClient
+        let minFreeDiskSpaceGB = settings.minFreeDiskSpaceGB
+        let representativeRepository = managedRepositories.first ?? repoStates.first?.repository
+        let automationState: PreflightAutomationState
+        switch finderAutomationStatus {
+        case .granted: automationState = .authorized
+        case .denied: automationState = .denied
+        case .notRequested: automationState = .notDetermined
+        case .unavailable, .unknown: automationState = .unavailable
+        }
+
+        let engine = HostEnvironmentPreflightEngine()
+        let task = Task { @MainActor [weak self] in
+            let checks = await engine.runAllChecks(
+                apiClient: client,
+                representativeRepository: representativeRepository,
+                storageManager: manager,
+                minFreeDiskSpaceGB: minFreeDiskSpaceGB,
+                finderAutomationProvider: { automationState }
+            )
+            guard !Task.isCancelled, let self else { return }
+            self.preflightChecks = checks
+            self.isRunningPreflight = false
+        }
+        preflightTask = task
+        await task.value
     }
 
     public func importFromGHCLI() async {
@@ -522,6 +838,16 @@ public final class AppState: ObservableObject {
         repoRefreshTask = nil
         seatbeltProfileTask?.cancel()
         seatbeltProfileTask = nil
+        deviceFlowTask?.cancel()
+        deviceFlowTask = nil
+        preflightTask?.cancel()
+        preflightTask = nil
+        deviceFlowCode = nil
+        deviceFlowExpiresAt = nil
+        isPollingDeviceFlow = false
+        tokenValidationResult = nil
+        preflightChecks = []
+        selectedLogRunID = nil
         cachedSeatbeltProfileKey = nil
         sampleSeatbeltProfile = ""
         isLoadingSampleSeatbeltProfile = false
@@ -542,6 +868,7 @@ public final class AppState: ObservableObject {
         try? tokenStore.deleteToken()
         hasSavedToken = false
         currentUser = nil
+        currentAuthToken = nil
         apiClient = nil
         takeoverService = nil
         coordinator = nil
@@ -563,7 +890,6 @@ public final class AppState: ObservableObject {
         globalSwitchErrorAction = nil
         repoError = nil
         repoErrorDetails = []
-        pendingLogFilter = nil
         isManualStopping = false
     }
 
@@ -772,45 +1098,165 @@ public final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - 一次性工作流接管 PR
+    // MARK: - 工作流接管、回滚与标签同步 PR
 
     public func prepareTakeover(repository: Repository, workflow: DiscoveredWorkflow) {
-        guard let takeoverService else { return }
-        let patchResult = takeoverService.previewTakeover(
-            workflow: workflow,
-            runnerLabel: settings.runnerLabel
-        )
+        prepareBatchTakeover(repository: repository, workflows: [workflow])
+    }
+
+    public func prepareBatchTakeover(repository: Repository, workflows: [DiscoveredWorkflow]) {
+        guard let takeoverService, !workflows.isEmpty else { return }
+        let items = workflows.map { workflow in
+            let patchResult = takeoverService.previewTakeover(
+                workflow: workflow,
+                runnerLabel: settings.runnerLabel
+            )
+            return WorkflowDiffPreviewItem(workflow: workflow, patchResult: patchResult)
+        }
         takeoverError = nil
         takeoverErrorDetails = []
         lastCreatedPR = nil
         takeoverPreview = TakeoverPreviewContext(
+            kind: .takeover,
             repository: repository,
-            workflow: workflow,
-            patchResult: patchResult
+            items: items,
+            targetRunnerLabel: settings.runnerLabel
         )
     }
 
-    public func confirmTakeoverPR() async {
+    public func prepareRollback(repository: Repository, workflows: [DiscoveredWorkflow]) {
+        guard let takeoverService, !workflows.isEmpty else { return }
+        let items = workflows.map { workflow in
+            let patchResult = takeoverService.previewRollback(workflow: workflow)
+            return WorkflowDiffPreviewItem(workflow: workflow, patchResult: patchResult)
+        }
+        takeoverError = nil
+        takeoverErrorDetails = []
+        lastCreatedPR = nil
+        takeoverPreview = TakeoverPreviewContext(
+            kind: .rollback,
+            repository: repository,
+            items: items
+        )
+    }
+
+    public func prepareLabelSync(repository: Repository, workflows: [DiscoveredWorkflow], newRunnerLabel: String) {
+        guard let takeoverService, !workflows.isEmpty else { return }
+        let items = workflows.map { workflow in
+            let patchResult = takeoverService.previewLabelSync(
+                workflow: workflow,
+                newRunnerLabel: newRunnerLabel
+            )
+            return WorkflowDiffPreviewItem(workflow: workflow, patchResult: patchResult)
+        }
+        takeoverError = nil
+        takeoverErrorDetails = []
+        lastCreatedPR = nil
+        takeoverPreview = TakeoverPreviewContext(
+            kind: .labelSync,
+            repository: repository,
+            items: items,
+            targetRunnerLabel: newRunnerLabel
+        )
+    }
+
+    public func confirmTakeoverPR(selectedWorkflowIDs: Set<String>? = nil) async {
         guard let preview = takeoverPreview, let takeoverService else { return }
+        let targetItems: [WorkflowDiffPreviewItem]
+        if let selectedWorkflowIDs {
+            targetItems = preview.items.filter { selectedWorkflowIDs.contains($0.id) && $0.patchResult.changed }
+        } else {
+            targetItems = preview.items.filter { $0.patchResult.changed }
+        }
+        guard !targetItems.isEmpty else { return }
+
         isCreatingPR = true
         takeoverError = nil
         takeoverErrorDetails = []
         defer { isCreatingPR = false }
 
         do {
-            let pr = try await takeoverService.createTakeoverPullRequest(
-                repository: preview.repository,
-                workflow: preview.workflow,
-                runnerLabel: settings.runnerLabel,
-                precomputedPatch: preview.patchResult
-            )
+            let pr: PullRequestSummary
+            let workflows = targetItems.map(\.workflow)
+            switch preview.kind {
+            case .takeover:
+                if targetItems.count == 1 {
+                    pr = try await takeoverService.createTakeoverPullRequest(
+                        repository: preview.repository,
+                        workflow: targetItems[0].workflow,
+                        runnerLabel: preview.targetRunnerLabel ?? settings.runnerLabel,
+                        precomputedPatch: targetItems[0].patchResult
+                    )
+                } else {
+                    pr = try await takeoverService.createBatchTakeoverPullRequest(
+                        repository: preview.repository,
+                        workflows: workflows,
+                        runnerLabel: preview.targetRunnerLabel ?? settings.runnerLabel
+                    )
+                }
+            case .rollback:
+                pr = try await takeoverService.createRollbackPullRequest(
+                    repository: preview.repository,
+                    workflows: workflows
+                )
+            case .labelSync:
+                pr = try await takeoverService.createLabelSyncPullRequest(
+                    repository: preview.repository,
+                    workflows: workflows,
+                    newRunnerLabel: preview.targetRunnerLabel ?? settings.runnerLabel
+                )
+            }
             lastCreatedPR = pr
             await refreshRepositoriesIncrementally([preview.repository])
         } catch {
-            let mapped = SemanticCopy.mapError(error, fallback: "创建接管 Pull Request 失败，请检查令牌是否包含 repo 与 workflow 权限。")
+            let mapped = SemanticCopy.mapError(error, fallback: "创建工作流 Pull Request 失败，请检查令牌是否包含 repo 与 workflow 权限。")
             takeoverError = mapped.message
             takeoverErrorDetails = mapped.technicalDetails
         }
+    }
+
+    /// 在修改运行器标签后，为所有已接管仓库批量发起标签同步 PR。
+    public func syncRunnerLabelAcrossManagedRepositories() async {
+        guard let takeoverService, !isSyncingLabelsAcrossRepos else { return }
+        let targets = repoStates.filter(\.hasManagedWorkflows)
+        guard !targets.isEmpty else {
+            batchLabelSyncStatusMessage = "当前没有需要同步标签的已接管仓库。"
+            return
+        }
+
+        isSyncingLabelsAcrossRepos = true
+        batchLabelSyncStatusMessage = nil
+        defer { isSyncingLabelsAcrossRepos = false }
+
+        let targetLabel = settings.runnerLabel
+        var createdCount = 0
+        var skippedCount = 0
+        var failedRepos: [String] = []
+
+        for state in targets {
+            let managedWorkflows = state.workflows.filter { $0.status == .managed }
+            guard !managedWorkflows.isEmpty else { continue }
+            do {
+                _ = try await takeoverService.createLabelSyncPullRequest(
+                    repository: state.repository,
+                    workflows: managedWorkflows,
+                    newRunnerLabel: targetLabel
+                )
+                createdCount += 1
+            } catch WorkflowTakeoverError.noChangesNeeded {
+                skippedCount += 1
+            } catch {
+                failedRepos.append(state.repository.fullName)
+            }
+        }
+
+        if failedRepos.isEmpty {
+            batchLabelSyncStatusMessage = "已为 \(createdCount) 个仓库创建标签同步 PR（目标标签：\(targetLabel)）"
+                + (skippedCount > 0 ? "，\(skippedCount) 个仓库已是最新标签。" : "。")
+        } else {
+            batchLabelSyncStatusMessage = "已创建 \(createdCount) 个同步 PR，\(failedRepos.count) 个仓库失败（\(failedRepos.joined(separator: "、"))）。"
+        }
+        await refreshRepositoriesIncrementally(targets.map(\.repository))
     }
 
     // MARK: - 全局开关与生命周期
@@ -929,15 +1375,235 @@ public final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - 自定义统一存储根目录、持久化缓存与白名单管理
+
+    public func validateCustomStorageRoot(_ rawPath: String) -> StorageRootValidationResult {
+        storageRootValidator.validate(rawPath)
+    }
+
+    /// 运行时安全切换统一存储根目录（存在活跃作业时拦截；切换成功后同步重建 StorageManager 与协调器内部依赖）。
+    @discardableResult
+    public func switchStorageRoot(to rawPath: String?) async -> Bool {
+        storageSwitchError = nil
+        guard coordinatorSnapshot.activeSessions.isEmpty else {
+            storageSwitchError = "当前仍有 \(coordinatorSnapshot.activeSessions.count) 个活跃运行器会话正在执行，请先停止并排空所有作业后再更改存储位置。"
+            return false
+        }
+
+        let targetPaths: AppStoragePaths
+        if let rawPath, !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let validation = storageRootValidator.validate(rawPath)
+            storageRootValidation = validation
+            guard validation.isValid else {
+                storageSwitchError = validation.message
+                return false
+            }
+            targetPaths = AppStoragePaths(baseURL: URL(fileURLWithPath: validation.normalizedPath, isDirectory: true))
+            settings.customStorageRootPath = validation.normalizedPath
+        } else {
+            storageRootValidation = nil
+            targetPaths = AppStoragePaths.defaultMacOSPaths()
+            settings.customStorageRootPath = nil
+        }
+
+        let newStorageManager = StorageManager(paths: targetPaths)
+        if let coordinator, let apiClient {
+            let httpClient = makeHTTPClientForCurrentProxy()
+            let newBinaryManager = RunnerBinaryManager(
+                apiClient: apiClient,
+                httpClient: httpClient,
+                storagePaths: targetPaths
+            )
+            let updated = await coordinator.updateStorage(
+                storageManager: newStorageManager,
+                binaryManager: newBinaryManager
+            )
+            guard updated else {
+                storageSwitchError = "当前检测到活跃作业正在运行，请先停止并排空作业后再重试切换。"
+                return false
+            }
+        }
+
+        self.storageManager = newStorageManager
+        cachedSeatbeltProfileKey = nil
+        refreshStorage()
+        if !sampleSeatbeltProfile.isEmpty || isLoadingSampleSeatbeltProfile {
+            refreshSampleSeatbeltProfileIfNeeded()
+        }
+        return true
+    }
+
+    /// 一键恢复系统盘默认本地存储根目录（`~/Library/Caches/GithubRunner`）。
+    public func resetStorageRootToDefault() async {
+        _ = await switchStorageRoot(to: nil)
+    }
+
+    /// 重新检测当前自定义外置卷的挂载状态并刷新存储容量。
+    public func recheckStorageVolumeStatus() {
+        if let customPath = settings.customStorageRootPath {
+            storageRootValidation = storageRootValidator.validate(customPath)
+        } else {
+            storageRootValidation = nil
+        }
+        storageSwitchError = nil
+        refreshStorage()
+    }
+
+    /// 评估一条路径在指定读写白名单模式下的风险等级。
+    public func evaluateAllowlistPath(_ path: String, access: SeatbeltAllowlistAccess) -> SeatbeltAllowlistEvaluation {
+        allowlistPolicy.evaluate(
+            path: path,
+            access: access,
+            appStorageRoot: storageManager.paths.baseURL
+        )
+    }
+
+    public func addExtraReadPaths(_ paths: [String]) {
+        let merged = allowlistPolicy.deduplicateAndNormalize(settings.extraReadPaths + paths)
+        settings.extraReadPaths = merged
+        refreshSampleSeatbeltProfileIfNeeded()
+    }
+
+    public func removeExtraReadPath(_ path: String) {
+        settings.extraReadPaths.removeAll { $0 == path }
+        refreshSampleSeatbeltProfileIfNeeded()
+    }
+
+    public func addExtraWritePaths(_ paths: [String]) {
+        let merged = allowlistPolicy.deduplicateAndNormalize(settings.extraWritePaths + paths)
+        settings.extraWritePaths = merged
+        refreshSampleSeatbeltProfileIfNeeded()
+    }
+
+    public func removeExtraWritePath(_ path: String) {
+        settings.extraWritePaths.removeAll { $0 == path }
+        refreshSampleSeatbeltProfileIfNeeded()
+    }
+
+    // MARK: - 网络代理与敏感环境变量钥匙串管理
+
+    private func makeHTTPClientForCurrentProxy() -> URLSessionHTTPClient {
+        let password = (try? secretStore.loadProxyPassword()) ?? nil
+        return URLSessionHTTPClient(
+            proxyConfiguration: settings.proxyConfiguration,
+            proxyPassword: password
+        )
+    }
+
+    private func rebuildNetworkClientsForCurrentProxy() {
+        guard let token = currentAuthToken else { return }
+        let httpClient = makeHTTPClientForCurrentProxy()
+        let newAPIClient = DefaultGitHubAPIClient(token: token, httpClient: httpClient)
+        self.apiClient = newAPIClient
+        self.takeoverService = WorkflowTakeoverService(apiClient: newAPIClient)
+        if let coordinator {
+            let newBinaryManager = RunnerBinaryManager(
+                apiClient: newAPIClient,
+                httpClient: httpClient,
+                storagePaths: storageManager.paths
+            )
+            Task {
+                await coordinator.updateNetworkClients(
+                    apiClient: newAPIClient,
+                    binaryManager: newBinaryManager
+                )
+            }
+        }
+    }
+
+    public func saveProxyPassword(_ password: String) {
+        secretStoreError = nil
+        do {
+            try secretStore.saveProxyPassword(password)
+            hasSavedProxyPassword = !password.isEmpty
+            rebuildNetworkClientsForCurrentProxy()
+        } catch {
+            secretStoreError = "保存代理密码至钥匙串失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func clearProxyPassword() {
+        secretStoreError = nil
+        do {
+            try secretStore.deleteProxyPassword()
+            hasSavedProxyPassword = false
+            rebuildNetworkClientsForCurrentProxy()
+        } catch {
+            secretStoreError = "清除钥匙串中的代理密码失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 新增或更新一条自定义环境变量；若变量名非法或命中受保护安全变量则返回中文错误提示。
+    @discardableResult
+    public func upsertCustomEnvironmentVariable(
+        id: UUID? = nil,
+        key: String,
+        value: String,
+        isSecret: Bool,
+        isEnabled: Bool = true
+    ) -> String? {
+        secretStoreError = nil
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let validationError = SandboxEnvironmentBuilder.validateCustomEnvironmentKey(trimmedKey) {
+            return validationError
+        }
+
+        let entryID = id ?? UUID()
+        if isSecret {
+            if !value.isEmpty {
+                do {
+                    try secretStore.saveCustomEnvironmentSecret(value, for: entryID)
+                } catch {
+                    let message = "保存敏感环境变量“\(trimmedKey)”至钥匙串失败：\(error.localizedDescription)"
+                    secretStoreError = message
+                    return message
+                }
+            }
+        } else if let existingID = id {
+            try? secretStore.deleteCustomEnvironmentSecret(for: existingID)
+        }
+
+        let entry = CustomEnvironmentEntry(
+            id: entryID,
+            key: trimmedKey,
+            value: isSecret ? "" : value,
+            isSecret: isSecret,
+            isEnabled: isEnabled
+        )
+        if let existingIndex = settings.customEnvironmentVariables.firstIndex(where: { $0.id == entryID }) {
+            settings.customEnvironmentVariables[existingIndex] = entry
+        } else {
+            settings.customEnvironmentVariables.append(entry)
+        }
+        return nil
+    }
+
+    public func deleteCustomEnvironmentVariable(id: UUID) {
+        try? secretStore.deleteCustomEnvironmentSecret(for: id)
+        settings.customEnvironmentVariables.removeAll { $0.id == id }
+    }
+
+    public func toggleCustomEnvironmentVariable(id: UUID, isEnabled: Bool) {
+        guard let index = settings.customEnvironmentVariables.firstIndex(where: { $0.id == id }) else { return }
+        settings.customEnvironmentVariables[index].isEnabled = isEnabled
+    }
+
+    public func hasStoredSecret(for entryID: UUID) -> Bool {
+        ((try? secretStore.loadCustomEnvironmentSecret(for: entryID)) ?? nil)?.isEmpty == false
+    }
+
     // MARK: - 存储统计与后台异步安全清理
 
     public func refreshStorage() {
         let manager = storageManager
         let activeRunIDs = coordinatorSnapshot.activeRunIDs
+        let coord = coordinator
         storageRefreshTask?.cancel()
         storageRefreshTask = Task.detached(priority: .utility) { [weak self] in
+            let activeCachePaths = await coord?.activePersistentCachePaths() ?? []
             let breakdown = manager.computeStorageBreakdown(
                 activeRunIDs: activeRunIDs,
+                activeCachePaths: activeCachePaths,
                 shouldCancel: { Task.isCancelled }
             )
             guard !Task.isCancelled else { return }
@@ -946,6 +1612,49 @@ public final class AppState: ObservableObject {
                 if self.storageBreakdown != breakdown {
                     self.storageBreakdown = breakdown
                 }
+            }
+        }
+    }
+
+    public func clearPersistentCache(categories: Set<PersistentCacheCategory>? = nil) {
+        guard !isCleaningPersistentCache else { return }
+        isCleaningPersistentCache = true
+        let manager = storageManager
+        let coord = coordinator
+        Task.detached(priority: .utility) { [weak self] in
+            let activeCachePaths = await coord?.activePersistentCachePaths() ?? []
+            let result = manager.clearPersistentCache(
+                categories: categories,
+                activeCachePaths: activeCachePaths
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.lastPersistentCacheCleanupResult = result
+                self.isCleaningPersistentCache = false
+                self.refreshStorage()
+            }
+        }
+    }
+
+    public func reclaimPersistentCacheNow() {
+        guard !isCleaningPersistentCache else { return }
+        isCleaningPersistentCache = true
+        let manager = storageManager
+        let coord = coordinator
+        let budgetBytes = Int64(settings.persistentCache.maxCacheBudgetGB) * StorageManager.bytesPerGiB
+        let retentionDays = settings.persistentCache.retentionDays
+        Task.detached(priority: .utility) { [weak self] in
+            let activeCachePaths = await coord?.activePersistentCachePaths() ?? []
+            let result = manager.reclaimPersistentCache(
+                maxBudgetBytes: budgetBytes,
+                retentionDays: retentionDays,
+                activeCachePaths: activeCachePaths
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.lastPersistentCacheCleanupResult = result
+                self.isCleaningPersistentCache = false
+                self.refreshStorage()
             }
         }
     }
@@ -1011,16 +1720,19 @@ public final class AppState: ObservableObject {
         periodicReclaimTask?.cancel()
         periodicReclaimTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_800_000_000_000)
+                try? await Task.sleep(for: .seconds(1800))
                 guard !Task.isCancelled, let self else { break }
-                let (manager, activeRunIDs, maxBudgetBytes, retentionDays, currentBinaryDir, retainedVersions) = await MainActor.run {
+                let (manager, coord, activeRunIDs, maxBudgetBytes, retentionDays, currentBinaryDir, retainedVersions, cacheBudgetBytes, cacheRetentionDays) = await MainActor.run {
                     (
                         self.storageManager,
+                        self.coordinator,
                         self.coordinatorSnapshot.activeRunIDs,
                         Int64(self.settings.maxStorageBudgetGB) * StorageManager.bytesPerGiB,
                         self.settings.sandboxRetentionDays,
                         self.coordinatorSnapshot.installedBinary?.directoryURL.lastPathComponent,
-                        self.settings.retainedBinaryVersions
+                        self.settings.retainedBinaryVersions,
+                        Int64(self.settings.persistentCache.maxCacheBudgetGB) * StorageManager.bytesPerGiB,
+                        self.settings.persistentCache.retentionDays
                     )
                 }
                 let result = manager.reclaimByPolicy(
@@ -1030,7 +1742,13 @@ public final class AppState: ObservableObject {
                     currentBinaryDirectoryName: currentBinaryDir,
                     retainedBinaryVersions: retainedVersions
                 )
-                if !result.removedSandboxIDs.isEmpty || !result.removedBinaryVersions.isEmpty {
+                let activeCachePaths = await coord?.activePersistentCachePaths() ?? []
+                let cacheResult = manager.reclaimPersistentCache(
+                    maxBudgetBytes: cacheBudgetBytes,
+                    retentionDays: cacheRetentionDays,
+                    activeCachePaths: activeCachePaths
+                )
+                if !result.removedSandboxIDs.isEmpty || !result.removedBinaryVersions.isEmpty || !cacheResult.removedPaths.isEmpty {
                     await MainActor.run { [weak self] in
                         self?.refreshStorage()
                     }
@@ -1226,7 +1944,7 @@ public final class AppState: ObservableObject {
                 await coordinator.disableGlobalSwitch()
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                try? await Task.sleep(for: .nanoseconds(timeoutNanoseconds))
             }
             await group.next()
             group.cancelAll()
@@ -1246,7 +1964,7 @@ public final class AppState: ObservableObject {
         autoResumeTask?.cancel()
         autoResumeTask = Task { @MainActor [weak self] in
             // 等待网络与电源状态在唤醒/插电后稳定
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            try? await Task.sleep(for: .seconds(2.5))
             guard !Task.isCancelled, let self else { return }
             guard self.isAuthenticated,
                   self.autoPausedReason != nil,
@@ -1291,7 +2009,8 @@ public final class AppState: ObservableObject {
                 currentJobName: session.currentJobName,
                 usingSandboxExec: session.usingSandboxExec,
                 lastMessage: failedSummary,
-                isDraining: session.isDraining
+                isDraining: session.isDraining,
+                actionsURL: session.actionsURL
             )
         }
         let normalizedSnapshot = RunnerCoordinatorSnapshot(
