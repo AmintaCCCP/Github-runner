@@ -505,8 +505,18 @@ public struct WorkflowAnalyzer: Sendable {
     }
 
     func isMacOSLabel(_ label: String) -> Bool {
+        // 仅接受合法 Runner 标签字符集，防止含单引号或表达式运算符的伪造 runs-on 被当作普通静态标签接管
+        guard RunnerLabelPolicy.isValid(label) else {
+            return false
+        }
         let lower = label.lowercased()
-        return lower.hasPrefix("macos-") || lower.hasPrefix("xcode-")
+        if lower.hasPrefix("macos-") {
+            return lower.count > "macos-".count
+        }
+        if lower.hasPrefix("xcode-") {
+            return lower.count > "xcode-".count
+        }
+        return false
     }
 
     /// 解析 YAML 行内数组（如 `[macos-15, "arm64"]` 或 `[]`）；非数组格式返回 `nil`。
