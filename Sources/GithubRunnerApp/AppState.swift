@@ -65,6 +65,7 @@ public final class LogStore: ObservableObject {
     /// 以 O(k) 增量追加方式应用来自协调器的日志增量，避免全量数组拷贝与 O(N) 相等比较。
     public func applyDelta(_ delta: RunnerLogDelta) {
         if delta.wasCleared {
+            guard delta.revision == 0 || delta.revision >= lastAppliedRevision else { return }
             let trimmed = delta.appendedEntries.count > maxEntries
                 ? Array(delta.appendedEntries.suffix(maxEntries))
                 : delta.appendedEntries
@@ -765,6 +766,9 @@ public final class AppState: ObservableObject {
         if !batchResult.failures.isEmpty {
             repoError = "部分仓库（\(batchResult.failures.count) 个）增量刷新失败，已保留本地缓存状态。"
             repoErrorDetails = batchResult.failures.map { "\($0.repository.fullName)：\($0.errorDescription)" }
+        } else if failuresByID.isEmpty {
+            repoError = nil
+            repoErrorDetails = []
         }
     }
 

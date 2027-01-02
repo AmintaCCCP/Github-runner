@@ -495,8 +495,8 @@ final class StorageManagerTests: XCTestCase {
         let writer = SessionLogWriter(logsDirectoryURL: paths.logsURL)
         let now = Date()
 
-        let batch: [(timestamp: Date, level: LogLevel, source: String, message: String)] = (1...5).map { idx in
-            (timestamp: now, level: .runner, source: "acme/demo", message: "batch-line-\(idx)")
+        let batch = (1...5).map { idx in
+            RunnerLogEntry(timestamp: now, level: .runner, source: "acme/demo", message: "batch-line-\(idx)", runID: "run-batch-1")
         }
         writer.appendBatch(runID: "run-batch-1", entries: batch)
         writer.finishSession(runID: "run-batch-1")

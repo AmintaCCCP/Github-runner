@@ -170,13 +170,12 @@ private final class SessionOutputChannel: @unchecked Sendable {
         continuation?.resume()
     }
 
-    func nextBatch(maxCount: Int = 128) async -> [String] {
-        let batchLimit = max(1, maxCount)
-        while true {
-            lock.lock()
+    /// 同步出队一批日志行，避免在异步上下文中直接调用 NSLock.lock()/unlock()。
+    private func dequeueBatchSync(maxCount: Int) -> (batch: [String], isClosed: Bool) {
+        lock.withLock {
             let available = buffer.count - head
             if available > 0 {
-                let take = min(available, batchLimit)
+                let take = min(available, maxCount)
                 let batch = Array(buffer[head..<(head + take)])
                 head += take
                 if head == buffer.count {
@@ -186,24 +185,38 @@ private final class SessionOutputChannel: @unchecked Sendable {
                     buffer.removeFirst(head)
                     head = 0
                 }
-                lock.unlock()
-                return batch
+                return (batch, false)
             }
-            if isClosed {
-                lock.unlock()
+            return ([], isClosed)
+        }
+    }
+
+    /// 同步注册等待续体；若通道已有可读数据或已关闭则返回 true，由调用方在锁外立即恢复续体。
+    private func registerWaiterOrReadySync(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+        lock.withLock {
+            let availableNow = buffer.count - head
+            if availableNow > 0 || isClosed {
+                return true
+            }
+            waiter = continuation
+            return false
+        }
+    }
+
+    func nextBatch(maxCount: Int = 128) async -> [String] {
+        let batchLimit = max(1, maxCount)
+        while true {
+            let result = dequeueBatchSync(maxCount: batchLimit)
+            if !result.batch.isEmpty {
+                return result.batch
+            }
+            if result.isClosed {
                 return []
             }
-            lock.unlock()
 
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                lock.lock()
-                let availableNow = buffer.count - head
-                if availableNow > 0 || isClosed {
-                    lock.unlock()
+                if registerWaiterOrReadySync(continuation) {
                     continuation.resume()
-                } else {
-                    waiter = continuation
-                    lock.unlock()
                 }
             }
         }
@@ -1712,6 +1725,7 @@ public actor RunnerCoordinator {
                     await self?.handleRunnerOutputBatch(runID: runID, repoFullName: repoFullName, lines: batch)
                 }
             }
+            defer { outputChannel.close() }
 
             let handle: any RunningProcessHandle
             do {
@@ -1997,14 +2011,11 @@ public actor RunnerCoordinator {
         let now = Date()
         var entries: [RunnerLogEntry] = []
         entries.reserveCapacity(lines.count)
-        var writerEntries: [(timestamp: Date, level: LogLevel, source: String, message: String)] = []
-        writerEntries.reserveCapacity(lines.count)
 
         var detectedJobName: String?
         for line in lines {
             let entry = RunnerLogEntry(timestamp: now, level: .runner, source: repoFullName, message: line, runID: runID)
             entries.append(entry)
-            writerEntries.append((timestamp: now, level: .runner, source: repoFullName, message: line))
             if line.contains("Running job:"), let range = line.range(of: "Running job:") {
                 detectedJobName = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
             }
@@ -2018,7 +2029,7 @@ public actor RunnerCoordinator {
                 pendingLogDeltaEntries.removeFirst(pendingLogDeltaEntries.count - maxLogEntries)
             }
         }
-        sessionLogWriter.appendBatch(runID: runID, entries: writerEntries)
+        sessionLogWriter.appendBatch(runID: runID, entries: entries)
 
         guard var session = activeSessions[runID] else {
             scheduleCoalescedSnapshot()

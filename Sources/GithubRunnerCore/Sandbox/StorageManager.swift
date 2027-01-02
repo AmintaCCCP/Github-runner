@@ -406,7 +406,7 @@ public final class StorageManager: Sendable {
                     removedSandboxes.append(candidate.runID)
                     reclaimed += size
                 } catch {
-                    errors.append("Failed to remove expired sandbox \(candidate.runID): \(error.localizedDescription)")
+                    errors.append("删除过期沙箱 \(candidate.runID) 失败：\(error.localizedDescription)")
                 }
             }
             return CleanupResult(
@@ -430,7 +430,7 @@ public final class StorageManager: Sendable {
                     removedSandboxes.append(candidate.runID)
                     reclaimed += size
                 } catch {
-                    errors.append("Failed to remove expired sandbox \(candidate.runID): \(error.localizedDescription)")
+                    errors.append("删除过期沙箱 \(candidate.runID) 失败：\(error.localizedDescription)")
                     candidate.cachedSizeBytes = size
                     survivors.append(candidate)
                 }
@@ -469,7 +469,7 @@ public final class StorageManager: Sendable {
                         reclaimed += size
                         remainingTotal = max(0, remainingTotal - size)
                     } catch {
-                        errors.append("Failed to reclaim sandbox \(candidate.runID): \(error.localizedDescription)")
+                        errors.append("回收沙箱 \(candidate.runID) 失败：\(error.localizedDescription)")
                     }
                 }
             }

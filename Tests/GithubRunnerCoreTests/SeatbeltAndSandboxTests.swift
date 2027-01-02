@@ -582,8 +582,7 @@ final class SeatbeltAndSandboxTests: XCTestCase {
 
         // 验证取消任务时能够协作式抛出 CancellationError
         let cancelledTask = Task<String, Error> {
-            try Task.checkCancellation()
-            return try await SHA256Hasher.hexDigestAsync(ofFileAt: fileURL, chunkSize: 65_536)
+            try await SHA256Hasher.hexDigestAsync(ofFileAt: fileURL, chunkSize: 65_536)
         }
         cancelledTask.cancel()
         do {
