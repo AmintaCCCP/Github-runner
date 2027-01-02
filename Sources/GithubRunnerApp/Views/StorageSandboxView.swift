@@ -291,9 +291,9 @@ struct StorageSandboxView: View {
                     )
                     .frame(maxWidth: .infinity, minHeight: 140)
                 } else {
-                    VStack(spacing: 0) {
-                        ForEach(Array(sandboxes.enumerated()), id: \.element.id) { index, sandbox in
-                            if index > 0 {
+                    LazyVStack(spacing: 0) {
+                        ForEach(sandboxes) { sandbox in
+                            if sandbox.id != sandboxes.first?.id {
                                 Divider()
                                     .padding(.leading, 48)
                             }
@@ -491,14 +491,28 @@ struct StorageSandboxView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(appState.isLoadingSampleSeatbeltProfile || appState.sampleSeatbeltProfile.isEmpty)
                         }
 
-                        ScrollView {
-                            Text(appState.sampleSeatbeltProfile)
-                                .font(.system(.caption, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(10)
-                                .textSelection(.enabled)
+                        Group {
+                            if appState.isLoadingSampleSeatbeltProfile && appState.sampleSeatbeltProfile.isEmpty {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("正在生成隔离策略预览…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                ScrollView {
+                                    Text(appState.sampleSeatbeltProfile)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(10)
+                                        .textSelection(.enabled)
+                                }
+                            }
                         }
                         .frame(height: 210)
                         .background(
@@ -514,6 +528,11 @@ struct StorageSandboxView: View {
                 } label: {
                     Text(SemanticCopy.sandboxTechnicalDisclosureTitle)
                         .font(.subheadline.weight(.medium))
+                }
+                .onChange(of: showSeatbeltPreview) { _, isExpanded in
+                    if isExpanded {
+                        appState.refreshSampleSeatbeltProfileIfNeeded()
+                    }
                 }
             }
         }

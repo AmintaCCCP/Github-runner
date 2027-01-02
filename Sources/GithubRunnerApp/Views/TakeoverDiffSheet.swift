@@ -43,8 +43,9 @@ struct TakeoverDiffSheet: View {
 
                         SurfaceCard(padding: 0, fill: AppSurface.consoleBackground) {
                             ScrollView([.horizontal, .vertical]) {
-                                VStack(alignment: .leading, spacing: 0) {
-                                    ForEach(Array(preview.patchResult.diff.components(separatedBy: .newlines).enumerated()), id: \.offset) { _, line in
+                                LazyVStack(alignment: .leading, spacing: 0) {
+                                    ForEach(preview.diffLines.indices, id: \.self) { index in
+                                        let line = preview.diffLines[index]
                                         Text(line.isEmpty ? " " : line)
                                             .font(.system(.caption, design: .monospaced))
                                             .frame(maxWidth: .infinity, alignment: .leading)

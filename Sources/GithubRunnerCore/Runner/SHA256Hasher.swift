@@ -43,6 +43,79 @@ public enum SHA256Hasher {
         #endif
     }
 
+    /// 在后台低优先级上下文中以 1 MiB 固定分块增量计算本地文件 SHA-256 摘要，
+    /// 避免阻塞 Swift 并发协作线程池，并在每块读取前后响应协作式任务取消。
+    public static func hexDigestAsync(
+        ofFileAt fileURL: URL,
+        chunkSize: Int = 1_048_576
+    ) async throws -> String {
+        try Task.checkCancellation()
+        let safeChunkSize = max(4096, chunkSize)
+
+        let worker = Task.detached(priority: .utility) { () throws -> String in
+            try Task.checkCancellation()
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? handle.close() }
+
+            #if canImport(CryptoKit)
+            var hasher = SHA256()
+            while true {
+                try Task.checkCancellation()
+                var finished = false
+                #if canImport(Darwin)
+                try autoreleasepool {
+                    if let chunk = try handle.read(upToCount: safeChunkSize), !chunk.isEmpty {
+                        hasher.update(data: chunk)
+                    } else {
+                        finished = true
+                    }
+                }
+                #else
+                if let chunk = try handle.read(upToCount: safeChunkSize), !chunk.isEmpty {
+                    hasher.update(data: chunk)
+                } else {
+                    finished = true
+                }
+                #endif
+                try Task.checkCancellation()
+                if finished { break }
+            }
+            let digest = hasher.finalize()
+            return digest.map { String(format: "%02x", $0) }.joined()
+            #else
+            var context = PureSwiftSHA256Context()
+            while true {
+                try Task.checkCancellation()
+                var finished = false
+                #if canImport(Darwin)
+                try autoreleasepool {
+                    if let chunk = try handle.read(upToCount: safeChunkSize), !chunk.isEmpty {
+                        context.update(chunk)
+                    } else {
+                        finished = true
+                    }
+                }
+                #else
+                if let chunk = try handle.read(upToCount: safeChunkSize), !chunk.isEmpty {
+                    context.update(chunk)
+                } else {
+                    finished = true
+                }
+                #endif
+                try Task.checkCancellation()
+                if finished { break }
+            }
+            return context.finalizeHex()
+            #endif
+        }
+
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
     // Linux 环境下无 CryptoKit 时的纯 Swift FIPS 180-4 增量 SHA-256 实现
     private struct PureSwiftSHA256Context {
         private static let k: [UInt32] = [

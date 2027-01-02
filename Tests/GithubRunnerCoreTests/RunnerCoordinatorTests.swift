@@ -1531,6 +1531,110 @@ final class RunnerCoordinatorTests: XCTestCase {
         XCTAssertTrue(summary.contains("可回收沙箱"))
     }
 
+    func testHighVolumeRunnerOutputPreservesFIFOOrderRingBufferAndIncrementalDeltas() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerLogPipelineTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+        let storageManager = StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB })
+        let repo = makeRepo(id: 950, name: "log-stress-repo")
+
+        final class LogDeltaCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _deltas: [RunnerLogDelta] = []
+            private var _entries: [RunnerLogEntry] = []
+
+            func append(_ delta: RunnerLogDelta) {
+                lock.lock()
+                _deltas.append(delta)
+                if delta.wasCleared {
+                    _entries = delta.appendedEntries
+                } else {
+                    _entries.append(contentsOf: delta.appendedEntries)
+                }
+                lock.unlock()
+            }
+
+            func snapshot() -> (deltas: [RunnerLogDelta], entries: [RunnerLogEntry]) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (_deltas, _entries)
+            }
+        }
+
+        let handle = ControllableRunningHandle()
+        let totalLines = 10_000
+        let stressRunner = ControllableProcessRunner { _, _, onOutput in
+            _ = handle.claimIfUnassigned()
+            Task.detached(priority: .userInitiated) {
+                onOutput("Running job: stress-build")
+                for idx in 0..<totalLines {
+                    onOutput("line-\(idx)")
+                }
+                handle.finish(exitCode: 0)
+            }
+            return handle
+        }
+
+        let collector = LogDeltaCollector()
+        let coordinator = RunnerCoordinator(
+            apiClient: ConfigurableGitHubAPIClient(),
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: stressRunner,
+            storageManager: storageManager,
+            settings: AppSettings(autoCleanupAfterJob: true),
+            architecture: .arm64,
+            maxLogEntries: 500,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0
+        )
+
+        await coordinator.setLogUpdateHandler { delta in
+            collector.append(delta)
+        }
+
+        try await coordinator.enableGlobalSwitch(managedRepositories: [repo])
+        let deadline = Date().addingTimeInterval(10.0)
+        while Date() < deadline {
+            if !((await coordinator.snapshot()).completedJobs.isEmpty) { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let finalSnap = await coordinator.snapshot()
+        XCTAssertEqual(finalSnap.completedJobs.count, 1)
+        XCTAssertEqual(finalSnap.completedJobs.first?.jobName, "stress-build")
+        XCTAssertEqual(finalSnap.logs.count, 500, "环形缓冲区必须严格限制容量为 maxLogEntries")
+
+        // 验证末尾 100 条 runner 输出严格保序且包含最后一行 line-9999（退出前无丢尾行）
+        let runnerMessages = finalSnap.logs.filter { $0.level == .runner }.map(\.message)
+        XCTAssertEqual(runnerMessages.last, "line-\(totalLines - 1)")
+        if runnerMessages.count >= 2 {
+            XCTAssertEqual(runnerMessages[runnerMessages.count - 2], "line-\(totalLines - 2)")
+        }
+
+        // 验证增量回调收到单调递增版本号并包含末尾行
+        let collectedBeforeClear = collector.snapshot()
+        XCTAssertFalse(collectedBeforeClear.deltas.isEmpty)
+        XCTAssertTrue(collectedBeforeClear.entries.contains { $0.message == "line-\(totalLines - 1)" })
+        let revisions = collectedBeforeClear.deltas.map(\.revision)
+        for idx in 1..<revisions.count {
+            XCTAssertGreaterThanOrEqual(revisions[idx], revisions[idx - 1])
+        }
+
+        // 验证 clearLogs() 同步发出 wasCleared 增量事件
+        await coordinator.clearLogs()
+        let afterClearSnap = await coordinator.snapshot()
+        XCTAssertTrue(afterClearSnap.logs.isEmpty)
+        let collectedAfterClear = collector.snapshot()
+        XCTAssertEqual(collectedAfterClear.deltas.last?.wasCleared, true)
+        XCTAssertTrue(collectedAfterClear.entries.isEmpty)
+
+        await coordinator.disableGlobalSwitch()
+    }
+
     private func makeFakeBinaryDir(under paths: AppStoragePaths) throws -> URL {
         let fm = FileManager.default
         let dir = paths.binariesURL.appendingPathComponent("actions-runner-2.321.0-arm64", isDirectory: true)

@@ -559,6 +559,41 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         XCTAssertEqual(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     }
 
+    func testSHA256HasherAsyncMatchesSyncForMultiChunkFileAndSupportsCancellation() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerSHA256AsyncTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+        try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+
+        // 构造大于 1 MiB 的多块测试载荷
+        var bytes = [UInt8](repeating: 0, count: 1_600_000)
+        for index in 0..<bytes.count {
+            bytes[index] = UInt8((index &* 31 &+ 17) & 0xFF)
+        }
+        let payload = Data(bytes)
+        let fileURL = tempBase.appendingPathComponent("payload.bin")
+        try payload.write(to: fileURL)
+
+        let expected = SHA256Hasher.hexDigest(of: payload)
+        let syncFileDigest = try SHA256Hasher.hexDigest(ofFileAt: fileURL, chunkSize: 262_144)
+        let asyncFileDigest = try await SHA256Hasher.hexDigestAsync(ofFileAt: fileURL, chunkSize: 262_144)
+        XCTAssertEqual(syncFileDigest, expected)
+        XCTAssertEqual(asyncFileDigest, expected)
+
+        // 验证取消任务时能够协作式抛出 CancellationError
+        let cancelledTask = Task<String, Error> {
+            try Task.checkCancellation()
+            return try await SHA256Hasher.hexDigestAsync(ofFileAt: fileURL, chunkSize: 65_536)
+        }
+        cancelledTask.cancel()
+        do {
+            _ = try await cancelledTask.value
+            XCTFail("期望已取消的 hexDigestAsync 任务抛出 CancellationError")
+        } catch is CancellationError {
+            // 符合预期
+        }
+    }
+
     func testRunnerBinaryManagerRejectsChecksumMismatch() async throws {
         let tempBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("GithubRunnerBinaryTests-\(UUID().uuidString)", isDirectory: true)

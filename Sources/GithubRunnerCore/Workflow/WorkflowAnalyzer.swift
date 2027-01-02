@@ -24,23 +24,64 @@ public struct WorkflowAnalyzer: Sendable {
     public static let managedMarker = "# managed-by: github-local-runner"
     public static let resolverJobName = "resolve-macos-runner"
 
+    // 预编译静态正则常量，避免逐作业与逐行分析热路径重复构造 NSRegularExpression
+    private static let macOSTokenRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"\b(?:macos|xcode)-[a-z0-9._-]+"#, options: [.caseInsensitive])
+    }()
+    private static let standaloneNeedsOutputRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"^\$\{\{\s*(needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+))\s*\}\}$"#)
+    }()
+    private static let allNeedsOutputsRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"\b(needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+))\b"#)
+    }()
+    private static let matrixVariableRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"\$\{\{\s*(matrix\.[A-Za-z0-9_.-]+)\s*\}\}"#)
+    }()
+
     public init() {}
 
+    /// 供 `WorkflowAnalyzer` 与 `WorkflowPatcher` 复用的单次解析结构，消除补丁阶段的二次切行与块解析。
+    struct ParsedWorkflow {
+        let analysis: WorkflowAnalysisResult
+        let lines: [String]
+        let hasTrailingNewline: Bool
+        let jobsHeaderIndex: Int?
+        let jobBlocks: [JobBlock]
+    }
+
     public func analyze(yaml: String) -> WorkflowAnalysisResult {
+        analyzeWithStructure(yaml: yaml).analysis
+    }
+
+    func analyzeWithStructure(yaml: String) -> ParsedWorkflow {
         let hasFileManagedMarker = yaml.contains(Self.managedMarker)
             || yaml.contains("\(Self.resolverJobName):")
             || yaml.contains("vars.\(AppSettings.actionsVariableName)")
 
-        let lines = yaml.components(separatedBy: .newlines)
+        let hasTrailingNewline = yaml.hasSuffix("\n")
+        var lines = yaml.components(separatedBy: .newlines)
+        if hasTrailingNewline && lines.last == "" {
+            lines.removeLast()
+        }
+
         guard let jobsHeaderIndex = findTopLevelJobsIndex(in: lines) else {
-            return WorkflowAnalysisResult(
+            let analysis = WorkflowAnalysisResult(
                 isAlreadyManaged: hasFileManagedMarker,
                 macOSJobs: [],
                 hasResolverJob: false
             )
+            return ParsedWorkflow(
+                analysis: analysis,
+                lines: lines,
+                hasTrailingNewline: hasTrailingNewline,
+                jobsHeaderIndex: nil,
+                jobBlocks: []
+            )
         }
 
         let jobBlocks = parseJobBlocks(lines: lines, jobsHeaderIndex: jobsHeaderIndex)
+        // 仅构建一次作业名映射字典，遇到重复作业名时保留首个定义以防崩溃
+        let blocksByName = Dictionary(jobBlocks.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         let hasResolverJob = jobBlocks.contains { $0.name == Self.resolverJobName }
         var matches: [MacOSJobMatch] = []
 
@@ -48,7 +89,7 @@ public struct WorkflowAnalyzer: Sendable {
             if block.name == Self.resolverJobName {
                 continue
             }
-            if let match = analyzeJobBlock(block, allBlocks: jobBlocks, lines: lines) {
+            if let match = analyzeJobBlock(block, blocksByName: blocksByName, lines: lines) {
                 matches.append(match)
             }
         }
@@ -63,10 +104,17 @@ public struct WorkflowAnalyzer: Sendable {
             isManaged = !hasUnmanaged && (hasFileManagedMarker || hasResolverJob || matches.allSatisfy(\.isManaged))
         }
 
-        return WorkflowAnalysisResult(
+        let analysis = WorkflowAnalysisResult(
             isAlreadyManaged: isManaged,
             macOSJobs: matches,
             hasResolverJob: hasResolverJob
+        )
+        return ParsedWorkflow(
+            analysis: analysis,
+            lines: lines,
+            hasTrailingNewline: hasTrailingNewline,
+            jobsHeaderIndex: jobsHeaderIndex,
+            jobBlocks: jobBlocks
         )
     }
 
@@ -171,10 +219,9 @@ public struct WorkflowAnalyzer: Sendable {
         let outputName: String
     }
 
-    private func analyzeJobBlock(_ block: JobBlock, allBlocks: [JobBlock], lines: [String]) -> MacOSJobMatch? {
+    private func analyzeJobBlock(_ block: JobBlock, blocksByName: [String: JobBlock], lines: [String]) -> MacOSJobMatch? {
         var runsOnValue: String?
         var runsOnLineIndex: Int?
-        let matrixHasMacOS = blockContainsMacOSMatrix(block, allBlocks: allBlocks, lines: lines)
 
         for i in block.startLineIndex..<block.endLineIndex {
             let line = lines[i]
@@ -230,7 +277,8 @@ public struct WorkflowAnalyzer: Sendable {
             if isFallbackIdentifier(block.name) {
                 return nil
             }
-            if matrixHasMacOS {
+            // 仅在命中矩阵表达式且非回退作业时按需扫描 matrix 块
+            if blockContainsMacOSMatrix(block, blocksByName: blocksByName, lines: lines) {
                 return MacOSJobMatch(
                     jobName: block.name,
                     originalRunsOn: value,
@@ -330,7 +378,7 @@ public struct WorkflowAnalyzer: Sendable {
         return items
     }
 
-    private func blockContainsMacOSMatrix(_ block: JobBlock, allBlocks: [JobBlock], lines: [String]) -> Bool {
+    private func blockContainsMacOSMatrix(_ block: JobBlock, blocksByName: [String: JobBlock], lines: [String]) -> Bool {
         var inMatrix = false
         var matrixIndent = 0
         var matrixContentLines: [String] = []
@@ -375,7 +423,6 @@ public struct WorkflowAnalyzer: Sendable {
         }
 
         // 2. Dynamic matrix referencing needs.<job>.outputs.<output> (e.g. fromJSON(needs.select-macos-runner.outputs.macos))
-        let blocksByName = Dictionary(uniqueKeysWithValues: allBlocks.map { ($0.name, $0) })
         for content in matrixContentLines {
             let refs = extractAllNeedsOutputs(from: content)
             for ref in refs {
@@ -439,9 +486,8 @@ public struct WorkflowAnalyzer: Sendable {
     }
 
     private func matchesMacOSToken(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        let pattern = #"\b(?:macos|xcode)-[a-z0-9._-]+"#
-        return lower.range(of: pattern, options: .regularExpression) != nil
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        return Self.macOSTokenRegex.firstMatch(in: text, range: nsRange) != nil
     }
 
     private func containsMacOSKeyword(_ identifier: String) -> Bool {
@@ -459,10 +505,8 @@ public struct WorkflowAnalyzer: Sendable {
 
     private func extractStandaloneNeedsOutput(from runsOnValue: String) -> NeedsOutputReference? {
         let unquoted = trimQuotes(runsOnValue)
-        let pattern = #"^\$\{\{\s*(needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+))\s*\}\}$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let nsRange = NSRange(unquoted.startIndex..<unquoted.endIndex, in: unquoted)
-        guard let match = regex.firstMatch(in: unquoted, range: nsRange),
+        guard let match = Self.standaloneNeedsOutputRegex.firstMatch(in: unquoted, range: nsRange),
               let fullRange = Range(match.range(at: 1), in: unquoted),
               let jobRange = Range(match.range(at: 2), in: unquoted),
               let outputRange = Range(match.range(at: 3), in: unquoted) else {
@@ -476,10 +520,8 @@ public struct WorkflowAnalyzer: Sendable {
     }
 
     private func extractAllNeedsOutputs(from text: String) -> [NeedsOutputReference] {
-        let pattern = #"\b(needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+))\b"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.matches(in: text, range: nsRange).compactMap { match in
+        return Self.allNeedsOutputsRegex.matches(in: text, range: nsRange).compactMap { match in
             guard let fullRange = Range(match.range(at: 1), in: text),
                   let jobRange = Range(match.range(at: 2), in: text),
                   let outputRange = Range(match.range(at: 3), in: text) else {
@@ -494,10 +536,8 @@ public struct WorkflowAnalyzer: Sendable {
     }
 
     func extractMatrixVariable(from runsOnValue: String) -> String? {
-        let pattern = #"\$\{\{\s*(matrix\.[A-Za-z0-9_.-]+)\s*\}\}"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let nsRange = NSRange(runsOnValue.startIndex..<runsOnValue.endIndex, in: runsOnValue)
-        guard let match = regex.firstMatch(in: runsOnValue, range: nsRange),
+        guard let match = Self.matrixVariableRegex.firstMatch(in: runsOnValue, range: nsRange),
               let range = Range(match.range(at: 1), in: runsOnValue) else {
             return nil
         }

@@ -220,9 +220,21 @@ public final class StorageManager: Sendable {
         return nil
     }
 
-    public func computeStorageBreakdown(activeRunIDs: Set<String> = []) -> StorageBreakdown {
-        let binariesBytes = directorySize(at: paths.binariesURL)
-        let logsBytes = directorySize(at: paths.logsURL)
+    public func computeStorageBreakdown(
+        activeRunIDs: Set<String> = [],
+        shouldCancel: () -> Bool = { false }
+    ) -> StorageBreakdown {
+        guard !shouldCancel() else {
+            return StorageBreakdown()
+        }
+        let binariesBytes = directorySize(at: paths.binariesURL, shouldCancel: shouldCancel)
+        guard !shouldCancel() else {
+            return StorageBreakdown(runnerBinariesBytes: binariesBytes)
+        }
+        let logsBytes = directorySize(at: paths.logsURL, shouldCancel: shouldCancel)
+        guard !shouldCancel() else {
+            return StorageBreakdown(runnerBinariesBytes: binariesBytes, logsBytes: logsBytes)
+        }
 
         var activeBytes: Int64 = 0
         var reclaimableBytes: Int64 = 0
@@ -235,10 +247,12 @@ public final class StorageManager: Sendable {
             options: [.skipsHiddenFiles]
         ) {
             for url in contents {
+                if shouldCancel() { break }
                 let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
                 guard values?.isDirectory == true else { continue }
                 let runID = url.lastPathComponent
-                let size = directorySize(at: url)
+                let size = directorySize(at: url, shouldCancel: shouldCancel)
+                if shouldCancel() { break }
                 let isActive = activeRunIDs.contains(runID)
                 if isActive {
                     activeBytes += size
@@ -265,7 +279,7 @@ public final class StorageManager: Sendable {
             reclaimableSandboxesBytes: reclaimableBytes,
             logsBytes: logsBytes,
             sandboxes: sandboxes,
-            volumeAvailableBytes: volumeAvailableBytes()
+            volumeAvailableBytes: shouldCancel() ? nil : volumeAvailableBytes()
         )
     }
 
@@ -342,62 +356,121 @@ public final class StorageManager: Sendable {
         reclaimed += pruned.reclaimedBytes
         errors.append(contentsOf: pruned.errors)
 
-        // 2. 收集全部沙箱并区分活跃与非活跃
-        let breakdown = computeStorageBreakdown(activeRunIDs: activeRunIDs)
-        var inactiveSandboxes: [SandboxDirectoryInfo] = []
-        for sb in breakdown.sandboxes {
-            if sb.isActive {
-                skippedActive.append(sb.runID)
-            } else {
-                inactiveSandboxes.append(sb)
+        // 2. 单趟枚举 Sandboxes 目录区分活跃与非活跃沙箱（严格跳过符号链接，防止越界删除）
+        struct SandboxCandidate {
+            let runID: String
+            let url: URL
+            let modifiedAt: Date?
+            var cachedSizeBytes: Int64?
+        }
+
+        var inactiveCandidates: [SandboxCandidate] = []
+        var activeSandboxURLs: [URL] = []
+
+        if let contents = try? fm.contentsOfDirectory(
+            at: paths.sandboxesURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in contents {
+                // 严格使用 POSIX lstat 跳过符号链接，防止越界扫描或删除外部目录
+                guard !Self.isSymbolicLink(atPath: url.path) else { continue }
+                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey, .isSymbolicLinkKey])
+                guard values?.isSymbolicLink != true, values?.isDirectory == true else { continue }
+                let runID = url.lastPathComponent
+                if activeRunIDs.contains(runID) {
+                    skippedActive.append(runID)
+                    activeSandboxURLs.append(url)
+                } else {
+                    inactiveCandidates.append(
+                        SandboxCandidate(
+                            runID: runID,
+                            url: url,
+                            modifiedAt: values?.contentModificationDate,
+                            cachedSizeBytes: nil
+                        )
+                    )
+                }
             }
         }
+
         // 按修改时间升序（最旧优先，LRU）
-        inactiveSandboxes.sort { ($0.modifiedAt ?? .distantPast) < ($1.modifiedAt ?? .distantPast) }
+        inactiveCandidates.sort { ($0.modifiedAt ?? .distantPast) < ($1.modifiedAt ?? .distantPast) }
 
-        var remainingTotal = breakdown.totalBytes - pruned.reclaimedBytes
-        let cutoffDate: Date? = retentionDays > 0
-            ? now.addingTimeInterval(-TimeInterval(retentionDays) * 86_400)
-            : nil
-
-        // 3. 先清理超出保留天数的非活跃沙箱
-        var survivors: [SandboxDirectoryInfo] = []
-        for sb in inactiveSandboxes {
-            let isExpired: Bool
-            if retentionDays <= 0 {
-                isExpired = true
-            } else if let cutoffDate, let modifiedAt = sb.modifiedAt {
-                isExpired = modifiedAt < cutoffDate
-            } else {
-                isExpired = false
-            }
-
-            if isExpired {
+        // 3. 当 retentionDays <= 0（如 preflightDiskSpace）时直接删除全部非活跃沙箱，跳过 binaries/logs/活跃沙箱扫描
+        if retentionDays <= 0 {
+            for candidate in inactiveCandidates {
+                let size = directorySize(at: candidate.url)
                 do {
-                    try fm.removeItem(at: sb.url)
-                    removedSandboxes.append(sb.runID)
-                    reclaimed += sb.sizeBytes
-                    remainingTotal = max(0, remainingTotal - sb.sizeBytes)
+                    try fm.removeItem(at: candidate.url)
+                    removedSandboxes.append(candidate.runID)
+                    reclaimed += size
                 } catch {
-                    errors.append("Failed to remove expired sandbox \(sb.runID): \(error.localizedDescription)")
-                    survivors.append(sb)
+                    errors.append("Failed to remove expired sandbox \(candidate.runID): \(error.localizedDescription)")
+                }
+            }
+            return CleanupResult(
+                removedSandboxIDs: removedSandboxes,
+                skippedActiveSandboxIDs: skippedActive,
+                reclaimedBytes: reclaimed,
+                errors: errors,
+                removedBinaryVersions: removedBinaries
+            )
+        }
+
+        // 4. retentionDays > 0：先清理超出保留天数的非活跃沙箱
+        let cutoffDate = now.addingTimeInterval(-TimeInterval(retentionDays) * 86_400)
+        var survivors: [SandboxCandidate] = []
+        for var candidate in inactiveCandidates {
+            let isExpired = candidate.modifiedAt.map { $0 < cutoffDate } ?? false
+            if isExpired {
+                let size = directorySize(at: candidate.url)
+                do {
+                    try fm.removeItem(at: candidate.url)
+                    removedSandboxes.append(candidate.runID)
+                    reclaimed += size
+                } catch {
+                    errors.append("Failed to remove expired sandbox \(candidate.runID): \(error.localizedDescription)")
+                    candidate.cachedSizeBytes = size
+                    survivors.append(candidate)
                 }
             } else {
-                survivors.append(sb)
+                survivors.append(candidate)
             }
         }
 
-        // 4. 若仍超出 GB 配额上限，按 LRU 顺序继续淘汰剩余非活跃沙箱
-        if maxBudgetBytes >= 0 && remainingTotal > maxBudgetBytes {
-            for sb in survivors {
-                guard remainingTotal > maxBudgetBytes else { break }
-                do {
-                    try fm.removeItem(at: sb.url)
-                    removedSandboxes.append(sb.runID)
-                    reclaimed += sb.sizeBytes
-                    remainingTotal = max(0, remainingTotal - sb.sizeBytes)
-                } catch {
-                    errors.append("Failed to reclaim sandbox \(sb.runID): \(error.localizedDescription)")
+        // 5. 仅当仍有存活非活跃沙箱且启用了配额上限（maxBudgetBytes >= 0）时，按需统计当前真实磁盘占用并按 LRU 淘汰
+        if maxBudgetBytes >= 0 && !survivors.isEmpty {
+            let binariesBytes = directorySize(at: paths.binariesURL)
+            let logsBytes = directorySize(at: paths.logsURL)
+            var activeBytes: Int64 = 0
+            for activeURL in activeSandboxURLs {
+                activeBytes += directorySize(at: activeURL)
+            }
+
+            var survivorSizes: [Int64] = []
+            survivorSizes.reserveCapacity(survivors.count)
+            var totalSurvivorBytes: Int64 = 0
+            for candidate in survivors {
+                let size = candidate.cachedSizeBytes ?? directorySize(at: candidate.url)
+                survivorSizes.append(size)
+                totalSurvivorBytes += size
+            }
+
+            // 此处 binariesURL 已经反映步骤 1 裁剪后的真实体积，不再对 pruned.reclaimedBytes 二次扣减
+            var remainingTotal = binariesBytes + logsBytes + activeBytes + totalSurvivorBytes
+            if remainingTotal > maxBudgetBytes {
+                for (index, candidate) in survivors.enumerated() {
+                    guard remainingTotal > maxBudgetBytes else { break }
+                    let size = survivorSizes[index]
+                    do {
+                        try fm.removeItem(at: candidate.url)
+                        removedSandboxes.append(candidate.runID)
+                        reclaimed += size
+                        remainingTotal = max(0, remainingTotal - size)
+                    } catch {
+                        errors.append("Failed to reclaim sandbox \(candidate.runID): \(error.localizedDescription)")
+                    }
                 }
             }
         }
@@ -571,9 +644,14 @@ public final class StorageManager: Sendable {
 
     public func computeStorageBreakdownAsync(activeRunIDs: Set<String> = []) async -> StorageBreakdown {
         let storage = self
-        return await Task.detached(priority: .utility) {
-            storage.computeStorageBreakdown(activeRunIDs: activeRunIDs)
-        }.value
+        let worker = Task.detached(priority: .utility) {
+            storage.computeStorageBreakdown(activeRunIDs: activeRunIDs, shouldCancel: { Task.isCancelled })
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     @discardableResult
@@ -739,8 +817,9 @@ public final class StorageManager: Sendable {
     }
 
     /// 优先基于 APFS 实际分配块（`totalFileAllocatedSizeKey` / `fileAllocatedSizeKey`）统计体积，
-    /// 在不支持分配块属性的平台上自动回退至逻辑文件大小 `fileSizeKey`。
-    public func directorySize(at url: URL) -> Int64 {
+    /// 在不支持分配块属性的平台上自动回退至逻辑文件大小 `fileSizeKey`，并支持协作式取消提前中止遍历。
+    public func directorySize(at url: URL, shouldCancel: () -> Bool = { false }) -> Int64 {
+        guard !shouldCancel() else { return 0 }
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
@@ -768,6 +847,7 @@ public final class StorageManager: Sendable {
             options: []
         ) {
             for case let fileURL as URL in enumerator {
+                if shouldCancel() { break }
                 if let values = try? fileURL.resourceValues(forKeys: sizeKeys),
                    values.isRegularFile == true,
                    values.isSymbolicLink != true {
@@ -791,10 +871,29 @@ public final class StorageManager: Sendable {
         return 0
     }
 
+    /// 线程安全复用的静态字节格式化器，消除高频 SwiftUI 重绘与并发 actor 调用中的逐次对象堆分配，
+    /// 并确保 macOS 与 Linux 全平台在 0/KB/MB/GB/TB 边界上的输出与原 `ByteCountFormatter` 100% 一致。
+    private final class LockedByteCountFormatter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter: ByteCountFormatter
+
+        init() {
+            let fmt = ByteCountFormatter()
+            fmt.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
+            fmt.countStyle = .file
+            self.formatter = fmt
+        }
+
+        func string(fromByteCount bytes: Int64) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return formatter.string(fromByteCount: bytes)
+        }
+    }
+
+    private static let sharedByteCountFormatter = LockedByteCountFormatter()
+
     public static func formatBytes(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
+        sharedByteCountFormatter.string(fromByteCount: bytes)
     }
 }

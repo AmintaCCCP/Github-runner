@@ -34,6 +34,19 @@ public struct TakeoverPreviewContext: Identifiable {
     public let repository: Repository
     public let workflow: DiscoveredWorkflow
     public let patchResult: WorkflowPatchResult
+    /// 预先按行切分的 Diff 文本，避免 SwiftUI 每次重绘重新切分字符串。
+    public let diffLines: [String]
+
+    public init(
+        repository: Repository,
+        workflow: DiscoveredWorkflow,
+        patchResult: WorkflowPatchResult
+    ) {
+        self.repository = repository
+        self.workflow = workflow
+        self.patchResult = patchResult
+        self.diffLines = patchResult.diff.components(separatedBy: .newlines)
+    }
 }
 
 @MainActor
@@ -42,14 +55,54 @@ public final class LogStore: ObservableObject {
     @Published public var pendingFilter: String?
     public var onRequestClear: (@MainActor () async -> Void)?
 
-    public init() {}
+    private let maxEntries: Int
+    private var lastAppliedRevision: UInt64 = 0
 
-    public func update(_ newEntries: [RunnerLogEntry]) {
-        guard entries != newEntries else { return }
-        entries = newEntries
+    public init(maxEntries: Int = 5000) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    /// 以 O(k) 增量追加方式应用来自协调器的日志增量，避免全量数组拷贝与 O(N) 相等比较。
+    public func applyDelta(_ delta: RunnerLogDelta) {
+        if delta.wasCleared {
+            let trimmed = delta.appendedEntries.count > maxEntries
+                ? Array(delta.appendedEntries.suffix(maxEntries))
+                : delta.appendedEntries
+            entries = trimmed
+            lastAppliedRevision = delta.revision
+            return
+        }
+        guard delta.revision > lastAppliedRevision || lastAppliedRevision == 0 else { return }
+        lastAppliedRevision = delta.revision
+        guard !delta.appendedEntries.isEmpty else { return }
+        if delta.appendedEntries.count >= maxEntries {
+            entries = Array(delta.appendedEntries.suffix(maxEntries))
+        } else {
+            entries.append(contentsOf: delta.appendedEntries)
+            if entries.count > maxEntries {
+                entries.removeFirst(entries.count - maxEntries)
+            }
+        }
+    }
+
+    public func update(_ newEntries: [RunnerLogEntry], revision: UInt64? = nil) {
+        if let revision, revision > 0, revision <= lastAppliedRevision {
+            return
+        }
+        guard entries != newEntries else {
+            if let revision {
+                lastAppliedRevision = revision
+            }
+            return
+        }
+        entries = newEntries.count > maxEntries ? Array(newEntries.suffix(maxEntries)) : newEntries
+        if let revision {
+            lastAppliedRevision = revision
+        }
     }
 
     public func clear() {
+        lastAppliedRevision = 0
         guard !entries.isEmpty else { return }
         entries = []
     }
@@ -62,6 +115,15 @@ public final class LogStore: ObservableObject {
             clear()
         }
     }
+}
+
+private struct SampleSeatbeltCacheKey: Equatable, Sendable {
+    let useSandboxExec: Bool
+    let extraReadPaths: [String]
+    let extraWritePaths: [String]
+    let basePath: String
+    let sandboxesPath: String
+    let binariesPath: String
 }
 
 @MainActor
@@ -112,6 +174,8 @@ public final class AppState: ObservableObject {
     @Published public var storageBreakdown = StorageBreakdown()
     @Published public var lastCleanupResult: CleanupResult?
     @Published public private(set) var isCleaningStorage = false
+    @Published public private(set) var sampleSeatbeltProfile: String = ""
+    @Published public private(set) var isLoadingSampleSeatbeltProfile = false
 
     // 访达自动化权限
     @Published public private(set) var finderAutomationStatus: FinderAutomationStatus = .unknown
@@ -130,6 +194,14 @@ public final class AppState: ObservableObject {
     @Published public var settings: AppSettings {
         didSet {
             saveSettings()
+            if oldValue.useSandboxExec != settings.useSandboxExec
+                || oldValue.extraReadPaths != settings.extraReadPaths
+                || oldValue.extraWritePaths != settings.extraWritePaths {
+                cachedSeatbeltProfileKey = nil
+                if !sampleSeatbeltProfile.isEmpty || isLoadingSampleSeatbeltProfile {
+                    refreshSampleSeatbeltProfileIfNeeded()
+                }
+            }
             if let coordinator {
                 let updated = settings
                 Task { await coordinator.updateSettings(updated) }
@@ -162,6 +234,8 @@ public final class AppState: ObservableObject {
     private var autoResumeTask: Task<Void, Never>?
     private var powerGuardTask: Task<Void, Never>?
     private var repoRefreshTask: Task<Void, Never>?
+    private var seatbeltProfileTask: Task<Void, Never>?
+    private var cachedSeatbeltProfileKey: SampleSeatbeltCacheKey?
 
     private var hasAttemptedLaunchRestore = false
     private var isManualStopping = false
@@ -223,19 +297,56 @@ public final class AppState: ObservableObject {
         storageManager.paths.baseURL.path
     }
 
-    public var sampleSeatbeltProfile: String {
-        let sampleSandbox = storageManager.paths.sandboxesURL.appendingPathComponent("run-example", isDirectory: true)
-        let sampleBinary = storageManager.paths.binariesURL.appendingPathComponent("actions-runner", isDirectory: true)
-        return seatbeltBuilder.buildProfile(
-            for: SeatbeltProfileConfiguration(
-                sandboxRoot: sampleSandbox,
-                runnerBinaryDirectory: sampleBinary,
-                allowNetwork: true,
-                extraReadPaths: settings.extraReadPaths,
-                extraWritePaths: settings.extraWritePaths,
-                appStorageRoot: storageManager.paths.baseURL
-            )
+    private func currentSampleSeatbeltCacheKey() -> SampleSeatbeltCacheKey {
+        SampleSeatbeltCacheKey(
+            useSandboxExec: settings.useSandboxExec,
+            extraReadPaths: settings.extraReadPaths,
+            extraWritePaths: settings.extraWritePaths,
+            basePath: storageManager.paths.baseURL.path,
+            sandboxesPath: storageManager.paths.sandboxesURL.path,
+            binariesPath: storageManager.paths.binariesURL.path
         )
+    }
+
+    /// 按需在后台线程生成并缓存 Seatbelt 示例策略文本，避免视图刷新时在主线程同步执行路径规范化与磁盘探测。
+    public func refreshSampleSeatbeltProfileIfNeeded() {
+        let key = currentSampleSeatbeltCacheKey()
+        if cachedSeatbeltProfileKey == key && !sampleSeatbeltProfile.isEmpty {
+            return
+        }
+
+        seatbeltProfileTask?.cancel()
+        isLoadingSampleSeatbeltProfile = true
+
+        let builder = seatbeltBuilder
+        let sandboxesURL = storageManager.paths.sandboxesURL
+        let binariesURL = storageManager.paths.binariesURL
+        let baseURL = storageManager.paths.baseURL
+        let extraReadPaths = settings.extraReadPaths
+        let extraWritePaths = settings.extraWritePaths
+
+        seatbeltProfileTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let sampleSandbox = sandboxesURL.appendingPathComponent("run-example", isDirectory: true)
+            let sampleBinary = binariesURL.appendingPathComponent("actions-runner", isDirectory: true)
+            let profile = builder.buildProfile(
+                for: SeatbeltProfileConfiguration(
+                    sandboxRoot: sampleSandbox,
+                    runnerBinaryDirectory: sampleBinary,
+                    allowNetwork: true,
+                    extraReadPaths: extraReadPaths,
+                    extraWritePaths: extraWritePaths,
+                    appStorageRoot: baseURL
+                )
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard self.currentSampleSeatbeltCacheKey() == key else { return }
+                self.sampleSeatbeltProfile = profile
+                self.cachedSeatbeltProfileKey = key
+                self.isLoadingSampleSeatbeltProfile = false
+            }
+        }
     }
 
     // MARK: - 导航辅助
@@ -359,6 +470,11 @@ public final class AppState: ObservableObject {
                 networkMonitor: SystemNetworkPathMonitor(),
                 onDemandPollingEnabled: true
             )
+            await newCoordinator.setLogUpdateHandler { [weak self] delta in
+                Task { @MainActor [weak self] in
+                    self?.logStore.applyDelta(delta)
+                }
+            }
             await newCoordinator.setStateChangeHandler { [weak self] snapshot in
                 Task { @MainActor [weak self] in
                     self?.applyCoordinatorSnapshot(snapshot)
@@ -403,6 +519,11 @@ public final class AppState: ObservableObject {
         sleepCycleGeneration &+= 1
         repoRefreshTask?.cancel()
         repoRefreshTask = nil
+        seatbeltProfileTask?.cancel()
+        seatbeltProfileTask = nil
+        cachedSeatbeltProfileKey = nil
+        sampleSeatbeltProfile = ""
+        isLoadingSampleSeatbeltProfile = false
         periodicReclaimTask?.cancel()
         periodicReclaimTask = nil
         powerGuardTask?.cancel()
@@ -483,8 +604,22 @@ public final class AppState: ObservableObject {
             )
             guard !Task.isCancelled, generation == repoRefreshGeneration else { return }
 
-            repoStates = batchResult.states
+            var mergedByID: [Int: RepositoryWorkflowState] = [:]
+            for state in batchResult.states {
+                mergedByID[state.repository.id] = state
+            }
+            // 对部分检查失败的仓库保留既有缓存状态，避免单仓异常导致页面信息丢失
+            for failure in batchResult.failures {
+                if mergedByID[failure.repository.id] == nil, let cached = cachedByID[failure.repository.id] {
+                    mergedByID[failure.repository.id] = cached
+                }
+            }
+            repoStates = WorkflowTakeoverService.sortRepositoryStates(Array(mergedByID.values))
             repoInspectionFailures = batchResult.failures
+            if !batchResult.failures.isEmpty {
+                repoError = "部分仓库（\(batchResult.failures.count) 个）同步失败，已保留本地缓存状态。"
+                repoErrorDetails = batchResult.failures.map { "\($0.repository.fullName)：\($0.errorDescription)" }
+            }
             nextRepoPage = page.nextPage
             hasMoreRepositories = page.hasNextPage
         } catch is CancellationError {
@@ -595,6 +730,44 @@ public final class AppState: ObservableObject {
         }
     }
 
+    /// 仅对发生状态变更的指定仓库执行局部增量刷新，避免全量拉取仓库列表。
+    private func refreshRepositoriesIncrementally(_ repositories: [Repository]) async {
+        guard let takeoverService, !repositories.isEmpty else { return }
+
+        var seenIDs: Set<Int> = []
+        let uniqueTargets = repositories.filter { seenIDs.insert($0.id).inserted }
+        guard !uniqueTargets.isEmpty else { return }
+
+        let generation = repoRefreshGeneration
+        let cachedByID = Dictionary(uniqueKeysWithValues: repoStates.map { ($0.repository.id, $0) })
+        let batchResult = await takeoverService.inspectRepositories(
+            uniqueTargets,
+            cachedStatesByRepoID: cachedByID
+        )
+        guard !Task.isCancelled, generation == repoRefreshGeneration else { return }
+
+        var mergedByID = Dictionary(uniqueKeysWithValues: repoStates.map { ($0.repository.id, $0) })
+        for state in batchResult.states {
+            mergedByID[state.repository.id] = state
+        }
+        repoStates = WorkflowTakeoverService.sortRepositoryStates(Array(mergedByID.values))
+
+        var failuresByID = Dictionary(uniqueKeysWithValues: repoInspectionFailures.map { ($0.id, $0) })
+        for state in batchResult.states {
+            failuresByID.removeValue(forKey: state.repository.id)
+        }
+        for failure in batchResult.failures {
+            failuresByID[failure.id] = failure
+        }
+        repoInspectionFailures = Array(failuresByID.values)
+            .sorted { $0.repository.fullName.lowercased() < $1.repository.fullName.lowercased() }
+
+        if !batchResult.failures.isEmpty {
+            repoError = "部分仓库（\(batchResult.failures.count) 个）增量刷新失败，已保留本地缓存状态。"
+            repoErrorDetails = batchResult.failures.map { "\($0.repository.fullName)：\($0.errorDescription)" }
+        }
+    }
+
     // MARK: - 一次性工作流接管 PR
 
     public func prepareTakeover(repository: Repository, workflow: DiscoveredWorkflow) {
@@ -624,10 +797,11 @@ public final class AppState: ObservableObject {
             let pr = try await takeoverService.createTakeoverPullRequest(
                 repository: preview.repository,
                 workflow: preview.workflow,
-                runnerLabel: settings.runnerLabel
+                runnerLabel: settings.runnerLabel,
+                precomputedPatch: preview.patchResult
             )
             lastCreatedPR = pr
-            await refreshRepositories()
+            await refreshRepositoriesIncrementally([preview.repository])
         } catch {
             let mapped = SemanticCopy.mapError(error, fallback: "创建接管 Pull Request 失败，请检查令牌是否包含 repo 与 workflow 权限。")
             takeoverError = mapped.message
@@ -660,7 +834,7 @@ public final class AppState: ObservableObject {
             }
             do {
                 try await coordinator.enableGlobalSwitch(managedRepositories: managed)
-                await refreshRepositories()
+                await refreshRepositoriesIncrementally(managed)
             } catch is CancellationError {
                 globalSwitchError = "已取消运行器组件下载。"
                 globalSwitchErrorDetails = []
@@ -681,6 +855,9 @@ public final class AppState: ObservableObject {
             isManualStopping = true
             isPowerGuardManuallyOverridden = false
             autoPausedReason = nil
+            let affectedRepos = coordinatorSnapshot.managedRepositories.isEmpty
+                ? managedRepositories
+                : coordinatorSnapshot.managedRepositories
             let hasRunningJobs = coordinatorSnapshot.activeSessions.contains { $0.state == .runningJob }
             if settings.gracefulDrainByDefault && hasRunningJobs {
                 await coordinator.drainAndStop()
@@ -691,7 +868,7 @@ public final class AppState: ObservableObject {
             }
             powerAssertionManager.releaseAssertionIfNeeded()
             isPreventingSleep = false
-            await refreshRepositories()
+            await refreshRepositoriesIncrementally(affectedRepos)
             isManualStopping = false
         }
     }
@@ -705,8 +882,11 @@ public final class AppState: ObservableObject {
         powerGuardTask?.cancel()
         powerAssertionManager.releaseAssertionIfNeeded()
         isPreventingSleep = false
+        let affectedRepos = coordinatorSnapshot.managedRepositories.isEmpty
+            ? managedRepositories
+            : coordinatorSnapshot.managedRepositories
         await coordinator.disableGlobalSwitch()
-        await refreshRepositories()
+        await refreshRepositoriesIncrementally(affectedRepos)
         isManualStopping = false
     }
 
@@ -726,6 +906,7 @@ public final class AppState: ObservableObject {
         isManualStopping = true
         sleepCycleGeneration &+= 1
         repoRefreshTask?.cancel()
+        seatbeltProfileTask?.cancel()
         periodicReclaimTask?.cancel()
         powerGuardTask?.cancel()
         autoResumeTask?.cancel()
@@ -751,7 +932,10 @@ public final class AppState: ObservableObject {
         let activeRunIDs = coordinatorSnapshot.activeRunIDs
         storageRefreshTask?.cancel()
         storageRefreshTask = Task.detached(priority: .utility) { [weak self] in
-            let breakdown = manager.computeStorageBreakdown(activeRunIDs: activeRunIDs)
+            let breakdown = manager.computeStorageBreakdown(
+                activeRunIDs: activeRunIDs,
+                shouldCancel: { Task.isCancelled }
+            )
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -1075,7 +1259,9 @@ public final class AppState: ObservableObject {
     // MARK: - 协调器快照更新与通知派发
 
     private func applyCoordinatorSnapshot(_ snapshot: RunnerCoordinatorSnapshot) {
-        logStore.update(snapshot.logs)
+        if !snapshot.logs.isEmpty {
+            logStore.update(snapshot.logs, revision: snapshot.logRevision)
+        }
 
         // 剥离高频日志与非失败会话的单行 lastMessage，避免编译输出触发整棵 SwiftUI 视图树重绘；
         // 同时完整保留所有健康状态、排空状态、并发槽位、告警信息与下载进度字段。

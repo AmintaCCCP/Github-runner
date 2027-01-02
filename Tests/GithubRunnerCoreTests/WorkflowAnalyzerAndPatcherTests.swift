@@ -976,6 +976,54 @@ final class WorkflowAnalyzerAndPatcherTests: XCTestCase {
         XCTAssertTrue(largeDiff.contains("+needs: resolve-macos-runner"))
         XCTAssertTrue(largeDiff.contains("+runs-on: dynamic-local"))
     }
+
+    func testWorkflowAnalyzerAndPatcherPrecompiledRegexAndStructureReuseEdgeCases() {
+        // 1. 大小写混合的 macOS / Xcode 标签识别与无尾随换行保留
+        let mixedCaseNoTrailingNewline = [
+            "name: Mixed Case",
+            "on: push",
+            "jobs:",
+            "  build-upper:",
+            "    runs-on: MACOS-15",
+            "    steps:",
+            "      - run: echo ok",
+            "  build-xcode:",
+            "    runs-on: Xcode-16",
+            "    steps:",
+            "      - run: echo xcode"
+        ].joined(separator: "\n")
+
+        let mixedAnalysis = analyzer.analyze(yaml: mixedCaseNoTrailingNewline)
+        XCTAssertEqual(mixedAnalysis.macOSJobs.map(\.jobName), ["build-upper", "build-xcode"])
+        let mixedPatched = patcher.patch(yaml: mixedCaseNoTrailingNewline, workflowPath: ".github/workflows/mixed.yml")
+        XCTAssertTrue(mixedPatched.changed)
+        XCTAssertFalse(mixedPatched.patchedContent.hasSuffix("\n"), "原文无尾随换行时补丁结果也不应凭空追加尾随换行")
+
+        // 2. 原文带尾随换行时应保持尾随换行
+        let withTrailingNewline = mixedCaseNoTrailingNewline + "\n"
+        let trailingPatched = patcher.patch(yaml: withTrailingNewline, workflowPath: ".github/workflows/mixed.yml")
+        XCTAssertTrue(trailingPatched.changed)
+        XCTAssertTrue(trailingPatched.patchedContent.hasSuffix("\n"), "原文有尾随换行时补丁结果应保留尾随换行")
+
+        // 3. 重复作业名场景下不应触发字典冲突崩溃（首个定义生效）
+        let duplicateJobYAML = """
+        name: Duplicate Job
+        on: push
+        jobs:
+          build-dup:
+            runs-on: macos-15
+            steps:
+              - run: echo first
+          build-dup:
+            runs-on: ubuntu-latest
+            steps:
+              - run: echo second
+        """
+        let dupAnalysis = analyzer.analyze(yaml: duplicateJobYAML)
+        XCTAssertTrue(dupAnalysis.hasMacOSJobs)
+        let dupPatch = patcher.patch(yaml: duplicateJobYAML, workflowPath: ".github/workflows/dup.yml")
+        XCTAssertTrue(dupPatch.changed)
+    }
 }
 
 final class FakeGitHubAPIClient: GitHubAPIClient, @unchecked Sendable {

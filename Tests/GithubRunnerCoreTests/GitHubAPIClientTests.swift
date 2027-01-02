@@ -67,35 +67,126 @@ final class GitHubAPIClientTests: XCTestCase {
             let method = request.httpMethod ?? ""
             recordedMethods.append("\(method) \(request.url?.path ?? "")")
 
-            if method == "GET" && request.url?.path == "/repos/acme/app/actions/variables/LOCAL_RUNNER_ENABLED" {
+            if method == "PATCH" && request.url?.path == "/repos/acme/app/actions/variables/LOCAL_RUNNER_ENABLED" {
                 if variableExists {
-                    return HTTPResponse(
-                        statusCode: 200,
-                        body: Data(#"{"name":"LOCAL_RUNNER_ENABLED","value":"false"}"#.utf8)
-                    )
+                    return HTTPResponse(statusCode: 204, body: Data())
                 }
-                return HTTPResponse(statusCode: 404, body: Data())
+                return HTTPResponse(statusCode: 404, body: Data(#"{"message":"Not Found"}"#.utf8))
             }
             if method == "POST" && request.url?.path == "/repos/acme/app/actions/variables" {
                 variableExists = true
                 return HTTPResponse(statusCode: 201, body: Data())
             }
-            if method == "PATCH" && request.url?.path == "/repos/acme/app/actions/variables/LOCAL_RUNNER_ENABLED" {
-                return HTTPResponse(statusCode: 204, body: Data())
-            }
             return HTTPResponse(statusCode: 500, body: Data())
         }
 
         let client = DefaultGitHubAPIClient(token: "tok", httpClient: mockHTTP)
+        // 首次变量不存在：PATCH 404 后自动回退 POST 创建
         try await client.upsertActionsVariable(owner: "acme", repo: "app", name: "LOCAL_RUNNER_ENABLED", value: "true")
+        // 二次变量已存在：直接 PATCH 204，仅 1 次请求
         try await client.upsertActionsVariable(owner: "acme", repo: "app", name: "LOCAL_RUNNER_ENABLED", value: "false")
 
         XCTAssertEqual(recordedMethods, [
-            "GET /repos/acme/app/actions/variables/LOCAL_RUNNER_ENABLED",
+            "PATCH /repos/acme/app/actions/variables/LOCAL_RUNNER_ENABLED",
             "POST /repos/acme/app/actions/variables",
-            "GET /repos/acme/app/actions/variables/LOCAL_RUNNER_ENABLED",
             "PATCH /repos/acme/app/actions/variables/LOCAL_RUNNER_ENABLED"
         ])
+    }
+
+    func testUpsertActionsVariableDoesNotFallbackToPostOnNon404Errors() async {
+        let errorCases: [(statusCode: Int, headers: [String: String], body: String)] = [
+            (401, [:], #"{"message":"Bad credentials"}"#),
+            (403, ["X-RateLimit-Remaining": "4999"], #"{"message":"Forbidden"}"#),
+            (429, ["Retry-After": "30"], #"{"message":"Too Many Requests"}"#),
+            (500, [:], #"{"message":"Internal Server Error"}"#)
+        ]
+
+        for testCase in errorCases {
+            var methods: [String] = []
+            let mockHTTP = MockHTTPClient { request in
+                methods.append(request.httpMethod ?? "")
+                return HTTPResponse(
+                    statusCode: testCase.statusCode,
+                    headers: testCase.headers,
+                    body: Data(testCase.body.utf8)
+                )
+            }
+            let client = DefaultGitHubAPIClient(token: "tok", httpClient: mockHTTP)
+            do {
+                try await client.upsertActionsVariable(
+                    owner: "acme",
+                    repo: "app",
+                    name: "LOCAL_RUNNER_ENABLED",
+                    value: "true"
+                )
+                XCTFail("期望状态码 \(testCase.statusCode) 抛出错误")
+            } catch let apiError as GitHubAPIError {
+                switch testCase.statusCode {
+                case 401:
+                    XCTAssertEqual(apiError, .unauthorized)
+                case 403, 500:
+                    if case .httpError(let code, _) = apiError {
+                        XCTAssertEqual(code, testCase.statusCode)
+                    } else {
+                        XCTFail("期望 httpError(\(testCase.statusCode))，实际为 \(apiError)")
+                    }
+                case 429:
+                    if case .rateLimited(let code, _, _, _) = apiError {
+                        XCTAssertEqual(code, 429)
+                    } else {
+                        XCTFail("期望 rateLimited(429)，实际为 \(apiError)")
+                    }
+                default:
+                    break
+                }
+            } catch {
+                XCTFail("意外错误类型: \(error)")
+            }
+            XCTAssertEqual(methods, ["PATCH"], "非 404 错误（状态码 \(testCase.statusCode)）绝不能回退调用 POST")
+        }
+    }
+
+    func testUpsertActionsVariableConcurrentBatchUsesSinglePatchPerExistingRepo() async throws {
+        final class RequestCounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _methods: [String] = []
+
+            func record(_ method: String) {
+                lock.lock()
+                _methods.append(method)
+                lock.unlock()
+            }
+
+            var methods: [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return _methods
+            }
+        }
+
+        let counter = RequestCounterBox()
+        let mockHTTP = MockHTTPClient { request in
+            counter.record(request.httpMethod ?? "")
+            return HTTPResponse(statusCode: 204, body: Data())
+        }
+        let client = DefaultGitHubAPIClient(token: "tok", httpClient: mockHTTP)
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for idx in 1...10 {
+                group.addTask {
+                    try await client.upsertActionsVariable(
+                        owner: "acme",
+                        repo: "repo-\(idx)",
+                        name: "LOCAL_RUNNER_ENABLED",
+                        value: "true"
+                    )
+                }
+            }
+            try await group.waitForAll()
+        }
+
+        XCTAssertEqual(counter.methods.count, 10, "10 个已存在变量的仓库并发切换应仅发出 10 次 PATCH 请求")
+        XCTAssertTrue(counter.methods.allSatisfy { $0 == "PATCH" })
     }
 
     func testRegistrationAndRemoveTokenEndpoints() async throws {

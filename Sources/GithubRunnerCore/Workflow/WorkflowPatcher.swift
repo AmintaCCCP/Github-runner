@@ -35,9 +35,11 @@ public struct WorkflowPatcher: Sendable {
         runnerLabel: String = AppSettings.defaultRunnerLabel,
         includeDiff: Bool = true
     ) -> WorkflowPatchResult {
-        let analysis = analyzer.analyze(yaml: yaml)
+        // 单次解析并复用行数组与作业块结构，消除二次切行与重复块扫描
+        let parsed = analyzer.analyzeWithStructure(yaml: yaml)
+        let analysis = parsed.analysis
         let targetJobs = analysis.unmanagedMacOSJobs
-        guard !analysis.isAlreadyManaged, !targetJobs.isEmpty else {
+        guard !analysis.isAlreadyManaged, !targetJobs.isEmpty, let jobsHeaderIndex = parsed.jobsHeaderIndex else {
             return WorkflowPatchResult(
                 originalContent: yaml,
                 patchedContent: yaml,
@@ -47,27 +49,14 @@ public struct WorkflowPatcher: Sendable {
             )
         }
 
-        let hasTrailingNewline = yaml.hasSuffix("\n")
-        var lines = yaml.components(separatedBy: .newlines)
-        if hasTrailingNewline && lines.last == "" {
-            lines.removeLast()
-        }
-
-        guard let jobsHeaderIndex = analyzer.findTopLevelJobsIndex(in: lines) else {
-            return WorkflowPatchResult(
-                originalContent: yaml,
-                patchedContent: yaml,
-                changed: false,
-                patchedJobNames: [],
-                diff: ""
-            )
-        }
+        let hasTrailingNewline = parsed.hasTrailingNewline
+        var lines = parsed.lines
 
         // 入口强制校验运行器标签，非法值安全回退为默认标签
         let safeRunnerLabel = RunnerLabelPolicy.sanitizedOrDefault(runnerLabel)
 
-        let jobBlocks = analyzer.parseJobBlocks(lines: lines, jobsHeaderIndex: jobsHeaderIndex)
-        let matchedByName = Dictionary(uniqueKeysWithValues: targetJobs.map { ($0.jobName, $0) })
+        let jobBlocks = parsed.jobBlocks
+        let matchedByName = Dictionary(targetJobs.map { ($0.jobName, $0) }, uniquingKeysWith: { first, _ in first })
         let jobIndent = jobBlocks.first?.jobIndent ?? 2
 
         // Apply edits bottom-to-top so line indices remain valid
