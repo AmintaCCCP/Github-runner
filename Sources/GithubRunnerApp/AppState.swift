@@ -212,7 +212,8 @@ public final class AppState: ObservableObject {
                 runnerBinaryDirectory: sampleBinary,
                 allowNetwork: true,
                 extraReadPaths: settings.extraReadPaths,
-                extraWritePaths: settings.extraWritePaths
+                extraWritePaths: settings.extraWritePaths,
+                appStorageRoot: storageManager.paths.baseURL
             )
         )
     }

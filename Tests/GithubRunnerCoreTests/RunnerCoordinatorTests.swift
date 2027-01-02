@@ -1,4 +1,9 @@
 import XCTest
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 @testable import GithubRunnerCore
 
 final class RunnerCoordinatorTests: XCTestCase {
@@ -1168,7 +1173,7 @@ final class RunnerCoordinatorTests: XCTestCase {
 
         let exported = try await coordinator.exportLogs(forRunID: completed.runID)
         XCTAssertTrue(exported.contains("Running job: build-mac"))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: storageManager.logFileURL(for: completed.runID).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try storageManager.logFileURL(for: completed.runID).path))
 
         // 等待后台历史落盘后，新建 Coordinator 验证重载
         let historyDeadline = Date().addingTimeInterval(2.0)
@@ -1186,6 +1191,161 @@ final class RunnerCoordinatorTests: XCTestCase {
         XCTAssertEqual(reloadedSnap.completedJobs.first?.runID, completed.runID)
 
         await coordinator.disableGlobalSwitch()
+    }
+
+    func testStartupReconciliationBlocksInvalidRunIDsAndUnverifiedProcessGroups() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerReconcileSecurityTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fm = FileManager.default
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+        let storageManager = StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB })
+        let repo = makeRepo(id: 902, name: "secure-reconcile-repo")
+
+        // 1. 创建位于 Sandboxes 之外的哨兵目录，以及 Sandboxes 内指向它的符号链接
+        let sentinelDir = tempBase.appendingPathComponent("sentinel-outside", isDirectory: true)
+        try fm.createDirectory(at: sentinelDir, withIntermediateDirectories: true)
+        let sentinelFile = sentinelDir.appendingPathComponent("protected.txt")
+        try Data("protected".utf8).write(to: sentinelFile)
+
+        let symlinkSandbox = paths.sandboxesURL.appendingPathComponent("run-symlink-victim", isDirectory: true)
+        try fm.createSymbolicLink(at: symlinkSandbox, withDestinationURL: sentinelDir)
+
+        // 2. 创建两个合法孤儿沙箱：一个归属校验失败（模拟 PID 复用），一个归属校验通过
+        let foreignSandbox = paths.sandboxesURL.appendingPathComponent("run-foreign-pgid", isDirectory: true)
+        let ownedSandbox = paths.sandboxesURL.appendingPathComponent("run-owned-pgid", isDirectory: true)
+        try fm.createDirectory(at: foreignSandbox, withIntermediateDirectories: true)
+        try fm.createDirectory(at: ownedSandbox, withIntermediateDirectories: true)
+
+        let invalidEntryPGID: Int32 = 42_424
+        let foreignPGID: Int32 = 43_434
+        let ownedPGID: Int32 = 44_444
+
+        storageManager.saveRunManifest(
+            RunnerRunManifest(
+                enabledRepositories: [repo.fullName],
+                activeEntries: [
+                    RunnerRunManifestEntry(
+                        runID: "../sentinel-outside",
+                        repositoryFullName: repo.fullName,
+                        runnerName: "mac-local-evil",
+                        processGroupID: invalidEntryPGID
+                    ),
+                    RunnerRunManifestEntry(
+                        runID: "run-foreign-pgid",
+                        repositoryFullName: repo.fullName,
+                        runnerName: "mac-local-foreign",
+                        processGroupID: foreignPGID
+                    ),
+                    RunnerRunManifestEntry(
+                        runID: "run-owned-pgid",
+                        repositoryFullName: repo.fullName,
+                        runnerName: "mac-local-owned",
+                        processGroupID: ownedPGID
+                    ),
+                    RunnerRunManifestEntry(
+                        runID: "run-symlink-victim",
+                        repositoryFullName: repo.fullName,
+                        runnerName: "mac-local-symlink",
+                        processGroupID: nil
+                    )
+                ]
+            )
+        )
+
+        final class RecordedSignalBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [(pgid: Int32, signal: Int32)] = []
+
+            func append(pgid: Int32, signal: Int32) {
+                lock.withLock {
+                    storage.append((pgid: pgid, signal: signal))
+                }
+            }
+
+            func snapshot() -> [(pgid: Int32, signal: Int32)] {
+                lock.withLock { storage }
+            }
+        }
+
+        let signalBox = RecordedSignalBox()
+        let api = ConfigurableGitHubAPIClient()
+
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: storageManager,
+            settings: AppSettings(autoCleanupAfterJob: true),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0,
+            processGroupOwnershipVerifier: { pgid, entry in
+                pgid == ownedPGID && entry.runID == "run-owned-pgid"
+            },
+            processGroupSignalSender: { pgid, sig in
+                signalBox.append(pgid: pgid, signal: sig)
+                return 0
+            }
+        )
+
+        await coordinator.reconcileOnStartup(managedRepositories: [repo])
+
+        let recordedSignals = signalBox.snapshot()
+        // 仅已通过归属验证的 ownedPGID 会收到探测与 SIGTERM，非 runner 与非法 runID 进程组绝不收到 SIGTERM
+        XCTAssertFalse(recordedSignals.contains { $0.pgid == invalidEntryPGID }, "非法 runID 条目不应触发任何进程信号")
+        XCTAssertFalse(recordedSignals.contains { $0.pgid == foreignPGID }, "未通过进程归属校验的非 runner 进程组不应收到 SIGTERM")
+        XCTAssertTrue(recordedSignals.contains { $0.pgid == ownedPGID && $0.signal == SIGTERM }, "已通过归属校验的孤儿 runner 进程组应收到 SIGTERM")
+
+        // 外部哨兵目录必须完好无损；合法孤儿沙箱已被清理
+        XCTAssertTrue(fm.fileExists(atPath: sentinelFile.path), "外部哨兵目录绝不能被路径穿越或符号链接删除")
+        XCTAssertFalse(fm.fileExists(atPath: foreignSandbox.path))
+        XCTAssertFalse(fm.fileExists(atPath: ownedSandbox.path))
+
+        // 校验警告日志均已记录
+        let snap = await coordinator.snapshot()
+        XCTAssertTrue(
+            snap.logs.contains { $0.level == .warning && $0.message.contains("../sentinel-outside") },
+            "应记录被丢弃的非法 runID 警告日志"
+        )
+        XCTAssertTrue(
+            snap.logs.contains { $0.level == .warning && $0.message.contains("\(foreignPGID)") },
+            "应记录拒绝向未验证进程组发送 SIGTERM 的警告日志"
+        )
+
+        // 校验进程归属路径匹配逻辑
+        let expectedSandbox = paths.sandboxesURL.appendingPathComponent("run-check-1", isDirectory: true).path
+        XCTAssertTrue(
+            RunnerCoordinator.matchesRunnerProcess(
+                executablePath: "\(expectedSandbox)/runner/bin/Runner.Listener",
+                arguments: ["\(expectedSandbox)/runner/bin/Runner.Listener", "run"],
+                expectedSandboxPath: expectedSandbox
+            )
+        )
+        XCTAssertTrue(
+            RunnerCoordinator.matchesRunnerProcess(
+                executablePath: "/usr/bin/sandbox-exec",
+                arguments: ["sandbox-exec", "-f", "\(expectedSandbox)/profile.sb", "\(expectedSandbox)/runner/run.sh"],
+                expectedSandboxPath: expectedSandbox
+            )
+        )
+        XCTAssertFalse(
+            RunnerCoordinator.matchesRunnerProcess(
+                executablePath: "/Applications/Safari.app/Contents/MacOS/Safari",
+                arguments: ["/Applications/Safari.app/Contents/MacOS/Safari"],
+                expectedSandboxPath: expectedSandbox
+            )
+        )
+        XCTAssertFalse(
+            RunnerCoordinator.matchesRunnerProcess(
+                executablePath: "/bin/sh",
+                arguments: ["/bin/sh", "\(paths.sandboxesURL.path)/run-other/runner/run.sh"],
+                expectedSandboxPath: expectedSandbox
+            )
+        )
     }
 
     private func makeFakeBinaryDir(under paths: AppStoragePaths) throws -> URL {

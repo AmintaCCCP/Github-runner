@@ -1,4 +1,27 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+/// 存储路径与运行标识安全校验错误。
+public enum StorageSecurityError: Error, LocalizedError, Equatable, Sendable {
+    case invalidRunID(String)
+    case pathTraversalDetected(runID: String, resolvedPath: String, allowedBasePath: String)
+    case symlinkTargetNotAllowed(runID: String, path: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidRunID(let runID):
+            return "非法的运行标识（runID）：\"\(runID)\"。仅允许以字母或数字开头、长度不超过 128 且仅包含字母、数字、点号、下划线与连字符的单段标识符。"
+        case .pathTraversalDetected(let runID, let resolvedPath, let allowedBasePath):
+            return "检测到路径越界风险（runID: \(runID)）：解析路径 \(resolvedPath) 超出允许目录 \(allowedBasePath)。"
+        case .symlinkTargetNotAllowed(let runID, let path):
+            return "拒绝删除符号链接目标（runID: \(runID)）：\(path) 为符号链接，已阻止以防越界删除外部目录。"
+        }
+    }
+}
 
 public struct AppStoragePaths: Equatable, Sendable {
     public let baseURL: URL
@@ -49,6 +72,113 @@ public struct DiskSpacePreflightResult: Equatable, Sendable {
 public final class StorageManager: Sendable {
     public static let bytesPerGiB: Int64 = 1_073_741_824
     public static let defaultMinFreeDiskSpaceBytes: Int64 = 5 * bytesPerGiB
+    public static let maxRunIDLength: Int = 128
+
+    /// 校验运行标识是否为单段安全标识符（匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`，显式拒绝空串、`.`、`..`、`/`、`\` 与 NUL）。
+    public static func isValidRunID(_ runID: String) -> Bool {
+        guard !runID.isEmpty,
+              runID.count <= maxRunIDLength,
+              runID != ".",
+              runID != "..",
+              !runID.contains("/"),
+              !runID.contains("\\"),
+              !runID.contains("\0") else {
+            return false
+        }
+
+        let scalars = runID.unicodeScalars
+        guard let first = scalars.first, isASCIIAlphanumeric(first) else {
+            return false
+        }
+        for scalar in scalars.dropFirst() {
+            let valid = isASCIIAlphanumeric(scalar)
+                || scalar == "."
+                || scalar == "_"
+                || scalar == "-"
+            if !valid {
+                return false
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    public static func validateRunID(_ runID: String) throws -> String {
+        guard isValidRunID(runID) else {
+            throw StorageSecurityError.invalidRunID(runID)
+        }
+        return runID
+    }
+
+    /// 校验 `runID` 并解析位于 `baseDirectory` 之内的安全子路径，防止路径穿越或符号链接逃逸。
+    public static func resolvedPath(
+        forRunID runID: String,
+        under baseDirectory: URL,
+        isDirectory: Bool = true,
+        pathExtension: String? = nil
+    ) throws -> URL {
+        let validated = try validateRunID(runID)
+        let componentName: String
+        if let pathExtension, !pathExtension.isEmpty {
+            componentName = "\(validated).\(pathExtension)"
+        } else {
+            componentName = validated
+        }
+
+        let candidateURL = baseDirectory.appendingPathComponent(componentName, isDirectory: isDirectory)
+        let standardizedBase = normalizePathWithoutTrailingSlash(baseDirectory.standardizedFileURL.path)
+        let standardizedCandidate = normalizePathWithoutTrailingSlash(candidateURL.standardizedFileURL.path)
+        guard isStrictChildPath(standardizedCandidate, of: standardizedBase) else {
+            throw StorageSecurityError.pathTraversalDetected(
+                runID: runID,
+                resolvedPath: standardizedCandidate,
+                allowedBasePath: standardizedBase
+            )
+        }
+
+        let resolvedBase = normalizePathWithoutTrailingSlash(baseDirectory.resolvingSymlinksInPath().standardizedFileURL.path)
+        let resolvedCandidate = normalizePathWithoutTrailingSlash(candidateURL.resolvingSymlinksInPath().standardizedFileURL.path)
+        guard isStrictChildPath(resolvedCandidate, of: resolvedBase) else {
+            throw StorageSecurityError.pathTraversalDetected(
+                runID: runID,
+                resolvedPath: resolvedCandidate,
+                allowedBasePath: resolvedBase
+            )
+        }
+
+        return candidateURL
+    }
+
+    /// 使用 POSIX `lstat` 检测路径自身是否为符号链接（不跟随链接目标）。
+    public static func isSymbolicLink(atPath path: String) -> Bool {
+        #if canImport(Darwin) || canImport(Glibc)
+        var status = stat()
+        guard lstat(path, &status) == 0 else {
+            return false
+        }
+        return (status.st_mode & S_IFMT) == S_IFLNK
+        #else
+        return false
+        #endif
+    }
+
+    private static func isASCIIAlphanumeric(_ scalar: UnicodeScalar) -> Bool {
+        let value = scalar.value
+        return (value >= 0x30 && value <= 0x39)
+            || (value >= 0x41 && value <= 0x5A)
+            || (value >= 0x61 && value <= 0x7A)
+    }
+
+    private static func normalizePathWithoutTrailingSlash(_ path: String) -> String {
+        path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+    }
+
+    private static func isStrictChildPath(_ candidate: String, of base: String) -> Bool {
+        if base == "/" {
+            return candidate.count > 1 && candidate.hasPrefix("/")
+        }
+        return candidate.hasPrefix(base + "/")
+    }
 
     public let paths: AppStoragePaths
     private let volumeAvailableBytesProvider: (@Sendable () -> Int64?)?
@@ -415,9 +545,18 @@ public final class StorageManager: Sendable {
     }
 
     public func removeSandbox(runID: String) throws {
-        let target = paths.sandboxesURL.appendingPathComponent(runID, isDirectory: true)
-        if FileManager.default.fileExists(atPath: target.path) {
-            try FileManager.default.removeItem(at: target)
+        let validated = try Self.validateRunID(runID)
+        let rawTarget = paths.sandboxesURL.appendingPathComponent(validated, isDirectory: true)
+        if Self.isSymbolicLink(atPath: rawTarget.path) {
+            throw StorageSecurityError.symlinkTargetNotAllowed(runID: runID, path: rawTarget.path)
+        }
+        let safeTarget = try Self.resolvedPath(
+            forRunID: validated,
+            under: paths.sandboxesURL,
+            isDirectory: true
+        )
+        if FileManager.default.fileExists(atPath: safeTarget.path) {
+            try FileManager.default.removeItem(at: safeTarget)
         }
     }
 
@@ -470,8 +609,13 @@ public final class StorageManager: Sendable {
 
     // MARK: - 按运行 ID 日志文件、轮转与状态持久化
 
-    public func logFileURL(for runID: String) -> URL {
-        paths.logsURL.appendingPathComponent("\(runID).log", isDirectory: false)
+    public func logFileURL(for runID: String) throws -> URL {
+        try Self.resolvedPath(
+            forRunID: runID,
+            under: paths.logsURL,
+            isDirectory: false,
+            pathExtension: "log"
+        )
     }
 
     public var completedJobsFileURL: URL {
@@ -566,11 +710,28 @@ public final class StorageManager: Sendable {
         }
     }
 
-    public func loadRunManifest() -> RunnerRunManifest? {
+    /// 读取启动对账清单并过滤含非法 `runID` 的条目，同时返回被丢弃的非法 `runID` 列表以供记录警告日志。
+    public func loadRunManifestWithDroppedCount() -> (manifest: RunnerRunManifest, droppedInvalidRunIDs: [String])? {
         guard let data = try? Data(contentsOf: runManifestFileURL) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(RunnerRunManifest.self, from: data)
+        guard var manifest = try? decoder.decode(RunnerRunManifest.self, from: data) else { return nil }
+
+        var validEntries: [RunnerRunManifestEntry] = []
+        var droppedInvalidRunIDs: [String] = []
+        for entry in manifest.activeEntries {
+            if Self.isValidRunID(entry.runID) {
+                validEntries.append(entry)
+            } else {
+                droppedInvalidRunIDs.append(entry.runID)
+            }
+        }
+        manifest.activeEntries = validEntries
+        return (manifest, droppedInvalidRunIDs)
+    }
+
+    public func loadRunManifest() -> RunnerRunManifest? {
+        loadRunManifestWithDroppedCount()?.manifest
     }
 
     public func clearRunManifest() {

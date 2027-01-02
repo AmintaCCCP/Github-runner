@@ -143,7 +143,11 @@ public struct SandboxEnvironmentBuilder: Sendable {
     """
 
     public func createSandbox(under sandboxesBaseURL: URL, runID: String) throws -> SandboxLayout {
-        let rootURL = sandboxesBaseURL.appendingPathComponent(runID, isDirectory: true)
+        let rootURL = try StorageManager.resolvedPath(
+            forRunID: runID,
+            under: sandboxesBaseURL,
+            isDirectory: true
+        )
         let layout = SandboxLayout(rootURL: rootURL, runID: runID)
         let fm = FileManager.default
         for directory in layout.allDirectories {

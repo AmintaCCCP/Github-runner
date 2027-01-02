@@ -12,6 +12,7 @@ public struct SeatbeltProfileConfiguration: Equatable, Sendable {
     public let allowNetwork: Bool
     public let extraReadPaths: [String]
     public let extraWritePaths: [String]
+    public let appStorageRoot: URL?
 
     public init(
         sandboxRoot: URL,
@@ -19,7 +20,8 @@ public struct SeatbeltProfileConfiguration: Equatable, Sendable {
         hostHomeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         allowNetwork: Bool = true,
         extraReadPaths: [String] = [],
-        extraWritePaths: [String] = []
+        extraWritePaths: [String] = [],
+        appStorageRoot: URL? = nil
     ) {
         self.sandboxRoot = sandboxRoot
         self.runnerBinaryDirectory = runnerBinaryDirectory
@@ -27,6 +29,7 @@ public struct SeatbeltProfileConfiguration: Equatable, Sendable {
         self.allowNetwork = allowNetwork
         self.extraReadPaths = extraReadPaths
         self.extraWritePaths = extraWritePaths
+        self.appStorageRoot = appStorageRoot
     }
 }
 
@@ -44,27 +47,36 @@ public struct SeatbeltProfileBuilder: Sendable {
         "Music"
     ]
 
-    /// 额外受保护的宿主机敏感凭证子目录（禁止读取与写入）。
+    /// 额外受保护的宿主机敏感凭证与开发配置子目录（禁止读取与写入）。
     public static let protectedCredentialSubdirectories: [String] = [
         "Library/Keychains",
         ".config/gh",
-        ".docker"
+        ".config/git",
+        ".config/gcloud",
+        ".docker",
+        ".azure"
     ]
 
-    /// 宿主机持久化启动目录（禁止写入）。
+    /// 宿主机持久化启动与偏好设置目录（禁止写入）。
     public static let protectedPersistenceSubdirectories: [String] = [
-        "Library/LaunchAgents"
+        "Library/LaunchAgents",
+        "Library/Preferences"
     ]
 
-    /// 宿主机敏感凭证单文件（禁止读取与写入）。
+    /// 宿主机敏感凭证与本应用偏好设置单文件（禁止读取与写入）。
     public static let protectedCredentialFiles: [String] = [
         ".netrc",
         ".git-credentials",
         ".npmrc",
-        ".pypirc"
+        ".pypirc",
+        "Library/Preferences/com.amintacccp.github-runner.plist",
+        ".cargo/credentials.toml",
+        ".gem/credentials",
+        ".m2/settings.xml",
+        ".gradle/gradle.properties"
     ]
 
-    /// 常见 Shell 启动配置文件（禁止写入以防持久化注入）。
+    /// 常见 Shell 启动与宿主机 Git 配置文件（禁止写入以防持久化注入）。
     public static let protectedShellConfigFiles: [String] = [
         ".zshrc",
         ".zshenv",
@@ -72,7 +84,8 @@ public struct SeatbeltProfileBuilder: Sendable {
         ".zlogin",
         ".bashrc",
         ".bash_profile",
-        ".profile"
+        ".profile",
+        ".gitconfig"
     ]
 
     public static let protectedSystemDirectories: [String] = [
@@ -88,16 +101,21 @@ public struct SeatbeltProfileBuilder: Sendable {
     public init() {}
 
     public func buildProfile(for config: SeatbeltProfileConfiguration) -> String {
+        let appStorageRoot = resolveAppStorageRoot(for: config)
         let sandboxPaths = standardizedAndResolvedPaths(for: config.sandboxRoot)
         let runnerPaths = standardizedAndResolvedPaths(for: config.runnerBinaryDirectory)
-        let deniedReadDirs = buildDeniedReadDirectories(hostHomeDirectory: config.hostHomeDirectory)
+        let deniedReadDirs = buildDeniedReadDirectories(
+            hostHomeDirectory: config.hostHomeDirectory,
+            appStorageRoot: appStorageRoot
+        )
         let deniedReadFiles = buildHostHomeFiles(
             hostHomeDirectory: config.hostHomeDirectory,
             filenames: Self.protectedCredentialFiles
         )
         let deniedWriteDirs = buildDeniedWritePaths(
             hostHomeDirectory: config.hostHomeDirectory,
-            runnerBinaryDirectory: config.runnerBinaryDirectory
+            runnerBinaryDirectory: config.runnerBinaryDirectory,
+            appStorageRoot: appStorageRoot
         )
         let deniedWriteFiles = buildHostHomeFiles(
             hostHomeDirectory: config.hostHomeDirectory,
@@ -254,14 +272,52 @@ public struct SeatbeltProfileBuilder: Sendable {
         return result
     }
 
-    private func buildDeniedReadDirectories(hostHomeDirectory: URL) -> [String] {
-        buildHostHomeSubdirectories(
+    /// 解析应用存储根目录：优先使用显式传入的 `appStorageRoot`，否则在 `sandboxRoot` 父目录名为 `Sandboxes` 时自动推导其上一级目录。
+    private func resolveAppStorageRoot(for config: SeatbeltProfileConfiguration) -> URL? {
+        if let explicitRoot = config.appStorageRoot {
+            return explicitRoot
+        }
+        let parent = config.sandboxRoot.standardizedFileURL.deletingLastPathComponent()
+        if parent.lastPathComponent == "Sandboxes" {
+            return parent.deletingLastPathComponent()
+        }
+        return nil
+    }
+
+    private func buildDeniedReadDirectories(hostHomeDirectory: URL, appStorageRoot: URL?) -> [String] {
+        var seen: Set<String> = []
+        var paths: [String] = []
+
+        func appendUnique(_ path: String) {
+            if seen.insert(path).inserted {
+                paths.append(path)
+            }
+        }
+
+        let homeDirs = buildHostHomeSubdirectories(
             hostHomeDirectory: hostHomeDirectory,
             subdirectories: Self.protectedHomeSubdirectories + Self.protectedCredentialSubdirectories
         )
+        for path in homeDirs {
+            appendUnique(path)
+        }
+
+        // 拒绝读取整个应用数据根目录（隔离 run-manifest.json、completed-jobs.json、Logs/ 与其他并发沙箱），
+        // 后续在 (allow file-read* ...) 中利用最后匹配生效语义仅放行当前 sandboxRoot 与 runnerBinaryDirectory。
+        if let appStorageRoot {
+            for path in standardizedAndResolvedPaths(for: appStorageRoot) {
+                appendUnique(path)
+            }
+        }
+
+        return paths
     }
 
-    private func buildDeniedWritePaths(hostHomeDirectory: URL, runnerBinaryDirectory: URL) -> [String] {
+    private func buildDeniedWritePaths(
+        hostHomeDirectory: URL,
+        runnerBinaryDirectory: URL,
+        appStorageRoot: URL?
+    ) -> [String] {
         var seen: Set<String> = []
         var paths: [String] = []
 
@@ -279,6 +335,13 @@ public struct SeatbeltProfileBuilder: Sendable {
         )
         for path in homeDirs {
             appendUnique(path)
+        }
+
+        // 拒绝写入整个应用数据根目录，后续在 (allow file-write* ...) 中仅放行当前 sandboxRoot。
+        if let appStorageRoot {
+            for path in standardizedAndResolvedPaths(for: appStorageRoot) {
+                appendUnique(path)
+            }
         }
 
         // 禁止写入共享 runner 二进制缓存目录及其父级 Binaries 目录

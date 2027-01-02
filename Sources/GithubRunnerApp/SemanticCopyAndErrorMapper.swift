@@ -114,12 +114,12 @@ public struct PresentableError: Equatable, Sendable {
 public enum SemanticCopy {
     // MARK: - 沙盒与权限统一说明文案
 
-    public static let sandboxToggleTitle = "启用系统写入隔离保护（可选）"
-    public static let sandboxToggleHelp = "开启后使用 macOS 系统沙盒限制构建任务写入个人文件夹、凭证目录和系统目录。"
-    public static let sandboxSummaryDescription = "独立运行目录与构建缓存隔离始终生效。开启可选写入保护后，会阻止作业写入个人目录、凭证目录与核心系统目录（默认策略不限制读取权限），同时可能影响需要控制访达的磁盘镜像（DMG）打包流程。"
-    public static let sandboxBoundaryHonestNotice = "保护边界说明：当前宽松黑名单策略仅阻止向敏感凭证目录（~/.ssh、~/.gnupg、~/.aws、~/.kube）、个人目录及系统核心目录写入文件，并不会拦截读取操作，以确保常见编译与签名工具链正常运行。"
+    public static let sandboxToggleTitle = "启用系统沙箱隔离保护（推荐）"
+    public static let sandboxToggleHelp = "开启后使用 macOS Seatbelt 沙盒隔离应用控制面、偏好设置、敏感凭证与宿主机配置目录。"
+    public static let sandboxSummaryDescription = "独立运行目录与构建缓存隔离始终生效。开启 Seatbelt 沙箱保护后，会阻止作业读写应用控制面与其他并发沙箱、拦截读取和写入常见敏感凭证及本应用偏好设置，并禁止写入个人目录、偏好设置目录、Shell/Git 配置与系统核心目录；同时可能影响需要控制访达的磁盘镜像（DMG）打包流程。"
+    public static let sandboxBoundaryHonestNotice = "保护边界说明：当前策略基于宽松黑名单模型，拒绝读写应用数据根目录（~/Library/Caches/GithubRunner，仅放行当前运行沙箱读写与运行器二进制只读）、敏感凭证与配置（~/.ssh、~/.gnupg、~/.aws、~/.kube、~/Library/Keychains、~/.config/gh、~/.config/git、~/.config/gcloud、~/.docker、~/.azure、~/.netrc、~/.git-credentials、~/.npmrc、~/.pypirc、~/.cargo/credentials.toml、~/.gem/credentials、~/.m2/settings.xml、~/.gradle/gradle.properties 及 ~/Library/Preferences/com.amintacccp.github-runner.plist），并拒绝写入个人目录、~/Library/Preferences、~/Library/LaunchAgents、~/.gitconfig、Shell 启动脚本及系统核心目录，同时限制跨进程信息探测；保留系统编译与签名工具链的正常只读访问。"
     public static let sandboxTechnicalDisclosureTitle = "技术详情与策略预览"
-    public static let sandboxTechnicalNote = "底层通过 macOS Seatbelt（sandbox-exec）执行写保护策略；开启后系统会拦截 AppleScript（osascript）与访达 AppleEvents 调用，从而影响 create-dmg 或 Tauri bundle_dmg.sh 等镜像打包脚本。"
+    public static let sandboxTechnicalNote = "底层通过 macOS Seatbelt（sandbox-exec）执行隔离策略，包含控制面与同级沙箱隔离、敏感凭证读写拦截、策略与运行器脚本防篡改及跨进程信息隔离；开启后系统会拦截 AppleScript（osascript）与访达 AppleEvents 调用，从而影响 create-dmg 或 Tauri bundle_dmg.sh 等镜像打包脚本。"
     public static let automationPermissionFooter = "部分磁盘镜像（DMG）打包流程需要通过系统自动化控制访达来配置安装窗口布局。使用本地临时签名重新打包替换应用后，macOS 可能需要您在系统设置中重新勾选授权。"
     public static let automationTechnicalNote = "底层依赖 macOS 自动化（AppleEvents）授权，供 create-dmg、Tauri bundle_dmg.sh 等脚本调用访达完成镜像外观设置。"
 
