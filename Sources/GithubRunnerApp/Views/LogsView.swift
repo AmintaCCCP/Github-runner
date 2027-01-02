@@ -308,7 +308,7 @@ struct LogsView: View {
         NSPasteboard.general.setString(formatted, forType: .string)
         copiedFeedback = true
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            try? await Task.sleep(for: .seconds(1.5))
             copiedFeedback = false
         }
     }
@@ -327,7 +327,7 @@ struct LogsView: View {
                 try formatted.write(to: url, atomically: true, encoding: .utf8)
                 exportedFeedback = true
                 Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    try? await Task.sleep(for: .seconds(1.5))
                     exportedFeedback = false
                 }
             } catch {

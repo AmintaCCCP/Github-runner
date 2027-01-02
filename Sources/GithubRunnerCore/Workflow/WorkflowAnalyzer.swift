@@ -24,19 +24,11 @@ public struct WorkflowAnalyzer: Sendable {
     public static let managedMarker = "# managed-by: github-local-runner"
     public static let resolverJobName = "resolve-macos-runner"
 
-    // 预编译静态正则常量，避免逐作业与逐行分析热路径重复构造 NSRegularExpression
-    private static let macOSTokenRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: #"\b(?:macos|xcode)-[a-z0-9._-]+"#, options: [.caseInsensitive])
-    }()
-    private static let standaloneNeedsOutputRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: #"^\$\{\{\s*(needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+))\s*\}\}$"#)
-    }()
-    private static let allNeedsOutputsRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: #"\b(needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+))\b"#)
-    }()
-    private static let matrixVariableRegex: NSRegularExpression = {
-        try! NSRegularExpression(pattern: #"\$\{\{\s*(matrix\.[A-Za-z0-9_.-]+)\s*\}\}"#)
-    }()
+    // 编译期校验的 Swift 原生正则常量，消除 force_try 与 UTF-16 NSRange 桥接
+    private static let macOSTokenRegex = #/\b(?:macos|xcode)-[a-z0-9._-]+/#.ignoresCase()
+    private static let standaloneNeedsOutputRegex = #/^\$\{\{\s*(needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+))\s*\}\}$/#
+    private static let allNeedsOutputsRegex = #/\b(needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+))\b/#
+    private static let matrixVariableRegex = #/\$\{\{\s*(matrix\.[A-Za-z0-9_.-]+)\s*\}\}/#
 
     public init() {}
 
@@ -486,8 +478,7 @@ public struct WorkflowAnalyzer: Sendable {
     }
 
     private func matchesMacOSToken(_ text: String) -> Bool {
-        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
-        return Self.macOSTokenRegex.firstMatch(in: text, range: nsRange) != nil
+        text.contains(Self.macOSTokenRegex)
     }
 
     private func containsMacOSKeyword(_ identifier: String) -> Bool {
@@ -505,43 +496,31 @@ public struct WorkflowAnalyzer: Sendable {
 
     private func extractStandaloneNeedsOutput(from runsOnValue: String) -> NeedsOutputReference? {
         let unquoted = trimQuotes(runsOnValue)
-        let nsRange = NSRange(unquoted.startIndex..<unquoted.endIndex, in: unquoted)
-        guard let match = Self.standaloneNeedsOutputRegex.firstMatch(in: unquoted, range: nsRange),
-              let fullRange = Range(match.range(at: 1), in: unquoted),
-              let jobRange = Range(match.range(at: 2), in: unquoted),
-              let outputRange = Range(match.range(at: 3), in: unquoted) else {
+        guard let match = unquoted.firstMatch(of: Self.standaloneNeedsOutputRegex) else {
             return nil
         }
         return NeedsOutputReference(
-            fullExpression: String(unquoted[fullRange]),
-            jobName: String(unquoted[jobRange]),
-            outputName: String(unquoted[outputRange])
+            fullExpression: String(match.output.1),
+            jobName: String(match.output.2),
+            outputName: String(match.output.3)
         )
     }
 
     private func extractAllNeedsOutputs(from text: String) -> [NeedsOutputReference] {
-        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
-        return Self.allNeedsOutputsRegex.matches(in: text, range: nsRange).compactMap { match in
-            guard let fullRange = Range(match.range(at: 1), in: text),
-                  let jobRange = Range(match.range(at: 2), in: text),
-                  let outputRange = Range(match.range(at: 3), in: text) else {
-                return nil
-            }
-            return NeedsOutputReference(
-                fullExpression: String(text[fullRange]),
-                jobName: String(text[jobRange]),
-                outputName: String(text[outputRange])
+        text.matches(of: Self.allNeedsOutputsRegex).map { match in
+            NeedsOutputReference(
+                fullExpression: String(match.output.1),
+                jobName: String(match.output.2),
+                outputName: String(match.output.3)
             )
         }
     }
 
     func extractMatrixVariable(from runsOnValue: String) -> String? {
-        let nsRange = NSRange(runsOnValue.startIndex..<runsOnValue.endIndex, in: runsOnValue)
-        guard let match = Self.matrixVariableRegex.firstMatch(in: runsOnValue, range: nsRange),
-              let range = Range(match.range(at: 1), in: runsOnValue) else {
+        guard let match = runsOnValue.firstMatch(of: Self.matrixVariableRegex) else {
             return nil
         }
-        return String(runsOnValue[range])
+        return String(match.output.1)
     }
 
     func isMacOSLabel(_ label: String) -> Bool {

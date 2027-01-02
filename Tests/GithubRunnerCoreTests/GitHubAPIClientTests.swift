@@ -147,26 +147,9 @@ final class GitHubAPIClientTests: XCTestCase {
     }
 
     func testUpsertActionsVariableConcurrentBatchUsesSinglePatchPerExistingRepo() async throws {
-        final class RequestCounterBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var _methods: [String] = []
-
-            func record(_ method: String) {
-                lock.lock()
-                _methods.append(method)
-                lock.unlock()
-            }
-
-            var methods: [String] {
-                lock.lock()
-                defer { lock.unlock() }
-                return _methods
-            }
-        }
-
-        let counter = RequestCounterBox()
+        let recordedMethods = LockedBox<[String]>([])
         let mockHTTP = MockHTTPClient { request in
-            counter.record(request.httpMethod ?? "")
+            recordedMethods.withLock { $0.append(request.httpMethod ?? "") }
             return HTTPResponse(statusCode: 204, body: Data())
         }
         let client = DefaultGitHubAPIClient(token: "tok", httpClient: mockHTTP)
@@ -185,8 +168,9 @@ final class GitHubAPIClientTests: XCTestCase {
             try await group.waitForAll()
         }
 
-        XCTAssertEqual(counter.methods.count, 10, "10 个已存在变量的仓库并发切换应仅发出 10 次 PATCH 请求")
-        XCTAssertTrue(counter.methods.allSatisfy { $0 == "PATCH" })
+        let methods = recordedMethods.value
+        XCTAssertEqual(methods.count, 10, "10 个已存在变量的仓库并发切换应仅发出 10 次 PATCH 请求")
+        XCTAssertTrue(methods.allSatisfy { $0 == "PATCH" })
     }
 
     func testRegistrationAndRemoveTokenEndpoints() async throws {

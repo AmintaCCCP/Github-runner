@@ -54,7 +54,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         XCTAssertEqual(api.variables["acme/my-mac-app:LOCAL_RUNNER_ENABLED"], "true")
 
         // Give the background ephemeral loop time to register, run, and clean up 1 cycle
-        try await Task.sleep(nanoseconds: 250_000_000)
+        try await Task.sleep(for: .milliseconds(250))
 
         XCTAssertGreaterThanOrEqual(api.registrationTokenRequests, 1)
         XCTAssertTrue(processRunner.ranConfigWithEphemeral)
@@ -124,7 +124,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         }
 
         try await coordinator.enableGlobalSwitch(managedRepositories: [repo])
-        try await Task.sleep(nanoseconds: 350_000_000)
+        try await Task.sleep(for: .milliseconds(350))
 
         let finalSnapshot = await coordinator.snapshot()
         let compilerLines = finalSnapshot.logs.filter { $0.message.hasPrefix("Compiling file ") }
@@ -307,7 +307,7 @@ final class RunnerCoordinatorTests: XCTestCase {
                     break
                 }
             }
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(for: .milliseconds(50))
         }
 
         XCTAssertEqual(processRunner.configSuccessCount, 4, "All 4 ephemeral config.sh runs should succeed")
@@ -399,7 +399,7 @@ final class RunnerCoordinatorTests: XCTestCase {
                     break
                 }
             }
-            try await Task.sleep(nanoseconds: 40_000_000)
+            try await Task.sleep(for: .milliseconds(40))
         }
 
         let configCall = try XCTUnwrap(processRunner.configInvocation, "Expected config.sh to be invoked")
@@ -578,7 +578,7 @@ final class RunnerCoordinatorTests: XCTestCase {
                     break
                 }
             }
-            try await Task.sleep(nanoseconds: 40_000_000)
+            try await Task.sleep(for: .milliseconds(40))
         }
 
         let spawnCall = try XCTUnwrap(processRunner.spawnInvocation, "Expected direct run.sh spawn to be invoked")
@@ -656,7 +656,7 @@ final class RunnerCoordinatorTests: XCTestCase {
                 let snap = await coordinator.snapshot()
                 if !snap.completedJobs.isEmpty { break }
             }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
         let call = try XCTUnwrap(processRunner.invocations.first)
@@ -710,7 +710,7 @@ final class RunnerCoordinatorTests: XCTestCase {
                 runnerName = session.runnerName
                 break
             }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
         let activeRunnerName = try XCTUnwrap(runnerName)
         api.setRunners([SelfHostedRunner(id: 777, name: activeRunnerName, os: "macos", status: "online", busy: false, labels: [])])
@@ -802,7 +802,7 @@ final class RunnerCoordinatorTests: XCTestCase {
             let missingPaused = snap.repositoryStatuses[missingRepo.fullName]?.lifecycleState == .paused
             let healthyDone = snap.completedJobs.contains { $0.repositoryFullName == healthyRepo.fullName && $0.status == .succeeded }
             if missingPaused && healthyDone { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
         let snapA = await coordinatorA.snapshot()
@@ -849,7 +849,7 @@ final class RunnerCoordinatorTests: XCTestCase {
             let flakyReset = snap.repositoryStatuses[flakyRepo.fullName]?.lifecycleState == .active
                 && snap.repositoryStatuses[flakyRepo.fullName]?.consecutiveFailures == 0
             if flakySucceeded && flakyReset { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
         let snapB = await coordinatorB.snapshot()
@@ -878,7 +878,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         while Date() < deadlineC {
             let snap = await coordinatorC.snapshot()
             if snap.globalAlertMessage != nil { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
         let snapC = await coordinatorC.snapshot()
         XCTAssertNotNil(snapC.globalAlertMessage)
@@ -924,7 +924,7 @@ final class RunnerCoordinatorTests: XCTestCase {
             let allPaused = snap.repositoryStatuses[repoA.fullName]?.lifecycleState == .paused
                 && snap.repositoryStatuses[repoB.fullName]?.lifecycleState == .paused
             if snap.globalAlertMessage != nil && allPaused { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
         let snap = await coordinator.snapshot()
@@ -972,7 +972,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         let offlineDeadline = Date().addingTimeInterval(2.0)
         while Date() < offlineDeadline {
             if await coordinatorNet.snapshot().isNetworkOffline { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(for: .milliseconds(20))
         }
         let offlineSnap = await coordinatorNet.snapshot()
         XCTAssertTrue(offlineSnap.isNetworkOffline)
@@ -983,7 +983,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         while Date() < onlineDeadline {
             let snap = await coordinatorNet.snapshot()
             if !snap.isNetworkOffline && snap.completedJobs.contains(where: { $0.status == .succeeded }) { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
         let onlineSnap = await coordinatorNet.snapshot()
         XCTAssertFalse(onlineSnap.isNetworkOffline)
@@ -1007,7 +1007,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         let diskDeadline = Date().addingTimeInterval(3.0)
         while Date() < diskDeadline {
             if await coordinatorDisk.snapshot().repositoryStatuses[repo.fullName]?.lastFailureKind == .diskSpaceLow { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
         let diskSnap = await coordinatorDisk.snapshot()
         XCTAssertEqual(diskSnap.repositoryStatuses[repo.fullName]?.lifecycleState, .paused)
@@ -1044,7 +1044,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         let capDeadline = Date().addingTimeInterval(5.0)
         while Date() < capDeadline {
             if await coordinatorCap.snapshot().completedJobs.count >= 4 { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
         let capSnap = await coordinatorCap.snapshot()
         XCTAssertEqual(capSnap.completedJobs.count, 4)
@@ -1086,14 +1086,14 @@ final class RunnerCoordinatorTests: XCTestCase {
             let hasListening = snap.activeSessions.contains { $0.state == .listening }
             let hasRunning = snap.activeSessions.contains { $0.state == .runningJob }
             if hasListening && hasRunning { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
         let drainTask = Task { await coordinatorDrain.drainAndStop() }
         let drainStartDeadline = Date().addingTimeInterval(2.0)
         while Date() < drainStartDeadline {
             if idleHandle.wasTerminated { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(idleHandle.wasTerminated, "Idle listening session must be terminated immediately during drain")
         XCTAssertFalse(busyHandle.wasTerminated, "In-flight runningJob session must not be terminated during drain")
@@ -1164,7 +1164,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         let deadline = Date().addingTimeInterval(3.0)
         while Date() < deadline {
             if !((await coordinator.snapshot()).completedJobs.isEmpty) { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
         let afterRunSnap = await coordinator.snapshot()
         let completed = try XCTUnwrap(afterRunSnap.completedJobs.first)
@@ -1179,7 +1179,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         let historyDeadline = Date().addingTimeInterval(2.0)
         while Date() < historyDeadline {
             if !storageManager.loadCompletedJobs().isEmpty { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(for: .milliseconds(20))
         }
         let reloadedCoordinator = RunnerCoordinator(
             apiClient: api,
@@ -1381,7 +1381,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         while Date() < deadline {
             let snap = await coordinator.snapshot()
             if snap.globalAlertMessage != nil && !snap.isGlobalSwitchEnabled { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
         let snap = await coordinator.snapshot()
@@ -1430,7 +1430,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         let deadline = Date().addingTimeInterval(4.0)
         while Date() < deadline {
             if await coordinator.snapshot().completedJobs.contains(where: { $0.status == .succeeded }) { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
         let snap = await coordinator.snapshot()
@@ -1478,7 +1478,7 @@ final class RunnerCoordinatorTests: XCTestCase {
             maxCyclesPerRepo: 1,
             outputFlushIntervalNanoseconds: 0,
             sleepNanoseconds: { _ in
-                try? await Task.sleep(nanoseconds: 15_000_000)
+                try? await Task.sleep(for: .milliseconds(15))
             },
             onDemandPollingEnabled: true
         )
@@ -1487,7 +1487,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         let deadline = Date().addingTimeInterval(4.0)
         while Date() < deadline {
             if await coordinator.snapshot().completedJobs.contains(where: { $0.status == .succeeded }) { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
         let snap = await coordinator.snapshot()
@@ -1548,20 +1548,18 @@ final class RunnerCoordinatorTests: XCTestCase {
             private var _entries: [RunnerLogEntry] = []
 
             func append(_ delta: RunnerLogDelta) {
-                lock.lock()
-                _deltas.append(delta)
-                if delta.wasCleared {
-                    _entries = delta.appendedEntries
-                } else {
-                    _entries.append(contentsOf: delta.appendedEntries)
+                lock.withLock {
+                    _deltas.append(delta)
+                    if delta.wasCleared {
+                        _entries = delta.appendedEntries
+                    } else {
+                        _entries.append(contentsOf: delta.appendedEntries)
+                    }
                 }
-                lock.unlock()
             }
 
             func snapshot() -> (deltas: [RunnerLogDelta], entries: [RunnerLogEntry]) {
-                lock.lock()
-                defer { lock.unlock() }
-                return (_deltas, _entries)
+                lock.withLock { (_deltas, _entries) }
             }
         }
 
@@ -1600,7 +1598,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         let deadline = Date().addingTimeInterval(10.0)
         while Date() < deadline {
             if !((await coordinator.snapshot()).completedJobs.isEmpty) { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
         let finalSnap = await coordinator.snapshot()
@@ -1645,15 +1643,7 @@ final class RunnerCoordinatorTests: XCTestCase {
     }
 
     private func makeRepo(id: Int, name: String) -> Repository {
-        Repository(
-            id: id,
-            name: name,
-            fullName: "acme/\(name)",
-            owner: RepositoryOwner(login: "acme"),
-            isPrivate: false,
-            defaultBranch: "main",
-            htmlURL: URL(string: "https://github.com/acme/\(name)")!
-        )
+        TestFixtures.makeRepository(id: id, owner: "acme", name: name)
     }
 }
 
@@ -1810,14 +1800,20 @@ private final class ControllableRunningHandle: RunningProcessHandle, @unchecked 
 
     func waitUntilExit() async -> Int32 {
         await withCheckedContinuation { continuation in
-            lock.lock()
+            let immediateCode = registerExitWaiterSync(continuation)
+            if let immediateCode {
+                continuation.resume(returning: immediateCode)
+            }
+        }
+    }
+
+    private func registerExitWaiterSync(_ continuation: CheckedContinuation<Int32, Never>) -> Int32? {
+        lock.withLock {
             if let code = _exitCode {
-                lock.unlock()
-                continuation.resume(returning: code)
-                return
+                return code
             }
             waiters.append(continuation)
-            lock.unlock()
+            return nil
         }
     }
 }
@@ -1908,7 +1904,7 @@ private final class DelayedReleaseHandle: RunningProcessHandle, @unchecked Senda
     func terminate() {}
 
     func waitUntilExit() async -> Int32 {
-        try? await Task.sleep(nanoseconds: holdNanoseconds)
+        try? await Task.sleep(for: .nanoseconds(holdNanoseconds))
         onExit()
         return 0
     }
@@ -1940,14 +1936,20 @@ private final class MockNetworkPathMonitor: NetworkPathMonitoring, @unchecked Se
 
     func waitUntilSatisfied() async throws {
         try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            if _isSatisfied {
-                lock.unlock()
+            let alreadySatisfied = registerSatisfiedWaiterSync(continuation)
+            if alreadySatisfied {
                 continuation.resume()
-                return
+            }
+        }
+    }
+
+    private func registerSatisfiedWaiterSync(_ continuation: CheckedContinuation<Void, Error>) -> Bool {
+        lock.withLock {
+            if _isSatisfied {
+                return true
             }
             waiters.append(continuation)
-            lock.unlock()
+            return false
         }
     }
 }
@@ -2168,7 +2170,7 @@ private final class MockRunningHandle: RunningProcessHandle, @unchecked Sendable
     var terminated = false
     func terminate() { terminated = true }
     func waitUntilExit() async -> Int32 {
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        try? await Task.sleep(for: .milliseconds(30))
         return 0
     }
 }
@@ -2199,11 +2201,11 @@ private final class MockLifecycleProcessRunner: ProcessRunner, @unchecked Sendab
         environment: [String: String]?,
         onOutput: @escaping @Sendable (String) -> Void
     ) throws -> any RunningProcessHandle {
-        lock.lock()
-        if executablePath.hasSuffix("run.sh") {
-            spawnedRunScript = true
+        lock.withLock {
+            if executablePath.hasSuffix("run.sh") {
+                spawnedRunScript = true
+            }
         }
-        lock.unlock()
         onOutput("Listening for Jobs")
         onOutput("Running job: build-mac")
         return MockRunningHandle()

@@ -17,7 +17,7 @@ final class AuthAndTokenStoreTests: XCTestCase {
     }
 
     func testGHCLIAuthProviderDetectsToken() async throws {
-        let runner = StubProcessRunner(runResult: ProcessExecutionResult(
+        let runner = ClosureProcessRunner(fixedRunResult: ProcessExecutionResult(
             exitCode: 0,
             stdout: "gho_example_cli_token\n",
             stderr: ""
@@ -28,7 +28,7 @@ final class AuthAndTokenStoreTests: XCTestCase {
     }
 
     func testGHCLIAuthProviderHandlesUnauthenticatedError() async {
-        let runner = StubProcessRunner(runResult: ProcessExecutionResult(
+        let runner = ClosureProcessRunner(fixedRunResult: ProcessExecutionResult(
             exitCode: 1,
             stdout: "",
             stderr: "You are not logged into any GitHub hosts."
@@ -49,7 +49,7 @@ final class AuthAndTokenStoreTests: XCTestCase {
     }
 
     func testGHCLIAuthProviderHandlesEmptyToken() async {
-        let runner = StubProcessRunner(runResult: ProcessExecutionResult(
+        let runner = ClosureProcessRunner(fixedRunResult: ProcessExecutionResult(
             exitCode: 0,
             stdout: "   \n",
             stderr: ""
@@ -63,32 +63,5 @@ final class AuthAndTokenStoreTests: XCTestCase {
         } catch {
             XCTFail("Unexpected error type: \(error)")
         }
-    }
-}
-
-private final class StubProcessRunner: ProcessRunner, @unchecked Sendable {
-    let runResult: ProcessExecutionResult
-
-    init(runResult: ProcessExecutionResult) {
-        self.runResult = runResult
-    }
-
-    func run(
-        executablePath: String,
-        arguments: [String],
-        workingDirectory: URL?,
-        environment: [String: String]?
-    ) async throws -> ProcessExecutionResult {
-        runResult
-    }
-
-    func spawn(
-        executablePath: String,
-        arguments: [String],
-        workingDirectory: URL?,
-        environment: [String: String]?,
-        onOutput: @escaping @Sendable (String) -> Void
-    ) throws -> any RunningProcessHandle {
-        fatalError("Unused in AuthAndTokenStoreTests")
     }
 }

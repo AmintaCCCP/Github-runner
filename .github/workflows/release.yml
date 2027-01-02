@@ -71,56 +71,13 @@ jobs:
           echo "arch=${ARCH}" >> "$GITHUB_OUTPUT"
           echo "已解析发布版本：tag=${RAW_TAG}, version=${VERSION}, arch=${ARCH}"
 
-      - name: Show Swift Version
-        id: swift-version
-        run: |
-          set -euo pipefail
-          swift --version
-          SWIFT_HASH="$(swift --version | head -n 1 | shasum -a 256 | awk '{print $1}')"
-          echo "version=${SWIFT_HASH}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache SwiftPM Build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Test, Package Versioned .dmg & Verify Signature
+        uses: ./.github/actions/macos-build-verify
         with:
-          path: .build
-          key: ${{ runner.os }}-release-swift-${{ steps.swift-version.outputs.version }}-${{ hashFiles('Package.swift', 'Sources/**/*.swift', 'Tests/**/*.swift') }}
-          restore-keys: |
-            ${{ runner.os }}-release-swift-${{ steps.swift-version.outputs.version }}-
-
-      - name: Run Unit Tests
-        run: |
-          set -euo pipefail
-          LOG_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/swift-test.XXXXXX.log")"
-          trap 'rm -f "${LOG_FILE}"' EXIT
-          if ! swift test 2>&1 | tee "${LOG_FILE}"; then
-            grep -E '(error:|failed|XCTAssert)' "${LOG_FILE}" | head -n 30 | while IFS= read -r line; do
-              echo "::error::${line}"
-            done
-            exit 1
-          fi
-
-      - name: Build Ad-hoc Signed .app & Package Versioned .dmg
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          chmod +x scripts/build-app.sh scripts/build-dmg.sh
-          ./scripts/build-dmg.sh "${VERSION}"
-
-      - name: Verify App Icon, Info.plist Version & Ad-hoc Code Signature
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          test -s dist/GithubRunner.app/Contents/Resources/AppIcon.icns
-          plutil -lint dist/GithubRunner.app/Contents/Info.plist
-          ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' dist/GithubRunner.app/Contents/Info.plist)"
-          test "${ICON_FILE}" = "AppIcon"
-          AE_USAGE="$(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' dist/GithubRunner.app/Contents/Info.plist)"
-          test -n "${AE_USAGE}"
-          BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/GithubRunner.app/Contents/Info.plist)"
-          test "${BUNDLE_VERSION}" = "${VERSION}"
-          codesign --verify --deep --strict dist/GithubRunner.app
+          cache-prefix: release
+          run-build: 'false'
+          run-swiftlint: 'false'
+          version: ${{ steps.version.outputs.version }}
 
       - name: Archive Versioned .app.zip & Generate SHA256SUMS.txt
         env:
@@ -174,18 +131,26 @@ jobs:
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
           VERSION: ${{ needs.build.outputs.version }}
           IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
         run: |
           set -euo pipefail
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+          VIEW_ERR=""
+          VIEW_STATUS=0
+          VIEW_ERR="$(gh release view "${RELEASE_TAG}" 2>&1 >/dev/null)" || VIEW_STATUS=$?
+
+          if [ "${VIEW_STATUS}" -eq 0 ]; then
             echo "检测到已存在 Release ${RELEASE_TAG}，覆盖上传最新构建产物。"
             gh release upload "${RELEASE_TAG}" release-assets/* --clobber
-          else
+          elif printf '%s\n' "${VIEW_ERR}" | grep -qiE '(release not found|HTTP 404|\b404\b)'; then
+            echo "未检测到 Release ${RELEASE_TAG}，正在基于提交 ${TARGET_SHA} 创建新 Release。"
             ARGS=(
               "${RELEASE_TAG}"
               release-assets/*
+              --target "${TARGET_SHA}"
               --title "GithubRunner ${RELEASE_TAG}"
               --generate-notes
             )
@@ -196,4 +161,7 @@ jobs:
               ARGS+=(--prerelease)
             fi
             gh release create "${ARGS[@]}"
+          else
+            echo "::error::查询 Release ${RELEASE_TAG} 失败（退出码 ${VIEW_STATUS}）：${VIEW_ERR}"
+            exit "${VIEW_STATUS}"
           fi

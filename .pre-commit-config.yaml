@@ -20,10 +20,10 @@ repos:
         name: YAML 语法检查
         entry: ruby -EUTF-8 -ryaml -e 'ARGV.each { |f| YAML.load_file(f) }'
         language: system
-        files: ^(\.github/workflows/.*\.ya?ml|\.swiftlint\.yml|\.pre-commit-config\.yaml)$
+        files: ^(\.github/workflows/.*\.ya?ml|\.github/actions/.*\.ya?ml|\.swiftlint\.yml|\.pre-commit-config\.yaml)$
 
-      - id: swiftlint-advisory
-        name: SwiftLint 静态检查（如本机已安装）
-        entry: bash -c 'if command -v swiftlint >/dev/null 2>&1; then swiftlint lint --config .swiftlint.yml "$@"; fi' --
+      - id: swiftlint-strict
+        name: SwiftLint 严格静态检查
+        entry: bash -c 'if ! command -v swiftlint >/dev/null 2>&1; then echo "错误：未安装 swiftlint，请先执行 brew install swiftlint 后重试。" >&2; exit 1; fi; swiftlint lint --strict --config .swiftlint.yml "$@"' --
         language: system
         files: ^(Sources|Tests)/.*\.swift$

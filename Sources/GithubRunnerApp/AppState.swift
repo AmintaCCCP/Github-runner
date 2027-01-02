@@ -155,9 +155,6 @@ public final class AppState: ObservableObject {
     @Published public var repoError: String?
     @Published public var repoErrorDetails: [String] = []
 
-    // 日志跨页筛选联动
-    @Published public var pendingLogFilter: String?
-
     // 工作流接管 PR
     @Published public var takeoverPreview: TakeoverPreviewContext?
     @Published public var isCreatingPR = false
@@ -365,7 +362,6 @@ public final class AppState: ObservableObject {
 
     public func navigateToLogs(filter: String? = nil) {
         if let filter, !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            pendingLogFilter = filter
             logStore.pendingFilter = filter
         }
         selectedSection = .logs
@@ -387,8 +383,6 @@ public final class AppState: ObservableObject {
                 authErrorDetails = []
                 authErrorAction = nil
             }
-        case .openSettings:
-            openAutomationPrivacySettings()
         case .openStorage:
             navigateToStorage()
         case .openLogs:
@@ -563,7 +557,6 @@ public final class AppState: ObservableObject {
         globalSwitchErrorAction = nil
         repoError = nil
         repoErrorDetails = []
-        pendingLogFilter = nil
         isManualStopping = false
     }
 
@@ -1011,7 +1004,7 @@ public final class AppState: ObservableObject {
         periodicReclaimTask?.cancel()
         periodicReclaimTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_800_000_000_000)
+                try? await Task.sleep(for: .seconds(1800))
                 guard !Task.isCancelled, let self else { break }
                 let (manager, activeRunIDs, maxBudgetBytes, retentionDays, currentBinaryDir, retainedVersions) = await MainActor.run {
                     (
@@ -1226,7 +1219,7 @@ public final class AppState: ObservableObject {
                 await coordinator.disableGlobalSwitch()
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                try? await Task.sleep(for: .nanoseconds(timeoutNanoseconds))
             }
             await group.next()
             group.cancelAll()
@@ -1246,7 +1239,7 @@ public final class AppState: ObservableObject {
         autoResumeTask?.cancel()
         autoResumeTask = Task { @MainActor [weak self] in
             // 等待网络与电源状态在唤醒/插电后稳定
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            try? await Task.sleep(for: .seconds(2.5))
             guard !Task.isCancelled, let self else { return }
             guard self.isAuthenticated,
                   self.autoPausedReason != nil,

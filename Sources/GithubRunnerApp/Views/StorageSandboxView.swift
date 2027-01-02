@@ -483,7 +483,7 @@ struct StorageSandboxView: View {
                                 NSPasteboard.general.setString(appState.sampleSeatbeltProfile, forType: .string)
                                 copiedPolicyFeedback = true
                                 Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                    try? await Task.sleep(for: .seconds(1.5))
                                     copiedPolicyFeedback = false
                                 }
                             } label: {

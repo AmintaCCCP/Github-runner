@@ -885,9 +885,9 @@ public final class StorageManager: Sendable {
         }
 
         func string(fromByteCount bytes: Int64) -> String {
-            lock.lock()
-            defer { lock.unlock() }
-            return formatter.string(fromByteCount: bytes)
+            lock.withLock {
+                formatter.string(fromByteCount: bytes)
+            }
         }
     }
 

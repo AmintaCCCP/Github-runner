@@ -1364,7 +1364,7 @@ final class SeatbeltAndSandboxTests: XCTestCase {
             arguments: ["detach", mountPoint]
         )
         if !detachResult.isSuccess {
-            try await Task.sleep(nanoseconds: 1_000_000_000)
+            try await Task.sleep(for: .seconds(1))
             detachResult = try await fixture.runInSandbox(
                 "/usr/bin/hdiutil",
                 arguments: ["detach", mountPoint]
@@ -1770,7 +1770,7 @@ final class SeatbeltAndSandboxTests: XCTestCase {
             ]
         )
 
-        let attempts = BinaryDownloadAttemptBox()
+        let attempts = LockedBox<Int>(0)
         let failingHTTP = FailingDownloadHTTPClient(attempts: attempts, statusCode: 503)
         let manager = RunnerBinaryManager(
             apiClient: ReleaseStubAPIClient(release: release),
@@ -1783,22 +1783,54 @@ final class SeatbeltAndSandboxTests: XCTestCase {
         XCTAssertEqual(installed.version, "2.320.0")
         XCTAssertEqual(installed.architecture, .arm64)
         // 503 为瞬态错误，应触发重试（总尝试次数 > 1）后回退本地缓存
-        XCTAssertGreaterThan(attempts.count, 1)
+        XCTAssertGreaterThan(attempts.value, 1)
+    }
+
+    func testSandboxPathNormalizerExpandsAliasesAndHandlesBoundaryPaths() throws {
+        // /var、/tmp、/etc 与 /private 前缀双向别名展开
+        let varPaths = SandboxPathNormalizer.standardizedAndResolvedPaths(for: URL(fileURLWithPath: "/var/folders/demo"))
+        XCTAssertTrue(varPaths.contains("/var/folders/demo"))
+        XCTAssertTrue(varPaths.contains("/private/var/folders/demo"))
+
+        let privateTmpPaths = SandboxPathNormalizer.standardizedAndResolvedPaths(for: URL(fileURLWithPath: "/private/tmp/demo"))
+        XCTAssertTrue(privateTmpPaths.contains("/private/tmp/demo"))
+        XCTAssertTrue(privateTmpPaths.contains("/tmp/demo"))
+
+        let etcPaths = SandboxPathNormalizer.standardizedAndResolvedPaths(for: URL(fileURLWithPath: "/etc/hosts"))
+        XCTAssertTrue(etcPaths.contains("/etc/hosts"))
+        XCTAssertTrue(etcPaths.contains("/private/etc/hosts"))
+
+        // 空路径与根路径边界
+        XCTAssertTrue(SandboxPathNormalizer.canonicalPrefixes(for: "").isEmpty)
+        let rootPaths = SandboxPathNormalizer.standardizedAndResolvedPaths(for: URL(fileURLWithPath: "/"))
+        XCTAssertEqual(rootPaths, ["/"])
+
+        // 真实符号链接目录解析与 matchesRunnerProcess 匹配一致性
+        let tempRoot = try TestFixtures.makeTempDirectory(prefix: "NormalizerSymlink")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let realDir = tempRoot.appendingPathComponent("real-sandbox", isDirectory: true)
+        let linkDir = tempRoot.appendingPathComponent("link-sandbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+
+        let prefixes = SandboxPathNormalizer.canonicalPrefixes(for: linkDir.path)
+        let expectedRealPath = realDir.resolvingSymlinksInPath().standardizedFileURL.path
+        XCTAssertTrue(prefixes.contains(expectedRealPath))
+        XCTAssertTrue(
+            RunnerCoordinator.matchesRunnerProcess(
+                executablePath: "/usr/bin/sandbox-exec",
+                arguments: ["-f", "\(expectedRealPath)/profile.sb", "--", "\(expectedRealPath)/runner/run.sh"],
+                expectedSandboxPath: linkDir.path
+            )
+        )
     }
 }
 
-private final class BinaryDownloadAttemptBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var _count = 0
-    var count: Int { lock.withLock { _count } }
-    func increment() { lock.withLock { _count += 1 } }
-}
-
 private final class FailingDownloadHTTPClient: HTTPClient, @unchecked Sendable {
-    private let attempts: BinaryDownloadAttemptBox
+    private let attempts: LockedBox<Int>
     private let statusCode: Int
 
-    init(attempts: BinaryDownloadAttemptBox, statusCode: Int) {
+    init(attempts: LockedBox<Int>, statusCode: Int) {
         self.attempts = attempts
         self.statusCode = statusCode
     }
@@ -1808,7 +1840,7 @@ private final class FailingDownloadHTTPClient: HTTPClient, @unchecked Sendable {
     }
 
     func download(from url: URL, headers: [String: String]) async throws -> Data {
-        attempts.increment()
+        attempts.withLock { $0 += 1 }
         throw GitHubAPIError.httpError(statusCode: statusCode, message: "Service Unavailable")
     }
 
@@ -1819,32 +1851,9 @@ private final class FailingDownloadHTTPClient: HTTPClient, @unchecked Sendable {
         timeoutInterval: TimeInterval,
         onProgress: (@Sendable (Int64, Int64?) -> Void)?
     ) async throws {
-        attempts.increment()
+        attempts.withLock { $0 += 1 }
         throw GitHubAPIError.httpError(statusCode: statusCode, message: "Service Unavailable")
     }
-}
-
-internal protocol ForwardingGitHubAPIClient: GitHubAPIClient {
-    var baseClient: FakeGitHubAPIClient { get }
-}
-
-extension ForwardingGitHubAPIClient {
-    func validateToken() async throws -> GitHubUser { try await baseClient.validateToken() }
-    func listRepositories(page: Int, perPage: Int) async throws -> [Repository] { try await baseClient.listRepositories(page: page, perPage: perPage) }
-    func listWorkflowFiles(owner: String, repo: String) async throws -> [GitHubContentItem] { try await baseClient.listWorkflowFiles(owner: owner, repo: repo) }
-    func getFileContent(owner: String, repo: String, path: String, ref: String?) async throws -> GitHubContentItem { try await baseClient.getFileContent(owner: owner, repo: repo, path: path, ref: ref) }
-    func listOpenPullRequests(owner: String, repo: String) async throws -> [PullRequestSummary] { try await baseClient.listOpenPullRequests(owner: owner, repo: repo) }
-    func getActionsVariable(owner: String, repo: String, name: String) async throws -> ActionsVariable? { try await baseClient.getActionsVariable(owner: owner, repo: repo, name: name) }
-    func upsertActionsVariable(owner: String, repo: String, name: String, value: String) async throws { try await baseClient.upsertActionsVariable(owner: owner, repo: repo, name: name, value: value) }
-    func getBranchSHA(owner: String, repo: String, branch: String) async throws -> String { try await baseClient.getBranchSHA(owner: owner, repo: repo, branch: branch) }
-    func createBranch(owner: String, repo: String, branchName: String, fromSHA: String) async throws { try await baseClient.createBranch(owner: owner, repo: repo, branchName: branchName, fromSHA: fromSHA) }
-    func updateFile(owner: String, repo: String, path: String, content: String, sha: String, branch: String, message: String) async throws { try await baseClient.updateFile(owner: owner, repo: repo, path: path, content: content, sha: sha, branch: branch, message: message) }
-    func createPullRequest(owner: String, repo: String, title: String, body: String, head: String, base: String) async throws -> PullRequestSummary { try await baseClient.createPullRequest(owner: owner, repo: repo, title: title, body: body, head: head, base: base) }
-    func createRegistrationToken(owner: String, repo: String) async throws -> RunnerTokenResponse { try await baseClient.createRegistrationToken(owner: owner, repo: repo) }
-    func createRemoveToken(owner: String, repo: String) async throws -> RunnerTokenResponse { try await baseClient.createRemoveToken(owner: owner, repo: repo) }
-    func listSelfHostedRunners(owner: String, repo: String) async throws -> [SelfHostedRunner] { try await baseClient.listSelfHostedRunners(owner: owner, repo: repo) }
-    func deleteSelfHostedRunner(owner: String, repo: String, runnerID: Int) async throws { try await baseClient.deleteSelfHostedRunner(owner: owner, repo: repo, runnerID: runnerID) }
-    func latestActionsRunnerRelease() async throws -> GitHubRelease { try await baseClient.latestActionsRunnerRelease() }
 }
 
 private final class ReleaseStubAPIClient: ForwardingGitHubAPIClient, @unchecked Sendable {

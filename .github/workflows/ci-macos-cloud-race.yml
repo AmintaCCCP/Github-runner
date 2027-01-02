@@ -1,0 +1,89 @@
+name: macOS Cloud Race
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: '目标云端 macOS Runner 标签（例如 macos-15 或 macos-26）'
+        required: true
+        type: string
+      sibling-job-name:
+        description: '同级云端竞速作业在 GitHub Actions API 中的完整显示名称'
+        required: true
+        type: string
+      cache-prefix:
+        description: 'SwiftPM 构建缓存键前缀'
+        required: true
+        type: string
+      artifact-suffix:
+        description: '上传产物名称后缀'
+        required: true
+        type: string
+
+# 顶层最小权限：仅按作业需要授予只读权限
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, Test & Package
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check Sibling Cloud Runner Status
+        id: race-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SIBLING_JOB_NAME: ${{ inputs.sibling-job-name }}
+        run: |
+          set -euo pipefail
+          SKIP="false"
+          SIBLING_PASSED=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+            | jq --arg name "${SIBLING_JOB_NAME}" '[.jobs[] | select(.name == $name and .status == "completed" and .conclusion == "success")] | length' 2>/dev/null || echo "0")
+          if [[ "${SIBLING_PASSED}" =~ ^[0-9]+$ ]] && [ "${SIBLING_PASSED}" -gt 0 ]; then
+            echo "同级云端分支（${SIBLING_JOB_NAME}）已完整通过，当前分支提前退出以节省 Runner 分钟数。"
+            SKIP="true"
+          fi
+          echo "skip=${SKIP}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        if: steps.race-check.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build, Test, Lint & Verify
+        if: steps.race-check.outputs.skip != 'true'
+        uses: ./.github/actions/macos-build-verify
+        with:
+          cache-prefix: ${{ inputs.cache-prefix }}
+          run-build: 'true'
+          run-swiftlint: 'true'
+
+      - name: Archive .app Bundle as ZIP
+        if: steps.race-check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          ditto -c -k --sequesterRsrc --keepParent dist/GithubRunner.app dist/GithubRunner.app.zip
+
+      - name: Upload macOS DMG Installer Artifact
+        if: steps.race-check.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GithubRunner-macOS-dmg-${{ inputs.artifact-suffix }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
+      - name: Upload macOS App Bundle Artifact
+        if: steps.race-check.outputs.skip != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GithubRunner-macOS-app-${{ inputs.artifact-suffix }}
+          path: dist/GithubRunner.app.zip
+          if-no-files-found: error

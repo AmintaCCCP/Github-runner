@@ -26,7 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 // 退出安全超时，防止网络异常导致应用长时间挂起
                 group.addTask {
-                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    try? await Task.sleep(for: .seconds(10))
                 }
                 await group.next()
                 group.cancelAll()

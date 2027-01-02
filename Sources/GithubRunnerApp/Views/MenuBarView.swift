@@ -92,15 +92,15 @@ struct MenuBarView: View {
                     onAction: {
                         if hasNoManaged {
                             appState.navigateToRepositories(filter: .macOS)
-                            NSApp.activate(ignoringOtherApps: true)
+                            NSApp.activate()
                             openWindow(id: "main")
                         } else if let action = appState.globalSwitchErrorAction {
                             appState.handleRecoveryAction(action)
                             switch action {
                             case .reauthenticate, .openStorage, .openLogs:
-                                NSApp.activate(ignoringOtherApps: true)
+                                NSApp.activate()
                                 openWindow(id: "main")
-                            case .retry, .openSettings, .openGitHubTokenPage:
+                            case .retry, .openGitHubTokenPage:
                                 break
                             }
                         } else {

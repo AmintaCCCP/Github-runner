@@ -33,15 +33,7 @@ final class WorkflowTakeoverServiceTests: XCTestCase {
     """
 
     private func makeRepo(id: Int = 1, owner: String = "acme", name: String = "demo") -> Repository {
-        Repository(
-            id: id,
-            name: name,
-            fullName: "\(owner)/\(name)",
-            owner: RepositoryOwner(login: owner),
-            isPrivate: false,
-            defaultBranch: "main",
-            htmlURL: URL(string: "https://github.com/\(owner)/\(name)")!
-        )
+        TestFixtures.makeRepository(id: id, owner: owner, name: name)
     }
 
     private func makeWorkflow(name: String = "ci.yml", yaml: String? = nil) -> DiscoveredWorkflow {
@@ -442,7 +434,7 @@ private actor ScriptedTakeoverAPIClient: GitHubAPIClient {
         defer { activeWorkflowListCalls -= 1 }
 
         if workflowListDelayNanoseconds > 0 {
-            try await Task.sleep(nanoseconds: workflowListDelayNanoseconds)
+            try await Task.sleep(for: .nanoseconds(workflowListDelayNanoseconds))
         }
         let key = "\(owner)/\(repo)"
         if let err = workflowListErrorsByRepo[key] {
@@ -458,7 +450,7 @@ private actor ScriptedTakeoverAPIClient: GitHubAPIClient {
         defer { activeFileFetches -= 1 }
 
         if fileFetchDelayNanoseconds > 0 {
-            try await Task.sleep(nanoseconds: fileFetchDelayNanoseconds)
+            try await Task.sleep(for: .nanoseconds(fileFetchDelayNanoseconds))
         }
         let key = "\(owner)/\(repo):\(path)"
         if let item = fileContentsByKey[key] {
