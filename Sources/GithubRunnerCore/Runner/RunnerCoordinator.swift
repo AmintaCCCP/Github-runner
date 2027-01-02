@@ -122,6 +122,7 @@ public actor RunnerCoordinator {
     private var onStateChange: (@Sendable (RunnerCoordinatorSnapshot) -> Void)?
     private var pendingSnapshotFlushTask: Task<Void, Never>?
     private var hasPendingSnapshot = false
+    private var runManifestPersistenceTask: Task<Void, Never>?
 
     private static let normalRecycleIntervalNanoseconds: UInt64 = 200_000_000
     private static let defaultOnDemandPollIntervalNanoseconds: UInt64 = 5_000_000_000
@@ -428,7 +429,7 @@ public actor RunnerCoordinator {
             )
         }
         activeConcurrencyCount = 0
-        storageManager.clearRunManifest()
+        await clearRunManifestSerialized()
         let activeIDs = Set(activeSessions.keys)
         let storage = storageManager
         Task.detached(priority: .utility) {
@@ -543,7 +544,7 @@ public actor RunnerCoordinator {
             }
             isDraining = false
             isTransitioning = false
-            storageManager.clearRunManifest()
+            await clearRunManifestSerialized()
             emitSnapshot()
             appendLog(.info, source: "Coordinator", message: "Graceful drain completed. All local jobs finished cleanly.")
         }
@@ -668,7 +669,7 @@ public actor RunnerCoordinator {
                     stopOnFirstError: false
                 )
             }
-            storageManager.clearRunManifest()
+            await clearRunManifestSerialized()
         }
         appendLog(.info, source: "Coordinator", message: "Startup reconciliation completed.")
     }
@@ -1704,7 +1705,7 @@ public actor RunnerCoordinator {
         }
         activeSessions.removeAll()
         activeConcurrencyCount = 0
-        storageManager.clearRunManifest()
+        await clearRunManifestSerialized()
 
         for repo in managedRepositories {
             repositoryStatuses[repo.fullName] = RepositoryHealthStatus(
@@ -2050,6 +2051,16 @@ public actor RunnerCoordinator {
     }
 
     private func persistRunManifest() {
+        let storage = storageManager
+        guard isGlobalSwitchEnabled || !activeSessions.isEmpty else {
+            let previousTask = runManifestPersistenceTask
+            previousTask?.cancel()
+            runManifestPersistenceTask = Task.detached(priority: .utility) {
+                await previousTask?.value
+                storage.clearRunManifest()
+            }
+            return
+        }
         let entries = activeSessions.values.map { session in
             RunnerRunManifestEntry(
                 runID: session.id,
@@ -2064,10 +2075,20 @@ public actor RunnerCoordinator {
             activeEntries: entries,
             updatedAt: Date()
         )
-        let storage = storageManager
-        Task.detached(priority: .utility) {
+        let previousTask = runManifestPersistenceTask
+        runManifestPersistenceTask = Task.detached(priority: .utility) {
+            await previousTask?.value
+            guard !Task.isCancelled else { return }
             storage.saveRunManifest(manifest)
         }
+    }
+
+    private func clearRunManifestSerialized() async {
+        let previousTask = runManifestPersistenceTask
+        previousTask?.cancel()
+        runManifestPersistenceTask = nil
+        await previousTask?.value
+        storageManager.clearRunManifest()
     }
 
     private func appendLogEntry(_ level: LogLevel, source: String, message: String, runID: String? = nil) {
