@@ -11,7 +11,7 @@ struct SettingsView: View {
     @State private var showAutomationTechnicalDetails = false
 
     private var labelValidationError: String? {
-        RunnerLabelValidator.validate(runnerLabelDraft)
+        RunnerLabelPolicy.validate(runnerLabelDraft)
     }
 
     private var isLabelDirty: Bool {
@@ -374,7 +374,7 @@ struct SettingsView: View {
 
     private func commitRunnerLabelChange() {
         let trimmed = runnerLabelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard RunnerLabelValidator.validate(trimmed) == nil else { return }
+        guard RunnerLabelPolicy.validate(trimmed) == nil else { return }
         appState.settings.runnerLabel = trimmed
         runnerLabelDraft = trimmed
     }

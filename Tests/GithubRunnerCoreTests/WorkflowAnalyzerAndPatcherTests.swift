@@ -279,7 +279,7 @@ final class WorkflowAnalyzerAndPatcherTests: XCTestCase {
         XCTAssertTrue(patchResult.patchedContent.contains("needs: [resolve-macos-runner, scope]"))
         XCTAssertTrue(
             patchResult.patchedContent.contains(
-                "runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('[\"self-hosted\", \"macOS\", \"local-mac-runner\"]') || needs.scope.outputs.macos_primary }}"
+                "runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.event_name == 'release' || github.event_name == 'merge_group') || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review' || github.event_name == 'pull_request_review_comment') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.repo.fork != true) || (github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_repository.fork != true)) && fromJSON('[\"self-hosted\", \"macOS\", \"local-mac-runner\"]') || needs.scope.outputs.macos_primary }}"
             )
         )
         // Fallback job must remain untouched as a cloud-fallback safety net
@@ -565,7 +565,7 @@ final class WorkflowAnalyzerAndPatcherTests: XCTestCase {
         XCTAssertTrue(patchResult.changed)
         XCTAssertEqual(patchResult.patchedJobNames, ["build-macos"])
         XCTAssertTrue(patchResult.patchedContent.contains("needs: [resolve-macos-runner, scope]"))
-        XCTAssertTrue(patchResult.patchedContent.contains("runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('[\"self-hosted\", \"macOS\", \"local-mac-runner\"]') || needs.scope.outputs.macos_primary }}"))
+        XCTAssertTrue(patchResult.patchedContent.contains("runs-on: ${{ needs.resolve-macos-runner.outputs.use_local == 'true' && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.event_name == 'release' || github.event_name == 'merge_group') || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review' || github.event_name == 'pull_request_review_comment') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.repo.fork != true) || (github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_repository.fork != true)) && fromJSON('[\"self-hosted\", \"macOS\", \"local-mac-runner\"]') || needs.scope.outputs.macos_primary }}"))
         XCTAssertTrue(patchResult.patchedContent.contains("  build-macos-fallback:\n    needs: [scope, web, build-macos]\n    if: >-\n      always()\n      && !cancelled()\n      && needs.scope.outputs.desktop == 'true'\n      && needs.web.result == 'success'\n      && needs.build-macos.outputs.succeeded != 'true'\n      && needs.scope.outputs.macos_fallback != ''\n    runs-on: ${{ needs.scope.outputs.macos_fallback }}"))
         XCTAssertTrue(patchResult.patchedContent.contains("  desktop-status:\n    needs: [scope, web, build, build-macos, build-macos-fallback]\n    if: always() && !cancelled()"))
         XCTAssertTrue(patchResult.patchedContent.contains("  release:\n    needs: [scope, web, build, build-macos, build-macos-fallback]"))
@@ -643,24 +643,189 @@ final class WorkflowAnalyzerAndPatcherTests: XCTestCase {
 
         let resolver = resolverJobSnippet(from: result.patchedContent)
         XCTAssertFalse(resolver.contains("uses:"))
+        XCTAssertTrue(resolver.contains("permissions: {}"))
+        XCTAssertTrue(resolver.contains("RUNNER_LABEL: local-mac-runner"))
         XCTAssertTrue(resolver.contains("EVENT_NAME: ${{ github.event_name }}"))
         XCTAssertTrue(resolver.contains("HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}"))
         XCTAssertTrue(resolver.contains("BASE_REPO: ${{ github.repository }}"))
         XCTAssertTrue(resolver.contains("IS_FORK: ${{ github.event.pull_request.head.repo.fork }}"))
-        XCTAssertTrue(resolver.contains("if [ \"${EVENT_NAME}\" = \"pull_request\" ] || [ \"${EVENT_NAME}\" = \"pull_request_target\" ]; then"))
+        XCTAssertTrue(resolver.contains("WORKFLOW_RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}"))
+        XCTAssertTrue(resolver.contains("WORKFLOW_RUN_IS_FORK: ${{ github.event.workflow_run.head_repository.fork }}"))
+        XCTAssertTrue(resolver.contains("case \"${EVENT_NAME}\" in"))
+        XCTAssertTrue(resolver.contains("push|workflow_dispatch|schedule|release|merge_group)"))
+        XCTAssertTrue(resolver.contains("pull_request|pull_request_target|pull_request_review|pull_request_review_comment)"))
         XCTAssertTrue(resolver.contains("if [ \"${IS_FORK}\" = \"true\" ] || [ -z \"${HEAD_REPO}\" ] || [ \"${HEAD_REPO}\" != \"${BASE_REPO}\" ]; then"))
+        XCTAssertTrue(resolver.contains("workflow_run)"))
+        XCTAssertTrue(resolver.contains("if [ \"${WORKFLOW_RUN_IS_FORK}\" = \"true\" ] || [ -z \"${WORKFLOW_RUN_HEAD_REPO}\" ] || [ \"${WORKFLOW_RUN_HEAD_REPO}\" != \"${BASE_REPO}\" ]; then"))
+        XCTAssertTrue(resolver.contains("*)"))
+        XCTAssertTrue(resolver.contains("jq --arg label \"${RUNNER_LABEL}\" '[.runners[] | select(.status == \"online\" and (.labels | map(.name) | index($label)))] | length'"))
 
-        // 外部 Fork 检查必须在 CHECK_TOKEN 检查之前执行
-        let forkCheckRange = resolver.range(of: "${EVENT_NAME}\" = \"pull_request\"")
+        // fail-closed 事件白名单检查必须在 CHECK_TOKEN 检查之前执行
+        let allowlistCheckRange = resolver.range(of: "case \"${EVENT_NAME}\" in")
         let tokenCheckRange = resolver.range(of: "if [ -n \"${CHECK_TOKEN}\" ]")
-        XCTAssertNotNil(forkCheckRange)
+        XCTAssertNotNil(allowlistCheckRange)
         XCTAssertNotNil(tokenCheckRange)
-        if let forkStart = forkCheckRange?.lowerBound, let tokenStart = tokenCheckRange?.lowerBound {
-            XCTAssertLessThan(forkStart, tokenStart)
+        if let allowlistStart = allowlistCheckRange?.lowerBound, let tokenStart = tokenCheckRange?.lowerBound {
+            XCTAssertLessThan(allowlistStart, tokenStart)
         }
 
-        // runs-on 表达式包含纵深防御条件
-        XCTAssertTrue(result.patchedContent.contains("github.event.pull_request.head.repo.full_name == github.repository"))
+        // runs-on 表达式包含与解析作业一致的 fail-closed 纵深防御白名单条件
+        XCTAssertTrue(result.patchedContent.contains("github.event_name == 'push'"))
+        XCTAssertTrue(result.patchedContent.contains("github.event_name == 'pull_request_review'"))
+        XCTAssertTrue(result.patchedContent.contains("github.event_name == 'pull_request_review_comment'"))
+        XCTAssertTrue(result.patchedContent.contains("github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.repo.fork != true"))
+        XCTAssertTrue(result.patchedContent.contains("github.event_name == 'workflow_run' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_repository.fork != true"))
+        XCTAssertFalse(result.patchedContent.contains("github.event_name != 'pull_request'"))
+        XCTAssertFalse(result.patchedContent.contains("issue_comment"))
+    }
+
+    func testRunnerLabelPolicyAndAppSettingsValidationAndDecodingFallback() throws {
+        // 合法标签校验
+        XCTAssertNil(RunnerLabelPolicy.validate("local-mac-runner"))
+        XCTAssertNil(RunnerLabelPolicy.validate("Mac_Runner.01-arm64"))
+        XCTAssertTrue(RunnerLabelPolicy.isValid(String(repeating: "a", count: RunnerLabelPolicy.maxLength)))
+
+        // 非法标签校验
+        XCTAssertNotNil(RunnerLabelPolicy.validate(""))
+        XCTAssertNotNil(RunnerLabelPolicy.validate("   "))
+        XCTAssertNotNil(RunnerLabelPolicy.validate(" local-mac-runner"))
+        XCTAssertNotNil(RunnerLabelPolicy.validate("local-mac-runner "))
+        XCTAssertNotNil(RunnerLabelPolicy.validate(String(repeating: "a", count: RunnerLabelPolicy.maxLength + 1)))
+        XCTAssertNotNil(RunnerLabelPolicy.validate("local' ; echo pwned #"))
+        XCTAssertNotNil(RunnerLabelPolicy.validate("local\"runner"))
+        XCTAssertNotNil(RunnerLabelPolicy.validate("local\\runner"))
+        XCTAssertNotNil(RunnerLabelPolicy.validate("local\nrunner"))
+        XCTAssertNotNil(RunnerLabelPolicy.validate("${{ secrets.TOKEN }}"))
+
+        // AppSettings.init 强制校验并安全回退
+        let validSettings = AppSettings(runnerLabel: "custom.mac_01-runner")
+        XCTAssertEqual(validSettings.runnerLabel, "custom.mac_01-runner")
+
+        let invalidInitSettings = AppSettings(runnerLabel: "local' ; touch /tmp/pwn ; echo '")
+        XCTAssertEqual(invalidInitSettings.runnerLabel, AppSettings.defaultRunnerLabel)
+
+        // AppSettings.init(from:) 解码非法标签时安全回退且不崩溃
+        let invalidPayloads = [
+            #"{"runnerLabel": "local' ; echo injected #"}"#,
+            #"{"runnerLabel": "  local-mac-runner  "}"#,
+            #"{"runnerLabel": ""}"#,
+            #"{"runnerLabel": "bad\nlabel"}"#
+        ]
+        for json in invalidPayloads {
+            let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
+            XCTAssertEqual(decoded.runnerLabel, AppSettings.defaultRunnerLabel)
+        }
+
+        let validJSON = #"{"runnerLabel": "team.macos_runner-2"}"#
+        let decodedValid = try JSONDecoder().decode(AppSettings.self, from: Data(validJSON.utf8))
+        XCTAssertEqual(decodedValid.runnerLabel, "team.macos_runner-2")
+    }
+
+    func testWorkflowPatcherSanitizesRunnerLabelAndParameterizesJQQuery() {
+        let yaml = """
+        name: CI
+        on: push
+        jobs:
+          build-mac:
+            runs-on: macos-15
+            steps:
+              - run: swift test
+        """
+
+        let maliciousLabel = "local' ; printf 'INERT_MARKER' > /tmp/canary_test ; echo '"
+        let patchedWithMalicious = patcher.patch(
+            yaml: yaml,
+            workflowPath: ".github/workflows/ci.yml",
+            runnerLabel: maliciousLabel
+        )
+        XCTAssertTrue(patchedWithMalicious.changed)
+        XCTAssertFalse(patchedWithMalicious.patchedContent.contains("INERT_MARKER"))
+        XCTAssertFalse(patchedWithMalicious.patchedContent.contains("/tmp/canary_test"))
+        XCTAssertTrue(patchedWithMalicious.patchedContent.contains("RUNNER_LABEL: local-mac-runner"))
+        XCTAssertTrue(patchedWithMalicious.patchedContent.contains("fromJSON('[\"self-hosted\", \"macOS\", \"local-mac-runner\"]')"))
+        XCTAssertTrue(
+            patchedWithMalicious.patchedContent.contains(
+                "jq --arg label \"${RUNNER_LABEL}\" '[.runners[] | select(.status == \"online\" and (.labels | map(.name) | index($label)))] | length'"
+            )
+        )
+        XCTAssertFalse(patchedWithMalicious.patchedContent.contains("index(\"local-mac-runner\")"))
+
+        let patchedWithCustom = patcher.patch(
+            yaml: yaml,
+            workflowPath: ".github/workflows/ci.yml",
+            runnerLabel: "studio.m4_runner-1"
+        )
+        XCTAssertTrue(patchedWithCustom.changed)
+        XCTAssertTrue(patchedWithCustom.patchedContent.contains("RUNNER_LABEL: studio.m4_runner-1"))
+        XCTAssertTrue(patchedWithCustom.patchedContent.contains("fromJSON('[\"self-hosted\", \"macOS\", \"studio.m4_runner-1\"]')"))
+    }
+
+    func testWorkflowAnalyzerRejectsInjectedOrMalformedMacOSLabels() {
+        XCTAssertTrue(analyzer.isMacOSLabel("macos-15"))
+        XCTAssertTrue(analyzer.isMacOSLabel("xcode-16.2"))
+        XCTAssertFalse(analyzer.isMacOSLabel("macos-"))
+        XCTAssertFalse(analyzer.isMacOSLabel("xcode-"))
+        XCTAssertFalse(analyzer.isMacOSLabel("macos-15' || 'self-hosted"))
+        XCTAssertFalse(analyzer.isMacOSLabel("macos-15 ${{ secrets.TOKEN }}"))
+        XCTAssertFalse(analyzer.isMacOSLabel("macos-15\\arm64"))
+        XCTAssertFalse(analyzer.isMacOSLabel("macos-15\nubuntu-latest"))
+
+        let maliciousScalarYAML = """
+        name: Malicious Scalar
+        on: push
+        jobs:
+          build:
+            runs-on: "macos-15' || fromJSON('[\"self-hosted\"]') || 'x"
+            steps:
+              - run: echo hi
+        """
+        let analysis = analyzer.analyze(yaml: maliciousScalarYAML)
+        XCTAssertFalse(analysis.hasMacOSJobs)
+        let patchResult = patcher.patch(yaml: maliciousScalarYAML)
+        XCTAssertFalse(patchResult.changed)
+        XCTAssertEqual(patchResult.patchedContent, maliciousScalarYAML)
+    }
+
+    func testDynamicRunsOnExpressionEscapesQuotesAndRejectsUnsafeLabels() {
+        // 标量单引号转义（' -> ''）
+        let quoteScalarMatch = MacOSJobMatch(jobName: "build", originalRunsOn: "macos-15'beta")
+        let quoteScalarExpr = patcher.buildDynamicRunsOnExpression(match: quoteScalarMatch, runnerLabel: "local-mac-runner")
+        XCTAssertNotNil(quoteScalarExpr)
+        XCTAssertTrue(quoteScalarExpr?.contains("|| 'macos-15''beta' }}") == true)
+
+        // 内联数组含单引号、双引号与反斜杠时正确执行 JSON 转义与单引号转义
+        let specialArrayMatch = MacOSJobMatch(jobName: "build", originalRunsOn: "[macos-15, team's\"runner\\1]")
+        let specialArrayExpr = patcher.buildDynamicRunsOnExpression(match: specialArrayMatch, runnerLabel: "local-mac-runner")
+        XCTAssertNotNil(specialArrayExpr)
+        XCTAssertTrue(
+            specialArrayExpr?.contains(#"fromJSON('["macos-15", "team''s\"runner\\1"]')"#) == true
+        )
+
+        // 含换行符、控制字符或 ${{ 表达式插值的标签必须被拒绝
+        let newlineMatch = MacOSJobMatch(jobName: "build", originalRunsOn: "macos-15\nmalicious")
+        XCTAssertNil(patcher.buildDynamicRunsOnExpression(match: newlineMatch, runnerLabel: "local-mac-runner"))
+
+        let controlCharMatch = MacOSJobMatch(jobName: "build", originalRunsOn: "[macos-15, bad\u{0007}label]")
+        XCTAssertNil(patcher.buildDynamicRunsOnExpression(match: controlCharMatch, runnerLabel: "local-mac-runner"))
+
+        let interpolationMatch = MacOSJobMatch(jobName: "build", originalRunsOn: "[macos-15, ${{ secrets.TOKEN }}]")
+        XCTAssertNil(patcher.buildDynamicRunsOnExpression(match: interpolationMatch, runnerLabel: "local-mac-runner"))
+
+        // 端到端 patch 遇到含 ${{ 的内联数组时应安全跳过该作业且不插入 resolve-macos-runner
+        let interpolationYAML = """
+        name: Unsafe Inline Array
+        on: push
+        jobs:
+          build-mac:
+            runs-on: [macos-15, "${{ secrets.TOKEN }}"]
+            steps:
+              - run: echo hi
+        """
+        let skippedResult = patcher.patch(yaml: interpolationYAML, workflowPath: ".github/workflows/unsafe.yml")
+        XCTAssertFalse(skippedResult.changed)
+        XCTAssertTrue(skippedResult.patchedJobNames.isEmpty)
+        XCTAssertEqual(skippedResult.patchedContent, interpolationYAML)
+        XCTAssertFalse(skippedResult.patchedContent.contains("resolve-macos-runner:"))
     }
 
     func testParseInlineArrayHandlesQuotesSpacesEmptyAndMalformedInputs() {

@@ -1,4 +1,51 @@
 import Foundation
+#if canImport(OSLog)
+import OSLog
+#endif
+
+/// 核心层运行器标签白名单策略：仅允许 1-64 位 `[A-Za-z0-9._-]`，防止非法标签引发 Shell 或表达式注入。
+public enum RunnerLabelPolicy: Sendable {
+    public static let minLength = 1
+    public static let maxLength = 64
+
+    private static let allowedScalars = CharacterSet(
+        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    )
+
+    /// 校验运行器标签是否合法；合法返回 `nil`，否则返回面向用户的中文错误提示。
+    public static func validate(_ rawValue: String) -> String? {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "运行器标签不能为空。"
+        }
+        if rawValue != trimmed {
+            return "运行器标签首尾不能包含空格。"
+        }
+        if trimmed.count > maxLength {
+            return "运行器标签长度不能超过 \(maxLength) 个字符。"
+        }
+        if trimmed.unicodeScalars.contains(where: { !allowedScalars.contains($0) }) {
+            return "仅允许使用英文字母、数字、连字符（-）、下划线（_）与点号（.）。"
+        }
+        return nil
+    }
+
+    /// 判断运行器标签是否完全符合白名单规则。
+    public static func isValid(_ value: String) -> Bool {
+        validate(value) == nil
+    }
+
+    /// 若标签合法则返回原值，否则安全回退为默认运行器标签。
+    public static func sanitizedOrDefault(
+        _ rawValue: String,
+        fallback: String = AppSettings.defaultRunnerLabel
+    ) -> String {
+        if isValid(rawValue) {
+            return rawValue
+        }
+        return isValid(fallback) ? fallback : AppSettings.defaultRunnerLabel
+    }
+}
 
 public enum HostArchitecture: String, Codable, Equatable, Sendable {
     case arm64
@@ -310,7 +357,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         sandboxRetentionDays: Int = AppSettings.defaultSandboxRetentionDays,
         retainedBinaryVersions: Int = AppSettings.defaultRetainedBinaryVersions
     ) {
-        self.runnerLabel = runnerLabel
+        self.runnerLabel = RunnerLabelPolicy.sanitizedOrDefault(runnerLabel)
         self.useSandboxExec = useSandboxExec
         self.autoCleanupAfterJob = autoCleanupAfterJob
         self.extraReadPaths = extraReadPaths
@@ -345,7 +392,16 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.runnerLabel = try container.decodeIfPresent(String.self, forKey: .runnerLabel) ?? AppSettings.defaultRunnerLabel
+        if let decodedRunnerLabel = try container.decodeIfPresent(String.self, forKey: .runnerLabel) {
+            if RunnerLabelPolicy.isValid(decodedRunnerLabel) {
+                self.runnerLabel = decodedRunnerLabel
+            } else {
+                Self.logInvalidRunnerLabelFallback(decodedRunnerLabel)
+                self.runnerLabel = AppSettings.defaultRunnerLabel
+            }
+        } else {
+            self.runnerLabel = AppSettings.defaultRunnerLabel
+        }
         let decodedUseSandboxExec = try container.decodeIfPresent(Bool.self, forKey: .useSandboxExec) ?? false
         self.autoCleanupAfterJob = try container.decodeIfPresent(Bool.self, forKey: .autoCleanupAfterJob) ?? true
         self.extraReadPaths = try container.decodeIfPresent([String].self, forKey: .extraReadPaths) ?? []
@@ -426,6 +482,19 @@ public struct AppSettings: Codable, Equatable, Sendable {
         if let encoded = try? JSONEncoder().encode(self) {
             defaults.set(encoded, forKey: key)
         }
+    }
+
+    private static func logInvalidRunnerLabelFallback(_ invalidLabel: String) {
+        let preview = invalidLabel
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+        let message = "解码到非法运行器标签“\(preview)”，已安全回退为默认值“\(AppSettings.defaultRunnerLabel)”。"
+        #if canImport(OSLog)
+        let logger = Logger(subsystem: "com.amintacccp.github-runner", category: "AppSettings")
+        logger.warning("\(message, privacy: .public)")
+        #else
+        FileHandle.standardError.write(Data("[AppSettings] \(message)\n".utf8))
+        #endif
     }
 }
 
