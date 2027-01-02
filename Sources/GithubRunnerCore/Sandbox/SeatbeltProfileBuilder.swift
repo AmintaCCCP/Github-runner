@@ -13,6 +13,8 @@ public struct SeatbeltProfileConfiguration: Equatable, Sendable {
     public let extraReadPaths: [String]
     public let extraWritePaths: [String]
     public let appStorageRoot: URL?
+    /// 当前作业已启用的托管型持久化缓存子目录（仅对这些受控子目录放行读写，继续隔离 Logs/Binaries/清单/其他沙箱）。
+    public let allowedPersistentCachePaths: [String]
 
     public init(
         sandboxRoot: URL,
@@ -21,7 +23,8 @@ public struct SeatbeltProfileConfiguration: Equatable, Sendable {
         allowNetwork: Bool = true,
         extraReadPaths: [String] = [],
         extraWritePaths: [String] = [],
-        appStorageRoot: URL? = nil
+        appStorageRoot: URL? = nil,
+        allowedPersistentCachePaths: [String] = []
     ) {
         self.sandboxRoot = sandboxRoot
         self.runnerBinaryDirectory = runnerBinaryDirectory
@@ -30,6 +33,7 @@ public struct SeatbeltProfileConfiguration: Equatable, Sendable {
         self.extraReadPaths = extraReadPaths
         self.extraWritePaths = extraWritePaths
         self.appStorageRoot = appStorageRoot
+        self.allowedPersistentCachePaths = allowedPersistentCachePaths
     }
 }
 
@@ -170,14 +174,20 @@ public struct SeatbeltProfileBuilder: Sendable {
         lines.append("  (subpath \"/private/etc\")")
         lines.append("  (subpath \"/private/var/db\")")
 
+        let normalizedExtraReadPaths = normalizeAllowlistPaths(config.extraReadPaths)
+        let normalizedExtraWritePaths = normalizeAllowlistPaths(config.extraWritePaths)
+        let normalizedPersistentCachePaths = normalizeAllowlistPaths(config.allowedPersistentCachePaths)
+
         for path in runnerPaths {
             lines.append("  (subpath \"\(escapeSchemeString(path))\")")
         }
         for path in sandboxPaths {
             lines.append("  (subpath \"\(escapeSchemeString(path))\")")
         }
-
-        for extraRead in config.extraReadPaths where !extraRead.isEmpty {
+        for cachePath in normalizedPersistentCachePaths {
+            lines.append("  (subpath \"\(escapeSchemeString(cachePath))\")")
+        }
+        for extraRead in normalizedExtraReadPaths {
             lines.append("  (subpath \"\(escapeSchemeString(extraRead))\")")
         }
         lines.append(")")
@@ -194,12 +204,15 @@ public struct SeatbeltProfileBuilder: Sendable {
         lines.append(")")
         lines.append("")
 
-        lines.append(";; Explicitly allow writes inside the per-run sandbox (and any extraWritePaths) after the deny block")
+        lines.append(";; Explicitly allow writes inside the per-run sandbox, enabled persistent caches, and extraWritePaths after the deny block")
         lines.append("(allow file-write*")
         for path in sandboxPaths {
             lines.append("  (subpath \"\(escapeSchemeString(path))\")")
         }
-        for extraWrite in config.extraWritePaths where !extraWrite.isEmpty {
+        for cachePath in normalizedPersistentCachePaths {
+            lines.append("  (subpath \"\(escapeSchemeString(cachePath))\")")
+        }
+        for extraWrite in normalizedExtraWritePaths {
             lines.append("  (subpath \"\(escapeSchemeString(extraWrite))\")")
         }
         lines.append(")")
@@ -363,6 +376,22 @@ public struct SeatbeltProfileBuilder: Sendable {
             }
         }
         return paths
+    }
+
+    /// 对白名单与持久化缓存路径统一复用 `SandboxPathNormalizer` 补齐 `/private` 别名并按顺序去重。
+    private func normalizeAllowlistPaths(_ rawPaths: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in rawPaths {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            for variant in SandboxPathNormalizer.canonicalPrefixes(for: trimmed) {
+                if seen.insert(variant).inserted {
+                    result.append(variant)
+                }
+            }
+        }
+        return result
     }
 
     /// 统一收集沙箱根目录下防篡改的相对文件或子目录路径。

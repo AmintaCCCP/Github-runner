@@ -115,10 +115,13 @@ public final class SessionLogWriter: @unchecked Sendable {
         return handle
     }
 
-    /// 对文本中的敏感令牌执行脱敏替换，避免凭据写入内存日志或磁盘日志文件。
+    /// 对文本中的敏感令牌、代理密码与机密环境变量执行实时脱敏替换（按长度降序，避免短串破坏长串匹配）。
     public static func redact(_ text: String, secrets: [String]) -> String {
+        guard !text.isEmpty, !secrets.isEmpty else { return text }
+        let ordered = Array(Set(secrets.filter { !$0.isEmpty })).sorted { $0.count > $1.count }
+        guard !ordered.isEmpty else { return text }
         var sanitized = text
-        for secret in secrets where !secret.isEmpty {
+        for secret in ordered {
             sanitized = sanitized.replacingOccurrences(of: secret, with: "***")
         }
         return sanitized

@@ -35,6 +35,8 @@ struct StorageSandboxView: View {
                     )
                 }
 
+                persistentCacheCard
+
                 sandboxesListSection
 
                 finderAutomationCard
@@ -126,7 +128,11 @@ struct StorageSandboxView: View {
                         Text(StorageManager.formatBytes(breakdown.totalBytes))
                             .font(.title2.weight(.semibold).monospacedDigit())
                             .lineLimit(1)
-                        if let available = breakdown.volumeAvailableBytes {
+                        if appState.isExternalVolumeOffline {
+                            Text("目标卷未挂载")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.red)
+                        } else if let available = breakdown.volumeAvailableBytes {
                             Text("卷剩余 \(StorageManager.formatBytes(available))")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(isLowVolumeSpace ? Color.red : Color.secondary)
@@ -134,11 +140,64 @@ struct StorageSandboxView: View {
                     }
                 }
 
-                if isLowVolumeSpace, let available = breakdown.volumeAvailableBytes {
+                HStack(spacing: 8) {
+                    Button {
+                        pickCustomStorageRoot()
+                    } label: {
+                        Label("更改存储位置…", systemImage: "externaldrive.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!appState.coordinatorSnapshot.activeSessions.isEmpty)
+
+                    if appState.isUsingCustomStorageRoot {
+                        Button("恢复默认本地路径") {
+                            Task { await appState.resetStorageRootToDefault() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!appState.coordinatorSnapshot.activeSessions.isEmpty)
+                    }
+
+                    Button {
+                        appState.recheckStorageVolumeStatus()
+                    } label: {
+                        Label("重新检测卷状态", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Spacer()
+                }
+
+                if appState.isExternalVolumeOffline {
+                    InlineBanner(
+                        message: "当前配置的外置磁盘卷未挂载或已离线。为防止误写入系统盘根目录，已自动阻断新作业启动与存储写入。",
+                        systemImage: "externaldrive.badge.xmark",
+                        tint: .red,
+                        actionTitle: "恢复默认本地路径",
+                        onAction: {
+                            Task { await appState.resetStorageRootToDefault() }
+                        },
+                        compact: true
+                    )
+                } else if isLowVolumeSpace, let available = breakdown.volumeAvailableBytes {
                     InlineBanner(
                         message: "当前磁盘卷可用空间仅剩 \(StorageManager.formatBytes(available))（低于 5 GB 安全阈值），建议立即清理非活跃沙箱，否则新建作业可能启动失败。",
                         systemImage: "externaldrive.badge.exclamationmark",
                         tint: .red,
+                        compact: true
+                    )
+                }
+
+                if let switchError = appState.storageSwitchError {
+                    InlineBanner(
+                        message: switchError,
+                        systemImage: "exclamationmark.triangle.fill",
+                        tint: .orange,
+                        onDismiss: {
+                            appState.storageSwitchError = nil
+                        },
                         compact: true
                     )
                 }
@@ -148,6 +207,7 @@ struct StorageSandboxView: View {
                         (breakdown.runnerBinariesBytes, .blue),
                         (breakdown.activeSandboxesBytes, .green),
                         (breakdown.reclaimableSandboxesBytes, .orange),
+                        (breakdown.persistentCacheBytes, .teal),
                         (breakdown.logsBytes, .purple)
                     ].filter { $0.0 > 0 }
                     let spacingTotal = CGFloat(max(0, nonZeroSegments.count - 1)) * 2
@@ -195,6 +255,12 @@ struct StorageSandboxView: View {
                         subtitle: "随时可安全清理",
                         bytes: breakdown.reclaimableSandboxesBytes,
                         tint: .orange
+                    )
+                    categoryBreakdownTile(
+                        title: "持久化缓存",
+                        subtitle: "跨作业复用的依赖与工具",
+                        bytes: breakdown.persistentCacheBytes,
+                        tint: .teal
                     )
                     categoryBreakdownTile(
                         title: "活动日志",
@@ -264,6 +330,155 @@ struct StorageSandboxView: View {
                 totalBytes: appState.storageBreakdown.totalBytes
             )
         )
+    }
+
+    private var persistentCacheCard: some View {
+        let breakdown = appState.storageBreakdown
+        let usageByCategory = Dictionary(
+            uniqueKeysWithValues: breakdown.persistentCacheCategories.map { ($0.category, $0) }
+        )
+
+        return SurfaceCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "archivebox.fill")
+                        .foregroundStyle(.teal)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("托管型持久化构建与工具缓存")
+                            .font(.headline)
+                        Text("在单次作业沙箱之外独立治理，跨作业复用依赖与工具缓存，按独立配额与保留天数自动 LRU 回收。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    StatusPill(
+                        title: "\(StorageManager.formatBytes(breakdown.persistentCacheBytes)) / \(Int(appState.settings.persistentCache.maxCacheBudgetGB)) GB",
+                        tint: .teal
+                    )
+                }
+
+                Toggle("启用持久化构建与工具缓存", isOn: $appState.settings.persistentCache.isEnabled)
+                    .font(.callout)
+
+                if let result = appState.lastPersistentCacheCleanupResult {
+                    let message: String = {
+                        var parts = ["已回收持久化缓存 \(StorageManager.formatBytes(result.reclaimedBytes))"]
+                        if !result.skippedActivePaths.isEmpty {
+                            parts.append("跳过 \(result.skippedActivePaths.count) 个活跃作业正在使用的缓存目录")
+                        }
+                        if !result.errors.isEmpty {
+                            parts.append("出现 \(result.errors.count) 项清理异常")
+                        }
+                        return parts.joined(separator: "；") + "。"
+                    }()
+                    InlineBanner(
+                        message: message,
+                        systemImage: result.errors.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                        tint: result.errors.isEmpty ? .teal : .orange,
+                        details: result.errors,
+                        onDismiss: {
+                            appState.lastPersistentCacheCleanupResult = nil
+                        },
+                        compact: true
+                    )
+                }
+
+                VStack(spacing: 6) {
+                    ForEach(PersistentCacheCategory.allCases) { category in
+                        let usage = usageByCategory[category]
+                        let sizeBytes = usage?.sizeBytes ?? 0
+                        let isInUse = usage?.isInUse ?? false
+
+                        HStack(spacing: 10) {
+                            Toggle(isOn: Binding(
+                                get: { appState.settings.persistentCache.enabledCategories.contains(category) },
+                                set: { enabled in
+                                    appState.settings.persistentCache.setCategory(category, enabled: enabled)
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(category.displayName)
+                                        .font(.callout.weight(.medium))
+                                    Text(category.summaryDescription)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                            .disabled(!appState.settings.persistentCache.isEnabled)
+
+                            Spacer(minLength: 8)
+
+                            if isInUse {
+                                StatusPill(title: "使用中", showDot: true, tint: .green)
+                            }
+
+                            Text(StorageManager.formatBytes(sizeBytes))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 68, alignment: .trailing)
+
+                            Button {
+                                appState.clearPersistentCache(categories: [category])
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(sizeBytes > 0 && !isInUse ? Color.red : Color.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("清理“\(category.displayName)”缓存")
+                            .accessibilityLabel("清理 \(category.displayName)")
+                            .disabled(appState.isCleaningPersistentCache || isInUse || sizeBytes == 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(AppSurface.windowBackground.opacity(0.65))
+                        )
+                    }
+                }
+
+                Divider()
+
+                HStack(spacing: 8) {
+                    Text("独立配额 \(Int(appState.settings.persistentCache.maxCacheBudgetGB)) GB • 保留 \(appState.settings.persistentCache.retentionDays) 天")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("按配额回收旧缓存") {
+                        appState.reclaimPersistentCacheNow()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isCleaningPersistentCache || breakdown.persistentCacheBytes == 0)
+
+                    Button("清空全部缓存", role: .destructive) {
+                        appState.clearPersistentCache()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isCleaningPersistentCache || breakdown.persistentCacheBytes == 0)
+                }
+            }
+        }
+    }
+
+    private func pickCustomStorageRoot() {
+        let panel = NSOpenPanel()
+        panel.title = "选择统一本地存储根目录"
+        panel.prompt = "设为存储根目录"
+        panel.message = "路径不可包含空格或换行符，且不可选择系统目录或敏感凭据目录。"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            _ = await appState.switchStorageRoot(to: url.path)
+        }
     }
 
     private var sandboxesListSection: some View {
@@ -455,6 +670,10 @@ struct StorageSandboxView: View {
                             title: "配额 \(Int(appState.settings.maxStorageBudgetGB)) GB / 保留 \(appState.settings.sandboxRetentionDays) 天",
                             tint: .indigo
                         )
+                        StatusPill(
+                            title: "白名单 \(appState.configuredAllowlistCount) 项",
+                            tint: appState.configuredAllowlistCount > 0 ? .teal : .secondary
+                        )
                     }
                 }
 
@@ -467,6 +686,10 @@ struct StorageSandboxView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                Divider()
+
+                SeatbeltAllowlistEditorView(compact: true)
 
                 Divider()
 

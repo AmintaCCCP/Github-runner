@@ -233,16 +233,17 @@ private enum EphemeralCycleOutcome: Sendable {
 }
 
 public actor RunnerCoordinator {
-    private let apiClient: any GitHubAPIClient
-    private let binaryManager: any RunnerBinaryManaging
+    private var apiClient: any GitHubAPIClient
+    private var binaryManager: any RunnerBinaryManaging
     private let processRunner: any ProcessRunner
-    private let storageManager: StorageManager
+    private var storageManager: StorageManager
     private let sandboxBuilder: SandboxEnvironmentBuilder
     private let seatbeltBuilder: SeatbeltProfileBuilder
+    private let secretStore: (any EnvironmentSecretStore)?
     private let architecture: HostArchitecture
     private let sandboxExecPath: String
     private let maxLogEntries: Int
-    private let maxCyclesPerRepo: Int? // Optional limit for deterministic testing
+    private let maxCyclesPerRepo: Int? // 供确定性测试使用的可选循环上限
     private let outputFlushIntervalNanoseconds: UInt64
     private let maxAPIConcurrency: Int
     private let maxConsecutiveFailures: Int
@@ -251,7 +252,7 @@ public actor RunnerCoordinator {
     private let jitterFactor: @Sendable () -> Double
     private let networkMonitor: (any NetworkPathMonitoring)?
     private let slotPool: ConcurrencySlotPool
-    private let sessionLogWriter: SessionLogWriter
+    private var sessionLogWriter: SessionLogWriter
     private let processGroupOwnershipVerifier: @Sendable (Int32, RunnerRunManifestEntry) -> Bool
     private let processGroupSignalSender: @Sendable (Int32, Int32) -> Int32
     private let onDemandPollingEnabled: Bool
@@ -270,6 +271,9 @@ public actor RunnerCoordinator {
     private var managedRepositories: [Repository] = []
     private var activeSessions: [String: ActiveRunnerSession] = [:]
     private var activeHandles: [String: any RunningProcessHandle] = [:]
+    private var activeCachePathsByRunID: [String: Set<String>] = [:]
+    private var activeSlotIndexByRunID: [String: Int] = [:]
+    private var activeSessionSecrets: [String: [String]] = [:]
     private var repoLoopTasks: [String: Task<Void, Never>] = [:]
     private var onDemandSchedulerTask: Task<Void, Never>?
     private var repoETags: [String: String] = [:]
@@ -304,6 +308,7 @@ public actor RunnerCoordinator {
         storageManager: StorageManager = StorageManager(),
         sandboxBuilder: SandboxEnvironmentBuilder = SandboxEnvironmentBuilder(),
         seatbeltBuilder: SeatbeltProfileBuilder = SeatbeltProfileBuilder(),
+        secretStore: (any EnvironmentSecretStore)? = nil,
         settings: AppSettings = AppSettings(),
         architecture: HostArchitecture = .current,
         sandboxExecPath: String = "/usr/bin/sandbox-exec",
@@ -327,6 +332,7 @@ public actor RunnerCoordinator {
         self.storageManager = storageManager
         self.sandboxBuilder = sandboxBuilder
         self.seatbeltBuilder = seatbeltBuilder
+        self.secretStore = secretStore
         self.settings = settings
         self.architecture = architecture
         self.sandboxExecPath = sandboxExecPath
@@ -389,6 +395,40 @@ public actor RunnerCoordinator {
         self.settings = newSettings
         let newLimit = newSettings.maxConcurrentRunners
         Task { await slotPool.updateLimit(newLimit) }
+    }
+
+    /// 安全切换存储根目录（仅当不存在活跃会话时允许切换，同步更新存储管理器、二进制管理器与日志写入器）。
+    @discardableResult
+    public func updateStorage(
+        storageManager newStorageManager: StorageManager,
+        binaryManager newBinaryManager: any RunnerBinaryManaging
+    ) -> Bool {
+        guard activeSessions.isEmpty else { return false }
+        self.storageManager = newStorageManager
+        self.binaryManager = newBinaryManager
+        self.sessionLogWriter = SessionLogWriter(logsDirectoryURL: newStorageManager.paths.logsURL)
+        self.installedBinary = nil
+        self.completedJobs = Array(newStorageManager.loadCompletedJobs().prefix(max(1, maxCompletedJobs)))
+        emitSnapshot()
+        return true
+    }
+
+    /// 代理配置变更后同步更新控制面 `GitHubAPIClient` 与 `RunnerBinaryManager`。
+    public func updateNetworkClients(
+        apiClient newAPIClient: any GitHubAPIClient,
+        binaryManager newBinaryManager: any RunnerBinaryManaging
+    ) {
+        self.apiClient = newAPIClient
+        self.binaryManager = newBinaryManager
+    }
+
+    /// 返回当前所有活跃作业正在使用的托管型持久化缓存路径集合（用于清理保护）。
+    public func activePersistentCachePaths() -> Set<String> {
+        var result: Set<String> = []
+        for paths in activeCachePathsByRunID.values {
+            result.formUnion(paths)
+        }
+        return result
     }
 
     /// 取消正在进行的 actions/runner 二进制包下载任务。
@@ -1503,9 +1543,14 @@ public actor RunnerCoordinator {
             }.value
 
             if !preflight.isSufficient {
-                let availText = preflight.availableBytes.map(StorageManager.formatBytes) ?? "未知"
-                let reqText = StorageManager.formatBytes(preflight.requiredBytes)
-                let msg = "磁盘可用空间不足（当前可用 \(availText)，至少需要 \(reqText)）。请先清理存储空间后重试。"
+                let msg: String
+                if preflight.isVolumeOffline {
+                    msg = "目标外置存储卷当前已离线或未挂载，已阻止启动新作业。请重新接入磁盘卷或在设置中恢复默认本地存储路径。"
+                } else {
+                    let availText = preflight.availableBytes.map(StorageManager.formatBytes) ?? "未知"
+                    let reqText = StorageManager.formatBytes(preflight.requiredBytes)
+                    msg = "磁盘可用空间不足（当前可用 \(availText)，至少需要 \(reqText)）。请先清理存储空间后重试。"
+                }
                 appendLog(.error, source: repo.fullName, message: msg, runID: runID)
                 return .diskSpaceLow(msg)
             }
@@ -1524,9 +1569,11 @@ public actor RunnerCoordinator {
             }
             try await slotPool.acquire()
             acquiredSlot = true
+            let slotIndex = allocateSlotIndex(for: runID)
             activeConcurrencyCount = await slotPool.currentInUse
 
             guard isGlobalSwitchEnabled && !Task.isCancelled else {
+                releaseSessionRuntimeTracking(for: runID)
                 await releaseSlotIfNeeded()
                 return .cancelled
             }
@@ -1535,22 +1582,36 @@ public actor RunnerCoordinator {
             let regToken = try await apiClient.createRegistrationToken(owner: repo.owner.login, repo: repo.name)
             sensitiveSecrets.append(regToken.token)
 
+            let resolvedSecrets = loadRuntimeSecretsForCurrentSettings()
+            sensitiveSecrets.append(contentsOf: resolvedSecrets.redactionSecrets)
+            activeSessionSecrets[runID] = sensitiveSecrets
+
             guard isGlobalSwitchEnabled && !Task.isCancelled else {
+                releaseSessionRuntimeTracking(for: runID)
                 await releaseSlotIfNeeded()
                 return .cancelled
             }
 
-            // 4. 在后台工具执行器上创建沙箱、检查 sandbox-exec、写入 Seatbelt 策略并复制 Runner 目录，不阻塞 actor
+            // 4. 在后台工具执行器上创建沙箱、持久化缓存目录、检查 sandbox-exec、写入 Seatbelt 策略并复制 Runner 目录，不阻塞 actor
             let appStorageRootURL = storageManager.paths.baseURL
             let sandboxesURL = storageManager.paths.sandboxesURL
+            let sharedCacheRootURL = storageManager.paths.sharedCacheURL
             let sbBuilder = sandboxBuilder
             let seatBuilder = seatbeltBuilder
             let execPathCheck = sandboxExecPath
             let currentSettings = settings
             let binaryDirURL = binary.directoryURL
+            let cacheContext = PersistentCacheContext(
+                sharedCacheRootURL: sharedCacheRootURL,
+                settings: currentSettings.persistentCache,
+                repositoryIdentifier: repo.fullName,
+                concurrencySlotIndex: slotIndex
+            )
 
-            let prepared = try await Task.detached(priority: .utility) { () -> (layout: SandboxLayout, canUseSandboxExec: Bool, cleanedCacheItems: [String]) in
+            let prepared = try await Task.detached(priority: .utility) { () -> (layout: SandboxLayout, canUseSandboxExec: Bool, cleanedCacheItems: [String], enabledCachePaths: [String]) in
                 let layout = try sbBuilder.createSandbox(under: sandboxesURL, runID: runID)
+                let enabledCacheURLs = try cacheContext.ensureEnabledDirectoriesExist()
+                let enabledCachePaths = enabledCacheURLs.map(\.path)
                 let canUse = currentSettings.useSandboxExec && FileManager.default.isExecutableFile(atPath: execPathCheck)
                 if canUse {
                     let seatbeltConfig = SeatbeltProfileConfiguration(
@@ -1559,17 +1620,19 @@ public actor RunnerCoordinator {
                         allowNetwork: true,
                         extraReadPaths: currentSettings.extraReadPaths,
                         extraWritePaths: currentSettings.extraWritePaths,
-                        appStorageRoot: appStorageRootURL
+                        appStorageRoot: appStorageRootURL,
+                        allowedPersistentCachePaths: enabledCachePaths
                     )
                     try seatBuilder.writeProfile(for: seatbeltConfig, to: layout.seatbeltProfileURL)
                 }
                 let cleaned = try Self.stageRunnerDirectoryOffActor(from: binaryDirURL, to: layout.runnerWorkingURL)
-                return (layout, canUse, cleaned)
+                return (layout, canUse, cleaned, enabledCachePaths)
             }.value
 
             createdSandboxLayout = prepared.layout
             let layout = prepared.layout
             let canUseSandboxExec = prepared.canUseSandboxExec
+            activeCachePathsByRunID[runID] = Set(prepared.enabledCachePaths)
 
             if !prepared.cleanedCacheItems.isEmpty {
                 appendLog(
@@ -1589,6 +1652,7 @@ public actor RunnerCoordinator {
                 if settings.autoCleanupAfterJob {
                     try? await storageManager.removeSandboxAsync(runID: runID)
                 }
+                releaseSessionRuntimeTracking(for: runID)
                 await releaseSlotIfNeeded()
                 return .cancelled
             }
@@ -1613,8 +1677,15 @@ public actor RunnerCoordinator {
             )
             emitSnapshot()
 
-            // 5. 构造净化后的沙箱环境变量；注册令牌通过环境变量 + stdin 传递，严禁通过命令行 --token 明文暴露
-            let runEnv = sandboxBuilder.buildEnvironment(for: layout)
+            // 5. 构造净化后的沙箱环境变量（合并持久化缓存、安全工具链、代理与自定义环境变量）；注册令牌通过环境变量 + stdin 传递，严禁通过命令行 --token 明文暴露
+            let runEnv = sandboxBuilder.buildEnvironment(
+                for: layout,
+                persistentCache: cacheContext,
+                proxyConfiguration: currentSettings.proxyConfiguration,
+                proxyPassword: resolvedSecrets.proxyPassword,
+                customEnvironmentVariables: currentSettings.customEnvironmentVariables,
+                secretValues: resolvedSecrets.customSecretValues
+            )
             var configEnv = runEnv
             configEnv["ACTIONS_RUNNER_INPUT_TOKEN"] = regToken.token
 
@@ -1649,6 +1720,7 @@ public actor RunnerCoordinator {
                     try? await storageManager.removeSandboxAsync(runID: runID)
                 }
                 activeSessions.removeValue(forKey: runID)
+                releaseSessionRuntimeTracking(for: runID)
                 await releaseSlotIfNeeded()
                 emitSnapshot()
                 return .cancelled
@@ -1724,6 +1796,7 @@ public actor RunnerCoordinator {
             )
 
             activeSessions.removeValue(forKey: runID)
+            releaseSessionRuntimeTracking(for: runID)
             persistRunManifest()
             await releaseSlotIfNeeded()
 
@@ -1746,6 +1819,7 @@ public actor RunnerCoordinator {
             }
             activeHandles.removeValue(forKey: runID)
             activeSessions.removeValue(forKey: runID)
+            releaseSessionRuntimeTracking(for: runID)
             await releaseSlotIfNeeded()
             emitSnapshot()
             return .cancelled
@@ -1785,6 +1859,7 @@ public actor RunnerCoordinator {
             }
             activeHandles.removeValue(forKey: runID)
             activeSessions.removeValue(forKey: runID)
+            releaseSessionRuntimeTracking(for: runID)
             await releaseSlotIfNeeded()
             emitSnapshot()
 
@@ -1950,11 +2025,13 @@ public actor RunnerCoordinator {
     private func handleRunnerOutputBatch(runID: String, repoFullName: String, lines: [String]) {
         guard !lines.isEmpty else { return }
         let now = Date()
+        let redactionSecrets = collectRedactionSecrets(for: runID)
         var entries: [RunnerLogEntry] = []
         entries.reserveCapacity(lines.count)
 
         var detectedJobName: String?
-        for line in lines {
+        for rawLine in lines {
+            let line = redactionSecrets.isEmpty ? rawLine : SessionLogWriter.redact(rawLine, secrets: redactionSecrets)
             let entry = RunnerLogEntry(timestamp: now, level: .runner, source: repoFullName, message: line, runID: runID)
             entries.append(entry)
             if line.contains("Running job:"), let range = line.range(of: "Running job:") {
@@ -2283,8 +2360,69 @@ public actor RunnerCoordinator {
         storageManager.clearRunManifest()
     }
 
+    private func allocateSlotIndex(for runID: String) -> Int {
+        let used = Set(activeSlotIndexByRunID.values)
+        var candidate = 0
+        while used.contains(candidate) {
+            candidate += 1
+        }
+        activeSlotIndexByRunID[runID] = candidate
+        return candidate
+    }
+
+    private func releaseSessionRuntimeTracking(for runID: String) {
+        activeCachePathsByRunID.removeValue(forKey: runID)
+        activeSlotIndexByRunID.removeValue(forKey: runID)
+        activeSessionSecrets.removeValue(forKey: runID)
+    }
+
+    private func loadRuntimeSecretsForCurrentSettings() -> (
+        proxyPassword: String?,
+        customSecretValues: [UUID: String],
+        redactionSecrets: [String]
+    ) {
+        guard let secretStore else {
+            return (nil, [:], [])
+        }
+        var redactionSecrets: [String] = []
+        let proxyPassword = (try? secretStore.loadProxyPassword()) ?? nil
+        if let proxyPassword, !proxyPassword.isEmpty {
+            redactionSecrets.append(proxyPassword)
+            if let encoded = proxyPassword.addingPercentEncoding(withAllowedCharacters: .urlPasswordAllowed),
+               !encoded.isEmpty,
+               encoded != proxyPassword {
+                redactionSecrets.append(encoded)
+            }
+        }
+
+        var customSecretValues: [UUID: String] = [:]
+        for entry in settings.customEnvironmentVariables where entry.isEnabled && entry.isSecret {
+            if let value = (try? secretStore.loadCustomEnvironmentSecret(for: entry.id)) ?? nil, !value.isEmpty {
+                customSecretValues[entry.id] = value
+                redactionSecrets.append(value)
+            }
+        }
+        return (proxyPassword, customSecretValues, redactionSecrets)
+    }
+
+    private func collectRedactionSecrets(for runID: String?) -> [String] {
+        var secrets: [String] = []
+        if let runID, let sessionSecrets = activeSessionSecrets[runID] {
+            secrets.append(contentsOf: sessionSecrets)
+        } else {
+            for values in activeSessionSecrets.values {
+                secrets.append(contentsOf: values)
+            }
+        }
+        return secrets
+    }
+
     private func appendLogEntry(_ level: LogLevel, source: String, message: String, runID: String? = nil) {
-        let entry = RunnerLogEntry(level: level, source: source, message: message, runID: runID)
+        let redactionSecrets = collectRedactionSecrets(for: runID)
+        let sanitizedMessage = redactionSecrets.isEmpty
+            ? message
+            : SessionLogWriter.redact(message, secrets: redactionSecrets)
+        let entry = RunnerLogEntry(level: level, source: source, message: sanitizedMessage, runID: runID)
         logBuffer.append(entry)
         logRevision &+= 1
         if onLogUpdate != nil {
@@ -2299,7 +2437,7 @@ public actor RunnerCoordinator {
                 timestamp: entry.timestamp,
                 level: level,
                 source: source,
-                message: message
+                message: sanitizedMessage
             )
         }
     }

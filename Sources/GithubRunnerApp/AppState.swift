@@ -122,6 +122,7 @@ private struct SampleSeatbeltCacheKey: Equatable, Sendable {
     let useSandboxExec: Bool
     let extraReadPaths: [String]
     let extraWritePaths: [String]
+    let persistentCache: PersistentCacheSettings
     let basePath: String
     let sandboxesPath: String
     let binariesPath: String
@@ -172,8 +173,16 @@ public final class AppState: ObservableObject {
     @Published public var storageBreakdown = StorageBreakdown()
     @Published public var lastCleanupResult: CleanupResult?
     @Published public private(set) var isCleaningStorage = false
+    @Published public var lastPersistentCacheCleanupResult: PersistentCacheCleanupResult?
+    @Published public private(set) var isCleaningPersistentCache = false
+    @Published public private(set) var storageRootValidation: StorageRootValidationResult?
+    @Published public var storageSwitchError: String?
     @Published public private(set) var sampleSeatbeltProfile: String = ""
     @Published public private(set) var isLoadingSampleSeatbeltProfile = false
+
+    // 代理与敏感环境变量钥匙串状态
+    @Published public private(set) var hasSavedProxyPassword = false
+    @Published public var secretStoreError: String?
 
     // 访达自动化权限
     @Published public private(set) var finderAutomationStatus: FinderAutomationStatus = .unknown
@@ -194,11 +203,15 @@ public final class AppState: ObservableObject {
             saveSettings()
             if oldValue.useSandboxExec != settings.useSandboxExec
                 || oldValue.extraReadPaths != settings.extraReadPaths
-                || oldValue.extraWritePaths != settings.extraWritePaths {
+                || oldValue.extraWritePaths != settings.extraWritePaths
+                || oldValue.persistentCache != settings.persistentCache {
                 cachedSeatbeltProfileKey = nil
                 if !sampleSeatbeltProfile.isEmpty || isLoadingSampleSeatbeltProfile {
                     refreshSampleSeatbeltProfileIfNeeded()
                 }
+            }
+            if oldValue.proxyConfiguration != settings.proxyConfiguration {
+                rebuildNetworkClientsForCurrentProxy()
             }
             if let coordinator {
                 let updated = settings
@@ -216,13 +229,17 @@ public final class AppState: ObservableObject {
     }
 
     private let tokenStore: any TokenStore
+    private let secretStore: any EnvironmentSecretStore
     private let ghCLIProvider: GHCLIAuthProvider
-    private let storageManager: StorageManager
+    private var storageManager: StorageManager
+    private let storageRootValidator = StorageRootValidator()
+    private let allowlistPolicy = SeatbeltAllowlistPolicy()
     private let seatbeltBuilder = SeatbeltProfileBuilder()
     private let settingsKey = AppSettings.userDefaultsKey
     private let powerAssertionManager = PowerAssertionManager()
     private let notificationManager = NotificationManager.shared
 
+    private var currentAuthToken: String?
     private var apiClient: (any GitHubAPIClient)?
     private var takeoverService: WorkflowTakeoverService?
     private var coordinator: RunnerCoordinator?
@@ -244,16 +261,28 @@ public final class AppState: ObservableObject {
 
     public init(
         tokenStore: any TokenStore = KeychainTokenStore(),
+        secretStore: any EnvironmentSecretStore = KeychainEnvironmentSecretStore(),
         ghCLIProvider: GHCLIAuthProvider = GHCLIAuthProvider(),
-        storageManager: StorageManager = StorageManager()
+        storageManager: StorageManager? = nil
     ) {
+        let loadedSettings = AppSettings.load(from: .standard, key: AppSettings.userDefaultsKey)
         self.tokenStore = tokenStore
+        self.secretStore = secretStore
         self.ghCLIProvider = ghCLIProvider
-        self.storageManager = storageManager
-        self.settings = AppSettings.load(from: .standard, key: settingsKey)
+        self.storageManager = storageManager ?? StorageManager(
+            paths: AppStoragePaths.resolved(customRootPath: loadedSettings.customStorageRootPath)
+        )
+        self.settings = loadedSettings
         self.integrationPreferences = AppIntegrationPreferences.load()
         self.powerStatus = powerAssertionManager.currentPowerStatus
         self.launchAtLoginStatus = LaunchAtLoginManager.currentStatus()
+        self.hasSavedProxyPassword = ((try? secretStore.loadProxyPassword()) ?? nil)?.isEmpty == false
+
+        if let customPath = loadedSettings.customStorageRootPath {
+            self.storageRootValidation = storageRootValidator.validate(customPath)
+        } else {
+            self.storageRootValidation = nil
+        }
 
         logStore.onRequestClear = { [weak self] in
             await self?.clearLogs()
@@ -295,11 +324,30 @@ public final class AppState: ObservableObject {
         storageManager.paths.baseURL.path
     }
 
+    public var isUsingCustomStorageRoot: Bool {
+        settings.customStorageRootPath != nil
+    }
+
+    public var isExternalVolumeOffline: Bool {
+        if storageBreakdown.isTargetVolumeOffline {
+            return true
+        }
+        if let validation = storageRootValidation, validation.isExternalVolume && !validation.isVolumeMounted {
+            return true
+        }
+        return storageManager.isTargetVolumeOffline()
+    }
+
+    public var configuredAllowlistCount: Int {
+        settings.extraReadPaths.count + settings.extraWritePaths.count
+    }
+
     private func currentSampleSeatbeltCacheKey() -> SampleSeatbeltCacheKey {
         SampleSeatbeltCacheKey(
             useSandboxExec: settings.useSandboxExec,
             extraReadPaths: settings.extraReadPaths,
             extraWritePaths: settings.extraWritePaths,
+            persistentCache: settings.persistentCache,
             basePath: storageManager.paths.baseURL.path,
             sandboxesPath: storageManager.paths.sandboxesURL.path,
             binariesPath: storageManager.paths.binariesURL.path
@@ -320,12 +368,20 @@ public final class AppState: ObservableObject {
         let sandboxesURL = storageManager.paths.sandboxesURL
         let binariesURL = storageManager.paths.binariesURL
         let baseURL = storageManager.paths.baseURL
+        let sharedCacheURL = storageManager.paths.sharedCacheURL
         let extraReadPaths = settings.extraReadPaths
         let extraWritePaths = settings.extraWritePaths
+        let cacheSettings = settings.persistentCache
 
         seatbeltProfileTask = Task.detached(priority: .userInitiated) { [weak self] in
             let sampleSandbox = sandboxesURL.appendingPathComponent("run-example", isDirectory: true)
             let sampleBinary = binariesURL.appendingPathComponent("actions-runner", isDirectory: true)
+            let sampleCacheContext = PersistentCacheContext(
+                sharedCacheRootURL: sharedCacheURL,
+                settings: cacheSettings,
+                repositoryIdentifier: "owner/repo",
+                concurrencySlotIndex: 0
+            )
             let profile = builder.buildProfile(
                 for: SeatbeltProfileConfiguration(
                     sandboxRoot: sampleSandbox,
@@ -333,7 +389,8 @@ public final class AppState: ObservableObject {
                     allowNetwork: true,
                     extraReadPaths: extraReadPaths,
                     extraWritePaths: extraWritePaths,
-                    appStorageRoot: baseURL
+                    appStorageRoot: baseURL,
+                    allowedPersistentCachePaths: sampleCacheContext.enabledDirectoryURLs().map(\.path)
                 )
             )
             guard !Task.isCancelled else { return }
@@ -443,24 +500,28 @@ public final class AppState: ObservableObject {
         authErrorAction = nil
         defer { isAuthenticating = false }
 
-        let client = DefaultGitHubAPIClient(token: trimmed)
+        let httpClient = makeHTTPClientForCurrentProxy()
+        let client = DefaultGitHubAPIClient(token: trimmed, httpClient: httpClient)
         do {
             let user = try await client.validateToken()
             if persist {
                 try tokenStore.saveToken(trimmed)
                 hasSavedToken = true
             }
+            self.currentAuthToken = trimmed
             self.apiClient = client
             self.takeoverService = WorkflowTakeoverService(apiClient: client)
 
             let binaryManager = RunnerBinaryManager(
                 apiClient: client,
+                httpClient: httpClient,
                 storagePaths: storageManager.paths
             )
             let newCoordinator = RunnerCoordinator(
                 apiClient: client,
                 binaryManager: binaryManager,
                 storageManager: storageManager,
+                secretStore: secretStore,
                 settings: settings,
                 networkMonitor: SystemNetworkPathMonitor(),
                 onDemandPollingEnabled: true
@@ -536,6 +597,7 @@ public final class AppState: ObservableObject {
         try? tokenStore.deleteToken()
         hasSavedToken = false
         currentUser = nil
+        currentAuthToken = nil
         apiClient = nil
         takeoverService = nil
         coordinator = nil
@@ -922,15 +984,235 @@ public final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - 自定义统一存储根目录、持久化缓存与白名单管理
+
+    public func validateCustomStorageRoot(_ rawPath: String) -> StorageRootValidationResult {
+        storageRootValidator.validate(rawPath)
+    }
+
+    /// 运行时安全切换统一存储根目录（存在活跃作业时拦截；切换成功后同步重建 StorageManager 与协调器内部依赖）。
+    @discardableResult
+    public func switchStorageRoot(to rawPath: String?) async -> Bool {
+        storageSwitchError = nil
+        guard coordinatorSnapshot.activeSessions.isEmpty else {
+            storageSwitchError = "当前仍有 \(coordinatorSnapshot.activeSessions.count) 个活跃运行器会话正在执行，请先停止并排空所有作业后再更改存储位置。"
+            return false
+        }
+
+        let targetPaths: AppStoragePaths
+        if let rawPath, !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let validation = storageRootValidator.validate(rawPath)
+            storageRootValidation = validation
+            guard validation.isValid else {
+                storageSwitchError = validation.message
+                return false
+            }
+            targetPaths = AppStoragePaths(baseURL: URL(fileURLWithPath: validation.normalizedPath, isDirectory: true))
+            settings.customStorageRootPath = validation.normalizedPath
+        } else {
+            storageRootValidation = nil
+            targetPaths = AppStoragePaths.defaultMacOSPaths()
+            settings.customStorageRootPath = nil
+        }
+
+        let newStorageManager = StorageManager(paths: targetPaths)
+        if let coordinator, let apiClient {
+            let httpClient = makeHTTPClientForCurrentProxy()
+            let newBinaryManager = RunnerBinaryManager(
+                apiClient: apiClient,
+                httpClient: httpClient,
+                storagePaths: targetPaths
+            )
+            let updated = await coordinator.updateStorage(
+                storageManager: newStorageManager,
+                binaryManager: newBinaryManager
+            )
+            guard updated else {
+                storageSwitchError = "当前检测到活跃作业正在运行，请先停止并排空作业后再重试切换。"
+                return false
+            }
+        }
+
+        self.storageManager = newStorageManager
+        cachedSeatbeltProfileKey = nil
+        refreshStorage()
+        if !sampleSeatbeltProfile.isEmpty || isLoadingSampleSeatbeltProfile {
+            refreshSampleSeatbeltProfileIfNeeded()
+        }
+        return true
+    }
+
+    /// 一键恢复系统盘默认本地存储根目录（`~/Library/Caches/GithubRunner`）。
+    public func resetStorageRootToDefault() async {
+        _ = await switchStorageRoot(to: nil)
+    }
+
+    /// 重新检测当前自定义外置卷的挂载状态并刷新存储容量。
+    public func recheckStorageVolumeStatus() {
+        if let customPath = settings.customStorageRootPath {
+            storageRootValidation = storageRootValidator.validate(customPath)
+        } else {
+            storageRootValidation = nil
+        }
+        storageSwitchError = nil
+        refreshStorage()
+    }
+
+    /// 评估一条路径在指定读写白名单模式下的风险等级。
+    public func evaluateAllowlistPath(_ path: String, access: SeatbeltAllowlistAccess) -> SeatbeltAllowlistEvaluation {
+        allowlistPolicy.evaluate(
+            path: path,
+            access: access,
+            appStorageRoot: storageManager.paths.baseURL
+        )
+    }
+
+    public func addExtraReadPaths(_ paths: [String]) {
+        let merged = allowlistPolicy.deduplicateAndNormalize(settings.extraReadPaths + paths)
+        settings.extraReadPaths = merged
+        refreshSampleSeatbeltProfileIfNeeded()
+    }
+
+    public func removeExtraReadPath(_ path: String) {
+        settings.extraReadPaths.removeAll { $0 == path }
+        refreshSampleSeatbeltProfileIfNeeded()
+    }
+
+    public func addExtraWritePaths(_ paths: [String]) {
+        let merged = allowlistPolicy.deduplicateAndNormalize(settings.extraWritePaths + paths)
+        settings.extraWritePaths = merged
+        refreshSampleSeatbeltProfileIfNeeded()
+    }
+
+    public func removeExtraWritePath(_ path: String) {
+        settings.extraWritePaths.removeAll { $0 == path }
+        refreshSampleSeatbeltProfileIfNeeded()
+    }
+
+    // MARK: - 网络代理与敏感环境变量钥匙串管理
+
+    private func makeHTTPClientForCurrentProxy() -> URLSessionHTTPClient {
+        let password = (try? secretStore.loadProxyPassword()) ?? nil
+        return URLSessionHTTPClient(
+            proxyConfiguration: settings.proxyConfiguration,
+            proxyPassword: password
+        )
+    }
+
+    private func rebuildNetworkClientsForCurrentProxy() {
+        guard let token = currentAuthToken else { return }
+        let httpClient = makeHTTPClientForCurrentProxy()
+        let newAPIClient = DefaultGitHubAPIClient(token: token, httpClient: httpClient)
+        self.apiClient = newAPIClient
+        self.takeoverService = WorkflowTakeoverService(apiClient: newAPIClient)
+        if let coordinator {
+            let newBinaryManager = RunnerBinaryManager(
+                apiClient: newAPIClient,
+                httpClient: httpClient,
+                storagePaths: storageManager.paths
+            )
+            Task {
+                await coordinator.updateNetworkClients(
+                    apiClient: newAPIClient,
+                    binaryManager: newBinaryManager
+                )
+            }
+        }
+    }
+
+    public func saveProxyPassword(_ password: String) {
+        secretStoreError = nil
+        do {
+            try secretStore.saveProxyPassword(password)
+            hasSavedProxyPassword = !password.isEmpty
+            rebuildNetworkClientsForCurrentProxy()
+        } catch {
+            secretStoreError = "保存代理密码至钥匙串失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func clearProxyPassword() {
+        secretStoreError = nil
+        do {
+            try secretStore.deleteProxyPassword()
+            hasSavedProxyPassword = false
+            rebuildNetworkClientsForCurrentProxy()
+        } catch {
+            secretStoreError = "清除钥匙串中的代理密码失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 新增或更新一条自定义环境变量；若变量名非法或命中受保护安全变量则返回中文错误提示。
+    @discardableResult
+    public func upsertCustomEnvironmentVariable(
+        id: UUID? = nil,
+        key: String,
+        value: String,
+        isSecret: Bool,
+        isEnabled: Bool = true
+    ) -> String? {
+        secretStoreError = nil
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let validationError = SandboxEnvironmentBuilder.validateCustomEnvironmentKey(trimmedKey) {
+            return validationError
+        }
+
+        let entryID = id ?? UUID()
+        if isSecret {
+            if !value.isEmpty {
+                do {
+                    try secretStore.saveCustomEnvironmentSecret(value, for: entryID)
+                } catch {
+                    let message = "保存敏感环境变量“\(trimmedKey)”至钥匙串失败：\(error.localizedDescription)"
+                    secretStoreError = message
+                    return message
+                }
+            }
+        } else if let existingID = id {
+            try? secretStore.deleteCustomEnvironmentSecret(for: existingID)
+        }
+
+        let entry = CustomEnvironmentEntry(
+            id: entryID,
+            key: trimmedKey,
+            value: isSecret ? "" : value,
+            isSecret: isSecret,
+            isEnabled: isEnabled
+        )
+        if let existingIndex = settings.customEnvironmentVariables.firstIndex(where: { $0.id == entryID }) {
+            settings.customEnvironmentVariables[existingIndex] = entry
+        } else {
+            settings.customEnvironmentVariables.append(entry)
+        }
+        return nil
+    }
+
+    public func deleteCustomEnvironmentVariable(id: UUID) {
+        try? secretStore.deleteCustomEnvironmentSecret(for: id)
+        settings.customEnvironmentVariables.removeAll { $0.id == id }
+    }
+
+    public func toggleCustomEnvironmentVariable(id: UUID, isEnabled: Bool) {
+        guard let index = settings.customEnvironmentVariables.firstIndex(where: { $0.id == id }) else { return }
+        settings.customEnvironmentVariables[index].isEnabled = isEnabled
+    }
+
+    public func hasStoredSecret(for entryID: UUID) -> Bool {
+        ((try? secretStore.loadCustomEnvironmentSecret(for: entryID)) ?? nil)?.isEmpty == false
+    }
+
     // MARK: - 存储统计与后台异步安全清理
 
     public func refreshStorage() {
         let manager = storageManager
         let activeRunIDs = coordinatorSnapshot.activeRunIDs
+        let coord = coordinator
         storageRefreshTask?.cancel()
         storageRefreshTask = Task.detached(priority: .utility) { [weak self] in
+            let activeCachePaths = await coord?.activePersistentCachePaths() ?? []
             let breakdown = manager.computeStorageBreakdown(
                 activeRunIDs: activeRunIDs,
+                activeCachePaths: activeCachePaths,
                 shouldCancel: { Task.isCancelled }
             )
             guard !Task.isCancelled else { return }
@@ -939,6 +1221,49 @@ public final class AppState: ObservableObject {
                 if self.storageBreakdown != breakdown {
                     self.storageBreakdown = breakdown
                 }
+            }
+        }
+    }
+
+    public func clearPersistentCache(categories: Set<PersistentCacheCategory>? = nil) {
+        guard !isCleaningPersistentCache else { return }
+        isCleaningPersistentCache = true
+        let manager = storageManager
+        let coord = coordinator
+        Task.detached(priority: .utility) { [weak self] in
+            let activeCachePaths = await coord?.activePersistentCachePaths() ?? []
+            let result = manager.clearPersistentCache(
+                categories: categories,
+                activeCachePaths: activeCachePaths
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.lastPersistentCacheCleanupResult = result
+                self.isCleaningPersistentCache = false
+                self.refreshStorage()
+            }
+        }
+    }
+
+    public func reclaimPersistentCacheNow() {
+        guard !isCleaningPersistentCache else { return }
+        isCleaningPersistentCache = true
+        let manager = storageManager
+        let coord = coordinator
+        let budgetBytes = Int64(settings.persistentCache.maxCacheBudgetGB) * StorageManager.bytesPerGiB
+        let retentionDays = settings.persistentCache.retentionDays
+        Task.detached(priority: .utility) { [weak self] in
+            let activeCachePaths = await coord?.activePersistentCachePaths() ?? []
+            let result = manager.reclaimPersistentCache(
+                maxBudgetBytes: budgetBytes,
+                retentionDays: retentionDays,
+                activeCachePaths: activeCachePaths
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.lastPersistentCacheCleanupResult = result
+                self.isCleaningPersistentCache = false
+                self.refreshStorage()
             }
         }
     }
@@ -1006,14 +1331,17 @@ public final class AppState: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1800))
                 guard !Task.isCancelled, let self else { break }
-                let (manager, activeRunIDs, maxBudgetBytes, retentionDays, currentBinaryDir, retainedVersions) = await MainActor.run {
+                let (manager, coord, activeRunIDs, maxBudgetBytes, retentionDays, currentBinaryDir, retainedVersions, cacheBudgetBytes, cacheRetentionDays) = await MainActor.run {
                     (
                         self.storageManager,
+                        self.coordinator,
                         self.coordinatorSnapshot.activeRunIDs,
                         Int64(self.settings.maxStorageBudgetGB) * StorageManager.bytesPerGiB,
                         self.settings.sandboxRetentionDays,
                         self.coordinatorSnapshot.installedBinary?.directoryURL.lastPathComponent,
-                        self.settings.retainedBinaryVersions
+                        self.settings.retainedBinaryVersions,
+                        Int64(self.settings.persistentCache.maxCacheBudgetGB) * StorageManager.bytesPerGiB,
+                        self.settings.persistentCache.retentionDays
                     )
                 }
                 let result = manager.reclaimByPolicy(
@@ -1023,7 +1351,13 @@ public final class AppState: ObservableObject {
                     currentBinaryDirectoryName: currentBinaryDir,
                     retainedBinaryVersions: retainedVersions
                 )
-                if !result.removedSandboxIDs.isEmpty || !result.removedBinaryVersions.isEmpty {
+                let activeCachePaths = await coord?.activePersistentCachePaths() ?? []
+                let cacheResult = manager.reclaimPersistentCache(
+                    maxBudgetBytes: cacheBudgetBytes,
+                    retentionDays: cacheRetentionDays,
+                    activeCachePaths: activeCachePaths
+                )
+                if !result.removedSandboxIDs.isEmpty || !result.removedBinaryVersions.isEmpty || !cacheResult.removedPaths.isEmpty {
                     await MainActor.run { [weak self] in
                         self?.refreshStorage()
                     }
