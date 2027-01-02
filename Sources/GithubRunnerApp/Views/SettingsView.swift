@@ -57,7 +57,7 @@ struct SettingsView: View {
                 commitRunnerLabelChange()
             }
         } message: {
-            Text("当前已有 \(appState.managedRepositories.count) 个已接管仓库的工作流指向旧标签“\(appState.settings.runnerLabel)”。修改为“\(runnerLabelDraft)”后，这些工作流将无法匹配新的本地运行器，需要手动更新或重新接管。")
+            Text("当前已有 \(appState.managedRepositories.count) 个已接管仓库的工作流指向旧标签“\(appState.settings.runnerLabel)”。保存为“\(runnerLabelDraft)”后，可点击下方“批量同步标签 PR”按钮一键为已接管仓库更新工作流标签。")
         }
         .alert("确认退出登录？", isPresented: $showSignOutConfirmation) {
             Button("取消", role: .cancel) {}
@@ -99,6 +99,43 @@ struct SettingsView: View {
                 Label(error, systemImage: "exclamationmark.circle.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
+            }
+
+            if !appState.managedRepositories.isEmpty {
+                HStack(spacing: 8) {
+                    Text("已接管 \(appState.managedRepositories.count) 个仓库，修改标签后可一键发起同步 PR。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        Task { await appState.syncRunnerLabelAcrossManagedRepositories() }
+                    } label: {
+                        if appState.isSyncingLabelsAcrossRepos {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("同步中…")
+                            }
+                        } else {
+                            Label("批量同步标签 PR", systemImage: "tag.fill")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isSyncingLabelsAcrossRepos || isLabelDirty)
+                }
+            }
+
+            if let syncMessage = appState.batchLabelSyncStatusMessage {
+                InlineBanner(
+                    message: syncMessage,
+                    systemImage: "checkmark.circle.fill",
+                    tint: .blue,
+                    onDismiss: {
+                        appState.batchLabelSyncStatusMessage = nil
+                    },
+                    compact: true
+                )
             }
         } header: {
             Text("运行器标识")

@@ -16,6 +16,10 @@ public enum WorkflowTakeoverError: Error, LocalizedError, Equatable, Sendable {
 
 public struct WorkflowTakeoverService: Sendable {
     public static let branchPrefix = "local-runner/enable-"
+    public static let batchTakeoverBranch = "local-runner/enable-batch"
+    public static let rollbackBranchPrefix = "local-runner/rollback-"
+    public static let batchRollbackBranch = "local-runner/rollback-batch"
+    public static let labelSyncBranch = "local-runner/sync-label"
 
     private let apiClient: any GitHubAPIClient
     private let analyzer: WorkflowAnalyzer
@@ -34,7 +38,8 @@ public struct WorkflowTakeoverService: Sendable {
     public func inspectRepository(
         _ repository: Repository,
         cachedWorkflowsByPath: [String: DiscoveredWorkflow] = [:],
-        maxConcurrentFileFetches: Int = 4
+        maxConcurrentFileFetches: Int = 4,
+        includeManagedPullRequests: Bool = false
     ) async throws -> RepositoryWorkflowState {
         let owner = repository.owner.login
         let repo = repository.name
@@ -75,8 +80,9 @@ public struct WorkflowTakeoverService: Sendable {
             warnings.append("读取 Actions 变量 \(AppSettings.actionsVariableName) 失败：\(error.localizedDescription)")
         }
 
-        // 3. 仅当至少存在一个未接管且含 macOS 任务的工作流时才查询开放 PR 列表
+        // 3. 仅当存在未接管且含 macOS 任务的工作流，或显式要求检查托管 PR（回滚/标签同步）时才查询开放 PR 列表
         let needsOpenPRCheck = parsedEntries.contains { !$0.isAlreadyManaged && $0.hasMacOSJobs }
+            || (includeManagedPullRequests && parsedEntries.contains(where: \.isAlreadyManaged))
         let openPRs: [PullRequestSummary]
         if needsOpenPRCheck {
             do {
@@ -89,11 +95,21 @@ public struct WorkflowTakeoverService: Sendable {
             openPRs = []
         }
 
+        let pendingBatchTakeoverPR = openPRs.first { pr in
+            Self.matchesTakeoverBranch(pr.head.ref, expectedBranch: Self.batchTakeoverBranch)
+        }
+        let pendingRollbackPR = openPRs.first { pr in
+            Self.classifyPullRequestBranch(pr.head.ref) == .rollback
+        }
+        let pendingLabelSyncPR = openPRs.first { pr in
+            Self.matchesTakeoverBranch(pr.head.ref, expectedBranch: Self.labelSyncBranch)
+        }
+
         let workflows: [DiscoveredWorkflow] = parsedEntries.map { entry in
             let expectedBranch = takeoverBranchName(for: entry.name)
             let pendingPR = openPRs.first { pr in
                 Self.matchesTakeoverBranch(pr.head.ref, expectedBranch: expectedBranch)
-            }
+            } ?? (entry.hasMacOSJobs ? pendingBatchTakeoverPR : nil)
 
             let status: WorkflowStatus
             if entry.isAlreadyManaged {
@@ -122,7 +138,10 @@ public struct WorkflowTakeoverService: Sendable {
             repository: repository,
             workflows: workflows,
             variableState: variableState,
-            inspectionWarnings: warnings
+            inspectionWarnings: warnings,
+            pendingBatchTakeoverPR: pendingBatchTakeoverPR,
+            pendingRollbackPR: pendingRollbackPR,
+            pendingLabelSyncPR: pendingLabelSyncPR
         )
     }
 
@@ -229,6 +248,28 @@ public struct WorkflowTakeoverService: Sendable {
         )
     }
 
+    /// 预览单个工作流回滚至原生 GitHub 托管运行器后的 Diff。
+    public func previewRollback(workflow: DiscoveredWorkflow) -> WorkflowPatchResult {
+        patcher.unpatch(
+            yaml: workflow.content,
+            workflowPath: workflow.path,
+            includeDiff: true
+        )
+    }
+
+    /// 预览已接管工作流更新运行器标签后的 Diff。
+    public func previewLabelSync(
+        workflow: DiscoveredWorkflow,
+        newRunnerLabel: String
+    ) -> WorkflowPatchResult {
+        patcher.updateRunnerLabel(
+            yaml: workflow.content,
+            workflowPath: workflow.path,
+            newRunnerLabel: newRunnerLabel,
+            includeDiff: true
+        )
+    }
+
     public func createTakeoverPullRequest(
         repository: Repository,
         workflow: DiscoveredWorkflow,
@@ -317,6 +358,245 @@ public struct WorkflowTakeoverService: Sendable {
             )
         } catch {
             // 更新文件或创建 PR 失败时，尽力回滚刚创建的临时分支，同时绝不掩盖原始错误
+            try? await apiClient.deleteBranch(owner: owner, repo: repo, branchName: branchName)
+            throw error
+        }
+    }
+
+    /// 单分支多文件批量接管 PR：在一个分支上顺序提交所有选中工作流的补丁并创建汇总 PR。
+    public func createBatchTakeoverPullRequest(
+        repository: Repository,
+        workflows: [DiscoveredWorkflow],
+        runnerLabel: String = AppSettings.defaultRunnerLabel
+    ) async throws -> PullRequestSummary {
+        let safeLabel = RunnerLabelPolicy.sanitizedOrDefault(runnerLabel)
+        let baseBranchName = workflows.count == 1 ? takeoverBranchName(for: workflows[0].name) : Self.batchTakeoverBranch
+        return try await executeMultiFileWorkflowPR(
+            repository: repository,
+            workflows: workflows,
+            baseBranchName: baseBranchName,
+            commitMessage: { "ci: 为 \($0.name) 启用本地优先 macOS 运行器路由" },
+            transform: { workflow, latestContent in
+                self.patcher.patch(
+                    yaml: latestContent,
+                    workflowPath: workflow.path,
+                    runnerLabel: safeLabel,
+                    includeDiff: false
+                )
+            },
+            prTitle: { updated in
+                if updated.count == 1 {
+                    return "ci: 为 \(updated[0].workflow.name) 启用本地优先 macOS 运行器"
+                }
+                return "ci: 批量为 \(updated.count) 个工作流启用本地优先 macOS 运行器"
+            },
+            prBody: { updated in
+                let fileSections = updated.map { item -> String in
+                    let jobs = item.result.patchedJobNames.map { "`\($0)`" }.joined(separator: "、")
+                    return "- `\(item.workflow.path)`：接管作业 \(jobs)"
+                }.joined(separator: "\n")
+                return """
+                ## 批量启用本地优先 macOS 运行器路由
+
+                此汇总 Pull Request 将同时更新以下 \(updated.count) 个工作流文件，以支持在本地 Mac 运行器与 GitHub 云端 macOS 运行器之间零接触切换：
+
+                \(fileSections)
+
+                ### 路由说明
+                - 自动注入 `\(WorkflowAnalyzer.resolverJobName)` 预检作业，依据 `vars.\(AppSettings.actionsVariableName) == 'true'` 与同源防 Fork 校验决定是否路由至本地 `["self-hosted", "macOS", "\(safeLabel)"]`。
+                - 合并此 PR 后，只需在 **GithubRunner** 桌面应用中切换开关即可生效。
+                """
+            }
+        )
+    }
+
+    /// 单分支单/多文件回滚 PR：将已接管工作流还原至原生 GitHub 托管 macOS 运行器。
+    public func createRollbackPullRequest(
+        repository: Repository,
+        workflows: [DiscoveredWorkflow]
+    ) async throws -> PullRequestSummary {
+        let baseBranchName = workflows.count == 1 ? rollbackBranchName(for: workflows[0].name) : Self.batchRollbackBranch
+        return try await executeMultiFileWorkflowPR(
+            repository: repository,
+            workflows: workflows,
+            baseBranchName: baseBranchName,
+            commitMessage: { "ci: 回滚 \($0.name) 至原生 GitHub 托管 macOS 运行器" },
+            transform: { workflow, latestContent in
+                self.patcher.unpatch(
+                    yaml: latestContent,
+                    workflowPath: workflow.path,
+                    includeDiff: false
+                )
+            },
+            prTitle: { updated in
+                if updated.count == 1 {
+                    return "ci: 回滚 \(updated[0].workflow.name) 的本地运行器接管配置"
+                }
+                return "ci: 批量回滚 \(updated.count) 个工作流的本地运行器接管配置"
+            },
+            prBody: { updated in
+                let fileSections = updated.map { item -> String in
+                    let jobs = item.result.patchedJobNames.map { "`\($0)`" }.joined(separator: "、")
+                    let skippedNote = item.result.skippedJobs.isEmpty
+                        ? ""
+                        : "（保守跳过 \(item.result.skippedJobs.count) 个手动修改作业）"
+                    return "- `\(item.workflow.path)`：已还原作业 \(jobs)\(skippedNote)"
+                }.joined(separator: "\n")
+                return """
+                ## 回滚本地优先 macOS 运行器配置
+
+                此 Pull Request 将以下 \(updated.count) 个工作流还原至原始 GitHub 托管 macOS 运行器标签，并清理托管注入的 `\(WorkflowAnalyzer.resolverJobName)` 预检作业与依赖：
+
+                \(fileSections)
+
+                合并后，上述工作流将恢复为默认 GitHub 云端运行器配置。
+                """
+            }
+        )
+    }
+
+    /// 单分支多文件标签同步 PR：在运行器自定义标签变更后批量同步所有已接管工作流。
+    public func createLabelSyncPullRequest(
+        repository: Repository,
+        workflows: [DiscoveredWorkflow],
+        newRunnerLabel: String
+    ) async throws -> PullRequestSummary {
+        let safeLabel = RunnerLabelPolicy.sanitizedOrDefault(newRunnerLabel)
+        return try await executeMultiFileWorkflowPR(
+            repository: repository,
+            workflows: workflows,
+            baseBranchName: Self.labelSyncBranch,
+            commitMessage: { "ci: 同步 \($0.name) 的本地运行器标签为 \(safeLabel)" },
+            transform: { workflow, latestContent in
+                self.patcher.updateRunnerLabel(
+                    yaml: latestContent,
+                    workflowPath: workflow.path,
+                    newRunnerLabel: safeLabel,
+                    includeDiff: false
+                )
+            },
+            prTitle: { updated in
+                "ci: 同步 \(updated.count) 个工作流的本地运行器标签为 \(safeLabel)"
+            },
+            prBody: { updated in
+                let fileSections = updated.map { item -> String in
+                    "- `\(item.workflow.path)`"
+                }.joined(separator: "\n")
+                return """
+                ## 同步本地 macOS 运行器标签
+
+                此 Pull Request 将以下 \(updated.count) 个已接管工作流中的本地运行器标签统一更新为 `\(safeLabel)`（保持原有 `needs` 依赖与云端回退标签不变）：
+
+                \(fileSections)
+                """
+            }
+        )
+    }
+
+    /// 根据分支名识别开放 PR 的托管操作类型（接管 / 回滚 / 标签同步）。
+    public static func classifyPullRequestBranch(_ ref: String) -> WorkflowPullRequestKind? {
+        if matchesTakeoverBranch(ref, expectedBranch: batchRollbackBranch) || ref.hasPrefix(rollbackBranchPrefix) {
+            return .rollback
+        }
+        if matchesTakeoverBranch(ref, expectedBranch: labelSyncBranch) {
+            return .labelSync
+        }
+        if matchesTakeoverBranch(ref, expectedBranch: batchTakeoverBranch) || ref.hasPrefix(branchPrefix) {
+            return .takeover
+        }
+        return nil
+    }
+
+    public func rollbackBranchName(for workflowFilename: String) -> String {
+        let base = workflowFilename
+            .replacingOccurrences(of: ".yaml", with: "")
+            .replacingOccurrences(of: ".yml", with: "")
+            .lowercased()
+            .map { ch -> Character in
+                (ch.isLetter || ch.isNumber || ch == "-") ? ch : "-"
+            }
+        let sanitized = String(base).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return "\(Self.rollbackBranchPrefix)\(sanitized.isEmpty ? "workflow" : sanitized)"
+    }
+
+    private func executeMultiFileWorkflowPR(
+        repository: Repository,
+        workflows: [DiscoveredWorkflow],
+        baseBranchName: String,
+        commitMessage: (DiscoveredWorkflow) -> String,
+        transform: (DiscoveredWorkflow, String) -> WorkflowPatchResult,
+        prTitle: ([(workflow: DiscoveredWorkflow, result: WorkflowPatchResult)]) -> String,
+        prBody: ([(workflow: DiscoveredWorkflow, result: WorkflowPatchResult)]) -> String
+    ) async throws -> PullRequestSummary {
+        guard !workflows.isEmpty else {
+            throw WorkflowTakeoverError.noChangesNeeded
+        }
+
+        let owner = repository.owner.login
+        let repo = repository.name
+        let baseBranch = repository.defaultBranch
+
+        // 1. 顺序拉取默认分支最新内容与 SHA，并计算实际需要变更的工作流集合
+        var preparedUpdates: [(workflow: DiscoveredWorkflow, latestSHA: String, result: WorkflowPatchResult)] = []
+        for workflow in workflows {
+            var latestContent = workflow.content
+            var latestSHA = workflow.sha
+            if let freshItem = try? await apiClient.getFileContent(
+                owner: owner,
+                repo: repo,
+                path: workflow.path,
+                ref: baseBranch
+            ) {
+                if let decoded = freshItem.decodedUTF8Content, !decoded.isEmpty {
+                    latestContent = decoded
+                }
+                if !freshItem.sha.isEmpty {
+                    latestSHA = freshItem.sha
+                }
+            }
+
+            let patchResult = transform(workflow, latestContent)
+            if patchResult.changed {
+                preparedUpdates.append((workflow, latestSHA, patchResult))
+            }
+        }
+
+        guard !preparedUpdates.isEmpty else {
+            throw WorkflowTakeoverError.noChangesNeeded
+        }
+
+        // 2. 创建单条工作分支，并在同一分支上顺序提交每个文件；任一步骤失败时自动清理该临时分支
+        let baseSHA = try await apiClient.getBranchSHA(owner: owner, repo: repo, branch: baseBranch)
+        let branchName = try await createBranchWithConflictFallback(
+            owner: owner,
+            repo: repo,
+            baseBranchName: baseBranchName,
+            fromSHA: baseSHA
+        )
+
+        do {
+            for item in preparedUpdates {
+                try await apiClient.updateFile(
+                    owner: owner,
+                    repo: repo,
+                    path: item.workflow.path,
+                    content: item.result.patchedContent,
+                    sha: item.latestSHA,
+                    branch: branchName,
+                    message: commitMessage(item.workflow)
+                )
+            }
+
+            let summaryItems = preparedUpdates.map { (workflow: $0.workflow, result: $0.result) }
+            return try await apiClient.createPullRequest(
+                owner: owner,
+                repo: repo,
+                title: prTitle(summaryItems),
+                body: prBody(summaryItems),
+                head: branchName,
+                base: baseBranch
+            )
+        } catch {
             try? await apiClient.deleteBranch(owner: owner, repo: repo, branchName: branchName)
             throw error
         }

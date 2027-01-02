@@ -47,6 +47,28 @@ public enum RunnerLabelPolicy: Sendable {
     }
 }
 
+/// GitHub 外链安全校验策略：仅允许 HTTPS 协议且主机名为 `github.com` 或其合法子域，防止恶意链接跳转。
+public enum GitHubURLSafety: Sendable {
+    public static func isSafeGitHubURL(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              let rawHost = components.host?.lowercased(),
+              !rawHost.isEmpty else {
+            return false
+        }
+        if rawHost == "github.com" {
+            return true
+        }
+        guard rawHost.hasSuffix(".github.com") else {
+            return false
+        }
+        let prefix = rawHost.dropLast(".github.com".count)
+        return !prefix.isEmpty && !prefix.hasPrefix(".") && !prefix.hasSuffix(".")
+    }
+}
+
 public enum HostArchitecture: String, Codable, Equatable, Sendable {
     case arm64
     case x64
@@ -122,6 +144,8 @@ public struct ActiveRunnerSession: Identifiable, Equatable, Sendable {
     public var usingSandboxExec: Bool
     public var lastMessage: String?
     public var isDraining: Bool
+    /// 该活跃会话关联的 GitHub Actions 作业或仓库页面链接。
+    public var actionsURL: URL?
 
     public init(
         id: String,
@@ -133,7 +157,8 @@ public struct ActiveRunnerSession: Identifiable, Equatable, Sendable {
         currentJobName: String? = nil,
         usingSandboxExec: Bool = false,
         lastMessage: String? = nil,
-        isDraining: Bool = false
+        isDraining: Bool = false,
+        actionsURL: URL? = nil
     ) {
         self.id = id
         self.repositoryFullName = repositoryFullName
@@ -145,6 +170,7 @@ public struct ActiveRunnerSession: Identifiable, Equatable, Sendable {
         self.usingSandboxExec = usingSandboxExec
         self.lastMessage = lastMessage
         self.isDraining = isDraining
+        self.actionsURL = actionsURL
     }
 }
 
@@ -783,6 +809,34 @@ public struct AppSettings: Codable, Equatable, Sendable {
         if let encoded = try? JSONEncoder().encode(self) {
             defaults.set(encoded, forKey: key)
         }
+    }
+
+    /// 判断指定仓库是否在本地运行器启用集合中（`enabledRepoIDs == nil` 表示全部已接管仓库默认启用）。
+    public func isRepositoryEnabled(_ repoID: Int) -> Bool {
+        guard let enabledRepoIDs else { return true }
+        return enabledRepoIDs.contains(repoID)
+    }
+
+    /// 返回更新单仓库本地开关后的新 `AppSettings`；首次关闭单仓库时从全部已接管仓库 ID 集合初始化。
+    public func updatingRepositoryEnabled(
+        _ repoID: Int,
+        enabled: Bool,
+        allManagedRepoIDs: [Int]
+    ) -> AppSettings {
+        var copy = self
+        if var existing = copy.enabledRepoIDs {
+            if enabled {
+                existing.insert(repoID)
+            } else {
+                existing.remove(repoID)
+            }
+            copy.enabledRepoIDs = existing
+        } else if !enabled {
+            var initialized = Set(allManagedRepoIDs)
+            initialized.remove(repoID)
+            copy.enabledRepoIDs = initialized
+        }
+        return copy
     }
 
     private static func logInvalidRunnerLabelFallback(_ invalidLabel: String) {

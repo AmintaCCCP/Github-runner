@@ -4,6 +4,7 @@ import GithubRunnerCore
 struct RepositoriesView: View {
     @EnvironmentObject private var appState: AppState
     @State private var lookupInput = ""
+    @State private var isSearchPresented = false
 
     var body: some View {
         let displayedRepos = appState.filteredRepoStates
@@ -111,7 +112,10 @@ struct RepositoriesView: View {
         }
         .background(AppSurface.windowBackground)
         .navigationTitle("仓库与工作流")
-        .searchable(text: $appState.searchQuery, prompt: "搜索仓库名称或简介…")
+        .searchable(text: $appState.searchQuery, isPresented: $isSearchPresented, prompt: "搜索仓库名称或简介…（⌘F）")
+        .onChange(of: appState.searchFocusRequestCount) { _, _ in
+            isSearchPresented = true
+        }
         .toolbar {
             ToolbarItem {
                 Button {
@@ -119,6 +123,7 @@ struct RepositoriesView: View {
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                 }
+                .help("刷新仓库与工作流列表（⌘R）")
                 .disabled(appState.isLoadingRepos)
             }
         }
@@ -241,6 +246,13 @@ struct RepositoriesView: View {
 
     private func repositoryCard(_ state: RepositoryWorkflowState) -> some View {
         let healthStatus = appState.coordinatorSnapshot.repositoryStatuses[state.repository.fullName]
+        let unmanagedWorkflows = state.workflows.filter { $0.status == .unmanaged }
+        let managedWorkflows = state.workflows.filter { $0.status == .managed }
+        let hasBatchActions = unmanagedWorkflows.count >= 2
+            || !managedWorkflows.isEmpty
+            || state.pendingBatchTakeoverPR != nil
+            || state.pendingRollbackPR != nil
+            || state.pendingLabelSyncPR != nil
 
         return SurfaceCard(padding: 0) {
             VStack(alignment: .leading, spacing: 0) {
@@ -273,9 +285,92 @@ struct RepositoriesView: View {
                     }
 
                     variableStateBadge(state.variableState)
+
+                    if state.hasManagedWorkflows {
+                        Toggle("", isOn: Binding(
+                            get: { appState.isRepositoryLocallyEnabled(state.repository.id) },
+                            set: { enabled in
+                                appState.setRepositoryLocallyEnabled(state.repository.id, enabled: enabled)
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .help("单独启用或停用该仓库的本地运行器（不影响其他已接管仓库）")
+                        .accessibilityLabel("启用或停用 \(state.repository.fullName) 的本地运行器")
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
+
+                if hasBatchActions {
+                    Divider()
+                    HStack(spacing: 8) {
+                        if unmanagedWorkflows.count >= 2 {
+                            Button {
+                                appState.prepareBatchTakeover(
+                                    repository: state.repository,
+                                    workflows: unmanagedWorkflows
+                                )
+                            } label: {
+                                Label("一键接管全部（\(unmanagedWorkflows.count)）", systemImage: "arrow.triangle.pull")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+
+                        if !managedWorkflows.isEmpty {
+                            Button {
+                                appState.prepareRollback(
+                                    repository: state.repository,
+                                    workflows: managedWorkflows
+                                )
+                            } label: {
+                                Label(
+                                    managedWorkflows.count > 1 ? "批量回滚（\(managedWorkflows.count)）" : "回滚工作流",
+                                    systemImage: "arrow.uturn.backward.circle"
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if let pr = state.pendingBatchTakeoverPR {
+                            Button {
+                                appState.openSafeGitHubURL(pr.htmlURL)
+                            } label: {
+                                Label("批量接管 PR #\(pr.number)", systemImage: "safari")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        if let pr = state.pendingRollbackPR {
+                            Button {
+                                appState.openSafeGitHubURL(pr.htmlURL)
+                            } label: {
+                                Label("回滚 PR #\(pr.number)", systemImage: "safari")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        if let pr = state.pendingLabelSyncPR {
+                            Button {
+                                appState.openSafeGitHubURL(pr.htmlURL)
+                            } label: {
+                                Label("标签同步 PR #\(pr.number)", systemImage: "safari")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(AppSurface.windowBackground.opacity(0.45))
+                }
 
                 if let healthStatus,
                    healthStatus.lifecycleState == .backingOff || healthStatus.lifecycleState == .paused {
@@ -384,18 +479,30 @@ struct RepositoriesView: View {
             .controlSize(.small)
 
         case .prPending(let pr):
-            Link(destination: pr.htmlURL) {
+            Button {
+                appState.openSafeGitHubURL(pr.htmlURL)
+            } label: {
                 Label("查看 PR #\(pr.number)", systemImage: "safari")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
 
         case .managed:
-            StatusPill(
-                title: "已就绪",
-                systemImage: "checkmark.circle.fill",
-                tint: .green
-            )
+            HStack(spacing: 8) {
+                StatusPill(
+                    title: "已就绪",
+                    systemImage: "checkmark.circle.fill",
+                    tint: .green
+                )
+                Button {
+                    appState.prepareRollback(repository: repo, workflows: [workflow])
+                } label: {
+                    Label("回滚", systemImage: "arrow.uturn.backward")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("发起工作流回滚 PR，还原为原始云端 macOS 运行器")
+            }
 
         case .noMacOSJobs:
             Text("非 macOS")

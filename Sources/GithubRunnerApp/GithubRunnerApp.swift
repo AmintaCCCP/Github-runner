@@ -61,6 +61,59 @@ struct GithubRunnerApp: App {
         }
         .defaultSize(width: 1040, height: 700)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandMenu("视图") {
+                Button("仪表盘") {
+                    appState.selectedSection = .dashboard
+                }
+                .keyboardShortcut("1", modifiers: .command)
+                .disabled(!appState.isAuthenticated)
+
+                Button("仓库与工作流") {
+                    appState.selectedSection = .repositories
+                }
+                .keyboardShortcut("2", modifiers: .command)
+                .disabled(!appState.isAuthenticated)
+
+                Button("作业历史") {
+                    appState.selectedSection = .jobHistory
+                }
+                .keyboardShortcut("3", modifiers: .command)
+                .disabled(!appState.isAuthenticated)
+
+                Button("存储与沙箱") {
+                    appState.selectedSection = .storage
+                }
+                .keyboardShortcut("4", modifiers: .command)
+                .disabled(!appState.isAuthenticated)
+
+                Button("活动日志") {
+                    appState.selectedSection = .logs
+                }
+                .keyboardShortcut("5", modifiers: .command)
+                .disabled(!appState.isAuthenticated)
+            }
+
+            CommandMenu("操作") {
+                Button("刷新当前视图") {
+                    Task { await appState.refreshCurrentSection() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(!appState.isAuthenticated)
+
+                Button("清空日志") {
+                    appState.requestClearLogs()
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(!appState.isAuthenticated)
+
+                Button("聚焦搜索") {
+                    appState.requestSearchFocus()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(!appState.isAuthenticated)
+            }
+        }
 
         MenuBarExtra {
             MenuBarView()

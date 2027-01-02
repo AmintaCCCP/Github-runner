@@ -4,8 +4,10 @@ import UniformTypeIdentifiers
 import GithubRunnerCore
 
 struct LogsView: View {
+    @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var logStore: LogStore
     @State private var filterText = ""
+    @State private var isSearchPresented = false
     @State private var selectedLevel: LevelFilter = .all
     @State private var autoScroll = true
     @State private var isPinnedToBottom = true
@@ -13,6 +15,9 @@ struct LogsView: View {
     @State private var copiedFeedback = false
     @State private var exportedFeedback = false
     @State private var exportErrorMessage: String?
+    @State private var sessionLogText = ""
+    @State private var isLoadingSessionLog = false
+    @State private var sessionLogIsPersistedFile = true
 
     @ScaledMetric(relativeTo: .caption) private var timeColumnWidth: CGFloat = 76
     @ScaledMetric(relativeTo: .caption) private var sourceColumnWidth: CGFloat = 156
@@ -75,7 +80,9 @@ struct LogsView: View {
             }
 
             Group {
-                if logStore.entries.isEmpty {
+                if let selectedRunID = appState.selectedLogRunID {
+                    historicalSessionLogContent(runID: selectedRunID)
+                } else if logStore.entries.isEmpty {
                     ContentUnavailableView(
                         "暂无活动日志",
                         systemImage: "terminal",
@@ -164,29 +171,44 @@ struct LogsView: View {
         }
         .background(AppSurface.windowBackground)
         .transaction { $0.animation = nil }
-        .navigationTitle("活动日志")
-        .searchable(text: $filterText, prompt: "搜索日志来源或内容…")
+        .navigationTitle(appState.selectedLogRunID == nil ? "活动日志" : "历史会话日志")
+        .searchable(text: $filterText, isPresented: $isSearchPresented, prompt: "搜索日志来源或内容…（⌘F）")
         .toolbar {
             ToolbarItem {
                 Toggle("自动滚底", isOn: $autoScroll)
                     .toggleStyle(.checkbox)
+                    .disabled(appState.selectedLogRunID != nil)
             }
             ToolbarItem {
                 Button {
-                    copyLogsToPasteboard(visibleLogs)
+                    if appState.selectedLogRunID != nil {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(sessionLogText, forType: .string)
+                        copiedFeedback = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copiedFeedback = false
+                        }
+                    } else {
+                        copyLogsToPasteboard(visibleLogs)
+                    }
                 } label: {
                     Label(copiedFeedback ? "已复制" : "复制日志", systemImage: copiedFeedback ? "checkmark" : "doc.on.doc")
                 }
-                .disabled(visibleLogs.isEmpty)
+                .disabled(appState.selectedLogRunID == nil ? visibleLogs.isEmpty : sessionLogText.isEmpty)
                 .help("复制当前显示的全部日志行")
             }
             ToolbarItem {
                 Button {
-                    exportLogsToFile(visibleLogs)
+                    if let runID = appState.selectedLogRunID {
+                        exportRawTextToFile(sessionLogText, defaultFilename: "\(runID).log")
+                    } else {
+                        exportLogsToFile(visibleLogs)
+                    }
                 } label: {
                     Label(exportedFeedback ? "已导出" : "导出日志", systemImage: exportedFeedback ? "checkmark" : "square.and.arrow.up")
                 }
-                .disabled(visibleLogs.isEmpty)
+                .disabled(appState.selectedLogRunID == nil ? visibleLogs.isEmpty : sessionLogText.isEmpty)
                 .help("将当前显示的日志导出为 .log 文件")
             }
             ToolbarItem {
@@ -195,8 +217,8 @@ struct LogsView: View {
                 } label: {
                     Label("清空日志", systemImage: "trash")
                 }
-                .disabled(logStore.entries.isEmpty)
-                .help("清空活动日志")
+                .disabled(logStore.entries.isEmpty || appState.selectedLogRunID != nil)
+                .help("清空活动日志（⌘K）")
             }
         }
         .alert("确认清空活动日志？", isPresented: $showClearConfirmation) {
@@ -209,9 +231,30 @@ struct LogsView: View {
         }
         .onAppear {
             consumePendingFilter()
+            if let runID = appState.selectedLogRunID {
+                loadHistoricalSessionLog(runID: runID)
+            }
         }
         .onChange(of: logStore.pendingFilter) { _, _ in
             consumePendingFilter()
+        }
+        .onChange(of: appState.selectedLogRunID) { _, newRunID in
+            if let newRunID {
+                loadHistoricalSessionLog(runID: newRunID)
+            } else {
+                sessionLogText = ""
+                sessionLogIsPersistedFile = true
+            }
+        }
+        .onChange(of: appState.searchFocusRequestCount) { _, _ in
+            if appState.selectedSection == .logs {
+                isSearchPresented = true
+            }
+        }
+        .onChange(of: appState.clearLogsRequestCount) { _, _ in
+            if appState.selectedSection == .logs && !logStore.entries.isEmpty && appState.selectedLogRunID == nil {
+                showClearConfirmation = true
+            }
         }
     }
 
@@ -223,33 +266,155 @@ struct LogsView: View {
 
     private func consoleFilterBar(visibleCount: Int, totalCount: Int) -> some View {
         HStack(spacing: 12) {
-            Picker("日志级别", selection: $selectedLevel) {
-                ForEach(LevelFilter.allCases) { level in
-                    Text(level.rawValue).tag(level)
+            Picker("日志来源", selection: Binding(
+                get: { appState.selectedLogRunID ?? "" },
+                set: { newValue in
+                    appState.selectedLogRunID = newValue.isEmpty ? nil : newValue
+                }
+            )) {
+                Text("实时全局日志").tag("")
+                ForEach(appState.coordinatorSnapshot.completedJobs.prefix(20)) { record in
+                    Text("\(record.repositoryFullName) • \(record.runID)").tag(record.runID)
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("按日志级别筛选")
-            .frame(maxWidth: 340)
+            .pickerStyle(.menu)
+            .frame(maxWidth: 230)
+
+            if appState.selectedLogRunID == nil {
+                Picker("日志级别", selection: $selectedLevel) {
+                    ForEach(LevelFilter.allCases) { level in
+                        Text(level.rawValue).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("按日志级别筛选")
+                .frame(maxWidth: 300)
+
+                Toggle("仅看错误日志", isOn: Binding(
+                    get: { selectedLevel == .error },
+                    set: { onlyError in
+                        selectedLevel = onlyError ? .error : .all
+                    }
+                ))
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+            } else {
+                Button("返回实时日志") {
+                    appState.selectedLogRunID = nil
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
 
             Spacer(minLength: 8)
 
-            if !isPinnedToBottom && autoScroll && visibleCount > 0 {
-                Text("已暂停自动滚底")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-            }
+            if appState.selectedLogRunID == nil {
+                if !isPinnedToBottom && autoScroll && visibleCount > 0 {
+                    Text("已暂停自动滚底")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
 
-            Text(visibleCount == totalCount ? "共 \(visibleCount) 行" : "显示 \(visibleCount) / \(totalCount) 行")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(minWidth: 88, alignment: .trailing)
+                Text(visibleCount == totalCount ? "共 \(visibleCount) 行" : "显示 \(visibleCount) / \(totalCount) 行")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(minWidth: 88, alignment: .trailing)
+            }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
         .background(.bar)
+    }
+
+    @ViewBuilder
+    private func historicalSessionLogContent(runID: String) -> some View {
+        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLines = sessionLogText.isEmpty ? [] : sessionLogText.components(separatedBy: .newlines)
+        let filteredLines = query.isEmpty
+            ? rawLines
+            : rawLines.filter { $0.localizedCaseInsensitiveContains(query) }
+
+        VStack(alignment: .leading, spacing: 10) {
+            if !sessionLogIsPersistedFile {
+                InlineBanner(
+                    message: "该会话（\(runID)）的落盘日志文件已被轮转清理，当前展示内存残留缓冲内容（可能不完整）。",
+                    systemImage: "exclamationmark.triangle.fill",
+                    tint: .orange,
+                    compact: true
+                )
+            }
+
+            if isLoadingSessionLog {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在从磁盘加载会话日志…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filteredLines.isEmpty {
+                ContentUnavailableView(
+                    sessionLogText.isEmpty ? "该会话暂无可用日志" : "没有匹配的日志行",
+                    systemImage: "doc.text",
+                    description: Text(
+                        sessionLogText.isEmpty
+                            ? "日志文件可能已被轮转或尚未写入内容。"
+                            : "请调整搜索关键词查看完整会话日志。"
+                    )
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                SurfaceCard(padding: 0, fill: AppSurface.consoleBackground) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(filteredLines.enumerated()), id: \.offset) { _, line in
+                                Text(line.isEmpty ? " " : line)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(12)
+                    }
+                }
+            }
+        }
+        .padding(16)
+    }
+
+    private func loadHistoricalSessionLog(runID: String) {
+        isLoadingSessionLog = true
+        Task {
+            let loaded = await appState.loadSessionLogs(forRunID: runID)
+            guard appState.selectedLogRunID == runID else { return }
+            sessionLogText = loaded.text
+            sessionLogIsPersistedFile = loaded.isPersistedFile
+            isLoadingSessionLog = false
+        }
+    }
+
+    private func exportRawTextToFile(_ text: String, defaultFilename: String) {
+        exportErrorMessage = nil
+        let panel = NSSavePanel()
+        panel.title = "导出会话日志"
+        panel.nameFieldStringValue = defaultFilename
+        panel.allowedContentTypes = [.plainText]
+        panel.canCreateDirectories = true
+
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try text.write(to: url, atomically: true, encoding: .utf8)
+                exportedFeedback = true
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.5))
+                    exportedFeedback = false
+                }
+            } catch {
+                exportErrorMessage = "导出日志到 \(url.lastPathComponent) 失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private var consoleColumnHeader: some View {

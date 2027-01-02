@@ -44,6 +44,7 @@ public enum GitHubAPIError: Error, LocalizedError, Equatable, Sendable {
 public protocol GitHubAPIClient: Sendable {
     func validateToken() async throws -> GitHubUser
     func validateTokenWithScopes() async throws -> TokenValidationResult
+    func probeFineGrainedTokenPermissions(owner: String, repo: String) async -> FineGrainedPermissionProbeResult
     func listRepositories(page: Int, perPage: Int) async throws -> [Repository]
     func listRepositoriesPage(page: Int, perPage: Int) async throws -> RepositoryPage
     func getRepository(owner: String, repo: String) async throws -> Repository
@@ -83,7 +84,43 @@ public protocol GitHubAPIClient: Sendable {
 public extension GitHubAPIClient {
     func validateTokenWithScopes() async throws -> TokenValidationResult {
         let user = try await validateToken()
-        return TokenValidationResult(user: user, scopes: nil, missingRequiredScopes: [])
+        return TokenValidationResult(user: user, scopes: nil, missingRequiredScopes: [], tokenKind: .unknown)
+    }
+
+    func probeFineGrainedTokenPermissions(owner: String, repo: String) async -> FineGrainedPermissionProbeResult {
+        let fullName = "\(owner)/\(repo)"
+        var canReadVariables = true
+        var canListRunners = true
+        var missingPermissions: [String] = []
+        var warnings: [String] = []
+
+        do {
+            _ = try await getActionsVariable(owner: owner, repo: repo, name: AppSettings.actionsVariableName)
+        } catch GitHubAPIError.httpError(let statusCode, let message) where statusCode == 403 {
+            canReadVariables = false
+            missingPermissions.append("Variables（读写）")
+            warnings.append("查询仓库 Actions 变量返回 403：\(message)")
+        } catch {
+            warnings.append("查询仓库 Actions 变量失败：\(error.localizedDescription)")
+        }
+
+        do {
+            _ = try await listSelfHostedRunners(owner: owner, repo: repo)
+        } catch GitHubAPIError.httpError(let statusCode, let message) where statusCode == 403 {
+            canListRunners = false
+            missingPermissions.append("Administration（自托管运行器读写）")
+            warnings.append("查询仓库自托管运行器列表返回 403：\(message)")
+        } catch {
+            warnings.append("查询仓库自托管运行器列表失败：\(error.localizedDescription)")
+        }
+
+        return FineGrainedPermissionProbeResult(
+            repositoryFullName: fullName,
+            canReadActionsVariables: canReadVariables,
+            canListSelfHostedRunners: canListRunners,
+            missingPermissions: missingPermissions,
+            warnings: warnings
+        )
     }
 
     func listRepositories() async throws -> [Repository] {
@@ -161,9 +198,16 @@ public final class DefaultGitHubAPIClient: GitHubAPIClient, Sendable {
         }
 
         // 仅当响应包含 X-OAuth-Scopes 头时（经典 PAT / OAuth Token）解析并校验所需权限范围；
-        // 细粒度 PAT 不会返回该响应头，返回 scopes = nil 以避免误阻断。
-        guard let rawScopes = response.headerValue(for: "X-OAuth-Scopes") else {
-            return TokenValidationResult(user: user, scopes: nil, missingRequiredScopes: [])
+        // 细粒度 PAT 不会返回该响应头，返回 scopes = nil 以避免误阻断，同时识别令牌类型供预检提示。
+        let rawScopes = response.headerValue(for: "X-OAuth-Scopes")
+        let tokenKind = Self.classifyTokenKind(token: token, hasOAuthScopesHeader: rawScopes != nil)
+        guard let rawScopes else {
+            return TokenValidationResult(
+                user: user,
+                scopes: nil,
+                missingRequiredScopes: [],
+                tokenKind: tokenKind
+            )
         }
 
         let parsedScopes = Self.parseOAuthScopes(rawScopes)
@@ -171,8 +215,24 @@ public final class DefaultGitHubAPIClient: GitHubAPIClient, Sendable {
         return TokenValidationResult(
             user: user,
             scopes: parsedScopes,
-            missingRequiredScopes: missing
+            missingRequiredScopes: missing,
+            tokenKind: tokenKind
         )
+    }
+
+    /// 按令牌前缀与响应头特征区分 OAuth、经典 PAT 与细粒度 PAT。
+    public static func classifyTokenKind(token: String, hasOAuthScopesHeader: Bool) -> GitHubTokenKind {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("github_pat_") {
+            return .fineGrainedPAT
+        }
+        if trimmed.hasPrefix("gho_") || trimmed.hasPrefix("ghu_") {
+            return .oauth
+        }
+        if trimmed.hasPrefix("ghp_") {
+            return .classicPAT
+        }
+        return hasOAuthScopesHeader ? .classicPAT : .fineGrainedPAT
     }
 
     public func listRepositories(page: Int = 1, perPage: Int = 100) async throws -> [Repository] {
