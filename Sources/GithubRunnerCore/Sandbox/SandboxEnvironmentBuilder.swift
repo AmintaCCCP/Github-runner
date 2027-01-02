@@ -596,10 +596,9 @@ public struct SandboxEnvironmentBuilder: Sendable {
             }
         }
 
-        for systemToolDir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
-            if fm.fileExists(atPath: systemToolDir) {
-                appendIfNeeded(systemToolDir)
-            }
+        for systemToolDir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"]
+        where fm.fileExists(atPath: systemToolDir) {
+            appendIfNeeded(systemToolDir)
         }
 
         return ordered.joined(separator: ":")

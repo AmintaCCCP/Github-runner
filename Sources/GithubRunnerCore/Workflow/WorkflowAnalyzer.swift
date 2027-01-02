@@ -408,10 +408,8 @@ public struct WorkflowAnalyzer: Sendable {
         guard !matrixContentLines.isEmpty else { return false }
 
         // 1. Static matrix containing literal macos-* or xcode-* labels
-        for content in matrixContentLines {
-            if matchesMacOSToken(content) {
-                return true
-            }
+        for content in matrixContentLines where matchesMacOSToken(content) {
+            return true
         }
 
         // 2. Dynamic matrix referencing needs.<job>.outputs.<output> (e.g. fromJSON(needs.select-macos-runner.outputs.macos))

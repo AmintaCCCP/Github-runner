@@ -204,27 +204,25 @@ public struct SeatbeltAllowlistPolicy: Sendable {
         if let appStorageRoot {
             let storageBases = SandboxPathNormalizer.standardizedAndResolvedPaths(for: appStorageRoot)
                 .map(Self.stripTrailingSlash)
-            for storageBase in storageBases {
-                if candidates.contains(where: { isSameOrContains($0, storageBase) || isSameOrContains(storageBase, $0) }) {
-                    return SeatbeltAllowlistEvaluation(
-                        originalPath: rawPath,
-                        normalizedPath: normalized,
-                        access: access,
-                        riskLevel: .highRisk,
-                        reason: "该路径与应用存储根目录（\(storageBase)）重叠或存在包含关系，放行后作业可能访问其他并发沙箱、日志文件或篡改运行器组件。",
-                        matchedProtectedPaths: [storageBase]
-                    )
-                }
+            for storageBase in storageBases
+            where candidates.contains(where: { isSameOrContains($0, storageBase) || isSameOrContains(storageBase, $0) }) {
+                return SeatbeltAllowlistEvaluation(
+                    originalPath: rawPath,
+                    normalizedPath: normalized,
+                    access: access,
+                    riskLevel: .highRisk,
+                    reason: "该路径与应用存储根目录（\(storageBase)）重叠或存在包含关系，放行后作业可能访问其他并发沙箱、日志文件或篡改运行器组件。",
+                    matchedProtectedPaths: [storageBase]
+                )
             }
         }
 
         // 5. 受保护系统目录
         var matchedSystem: [String] = []
-        for sysDir in Self.protectedSystemDirectories {
-            if candidates.contains(where: { isSameOrContains($0, sysDir) || isSameOrContains(sysDir, $0) }) {
-                if !matchedSystem.contains(sysDir) {
-                    matchedSystem.append(sysDir)
-                }
+        for sysDir in Self.protectedSystemDirectories
+        where candidates.contains(where: { isSameOrContains($0, sysDir) || isSameOrContains(sysDir, $0) }) {
+            if !matchedSystem.contains(sysDir) {
+                matchedSystem.append(sysDir)
             }
         }
         if !matchedSystem.isEmpty {

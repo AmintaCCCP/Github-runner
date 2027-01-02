@@ -387,7 +387,7 @@ public struct WorkflowTakeoverService: Sendable {
         cachedWorkflowsByPath: [String: DiscoveredWorkflow],
         maxConcurrentFileFetches: Int
     ) async throws -> [ParsedWorkflowEntry] {
-        var results = Array<ParsedWorkflowEntry?>(repeating: nil, count: items.count)
+        var results = [ParsedWorkflowEntry?](repeating: nil, count: items.count)
         var itemsToFetch: [(index: Int, item: GitHubContentItem)] = []
 
         for (index, item) in items.enumerated() {

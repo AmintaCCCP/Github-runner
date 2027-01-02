@@ -263,7 +263,7 @@ final class RunnerCoordinatorTests: XCTestCase {
         let binaryManager = StubBinaryManager(
             binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)
         )
-        let processRunner = RealisticSymlinkResolvingConfigProcessRunner()
+        let processRunner = SymlinkResolvingConfigProcessRunner()
         let storageManager = StorageManager(paths: paths)
 
         let repo1 = Repository(
@@ -2041,7 +2041,7 @@ private final class RecordingProcessRunner: ProcessRunner, @unchecked Sendable {
 /// resolves symlinks on `bin/Runner.Listener` to compute its runner root (just like
 /// `AppContext.BaseDirectory`), fails if `.runner` already exists in that root, and
 /// writes `.runner`, `.credentials*`, `.env`, `.path`, `_diag` into that root.
-private final class RealisticSymlinkResolvingConfigProcessRunner: ProcessRunner, @unchecked Sendable {
+private final class SymlinkResolvingConfigProcessRunner: ProcessRunner, @unchecked Sendable {
     private let lock = NSLock()
     private var _configSuccessCount = 0
     private var _configFailureCount = 0

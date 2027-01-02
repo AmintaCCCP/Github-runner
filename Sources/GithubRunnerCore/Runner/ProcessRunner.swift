@@ -401,9 +401,9 @@ public final class FoundationProcessRunner: ProcessRunner, Sendable {
         #if canImport(Darwin) || canImport(Glibc)
         let pid = process.processIdentifier
         if pid > 0 {
-            let setResult = setpgid(pid, pid)
+            _ = setpgid(pid, pid)
             let actualPGID = getpgid(pid)
-            if (setResult == 0 || actualPGID == pid), actualPGID == pid, actualPGID != getpgrp() {
+            if actualPGID == pid, actualPGID != getpgrp() {
                 isolatedPGID = pid
             }
         }

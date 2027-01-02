@@ -278,7 +278,7 @@ struct RepositoriesView: View {
                 .padding(.vertical, 12)
 
                 if let healthStatus,
-                   (healthStatus.lifecycleState == .backingOff || healthStatus.lifecycleState == .paused) {
+                   healthStatus.lifecycleState == .backingOff || healthStatus.lifecycleState == .paused {
                     Divider()
                     HStack(spacing: 10) {
                         Image(systemName: healthStatus.lifecycleState == .paused ? "pause.circle.fill" : "clock.arrow.circlepath")

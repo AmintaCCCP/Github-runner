@@ -368,10 +368,9 @@ public struct SeatbeltProfileBuilder: Sendable {
             for base in homeBases {
                 let candidateURL = URL(fileURLWithPath: base, isDirectory: true)
                     .appendingPathComponent(relativePath, isDirectory: isDirectory)
-                for path in SandboxPathNormalizer.standardizedAndResolvedPaths(for: candidateURL) {
-                    if seen.insert(path).inserted {
-                        paths.append(path)
-                    }
+                for path in SandboxPathNormalizer.standardizedAndResolvedPaths(for: candidateURL)
+                where seen.insert(path).inserted {
+                    paths.append(path)
                 }
             }
         }
@@ -385,10 +384,9 @@ public struct SeatbeltProfileBuilder: Sendable {
         for raw in rawPaths {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            for variant in SandboxPathNormalizer.canonicalPrefixes(for: trimmed) {
-                if seen.insert(variant).inserted {
-                    result.append(variant)
-                }
+            for variant in SandboxPathNormalizer.canonicalPrefixes(for: trimmed)
+            where seen.insert(variant).inserted {
+                result.append(variant)
             }
         }
         return result

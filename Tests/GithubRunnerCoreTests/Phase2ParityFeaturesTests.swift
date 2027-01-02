@@ -134,7 +134,7 @@ final class Phase2ParityFeaturesTests: XCTestCase {
         var settings = AppSettings()
         settings.customEnvironmentVariables = [secretEntry]
         let encodedData = try JSONEncoder().encode(settings)
-        let encodedText = String(decoding: encodedData, as: UTF8.self)
+        let encodedText = try XCTUnwrap(String(bytes: encodedData, encoding: .utf8))
         XCTAssertFalse(encodedText.contains("ghp_super_secret_plain_value"))
     }
 
