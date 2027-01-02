@@ -396,6 +396,21 @@ public struct DiscoveredWorkflow: Identifiable, Equatable, Sendable {
     }
 }
 
+/// 工作流自动化 PR 类型：接管路由、回滚还原或运行器标签同步。
+public enum WorkflowPullRequestKind: String, Codable, Equatable, Sendable {
+    case takeover
+    case rollback
+    case labelSync
+
+    public var displayTitle: String {
+        switch self {
+        case .takeover: return "接管路由 PR"
+        case .rollback: return "回滚还原 PR"
+        case .labelSync: return "标签同步 PR"
+        }
+    }
+}
+
 public struct RepositoryWorkflowState: Identifiable, Equatable, Sendable {
     public var id: Int { repository.id }
     public let repository: Repository
@@ -403,6 +418,12 @@ public struct RepositoryWorkflowState: Identifiable, Equatable, Sendable {
     public let variableState: LocalRunnerVariableState
     public let inspectionWarnings: [String]
     public let inspectionError: String?
+    /// 仓库级待合并的批量接管 PR（如 `local-runner/enable-batch`）。
+    public let pendingBatchTakeoverPR: PullRequestSummary?
+    /// 仓库级待合并的工作流回滚 PR（如 `local-runner/rollback-*`）。
+    public let pendingRollbackPR: PullRequestSummary?
+    /// 仓库级待合并的运行器标签同步 PR（如 `local-runner/sync-label`）。
+    public let pendingLabelSyncPR: PullRequestSummary?
 
     public var hasManagedWorkflows: Bool {
         workflows.contains { $0.status == .managed }
@@ -417,13 +438,19 @@ public struct RepositoryWorkflowState: Identifiable, Equatable, Sendable {
         workflows: [DiscoveredWorkflow],
         variableState: LocalRunnerVariableState,
         inspectionWarnings: [String] = [],
-        inspectionError: String? = nil
+        inspectionError: String? = nil,
+        pendingBatchTakeoverPR: PullRequestSummary? = nil,
+        pendingRollbackPR: PullRequestSummary? = nil,
+        pendingLabelSyncPR: PullRequestSummary? = nil
     ) {
         self.repository = repository
         self.workflows = workflows
         self.variableState = variableState
         self.inspectionWarnings = inspectionWarnings
         self.inspectionError = inspectionError
+        self.pendingBatchTakeoverPR = pendingBatchTakeoverPR
+        self.pendingRollbackPR = pendingRollbackPR
+        self.pendingLabelSyncPR = pendingLabelSyncPR
     }
 }
 
@@ -451,11 +478,59 @@ public struct RepositoryPage: Equatable, Sendable {
     }
 }
 
+/// GitHub 访问令牌类型分类。
+public enum GitHubTokenKind: String, Codable, Equatable, Sendable {
+    case oauth
+    case classicPAT
+    case fineGrainedPAT
+    case unknown
+
+    public var displayTitle: String {
+        switch self {
+        case .oauth: return "GitHub OAuth 令牌"
+        case .classicPAT: return "经典个人访问令牌（Classic PAT）"
+        case .fineGrainedPAT: return "细粒度个人访问令牌（Fine-Grained PAT）"
+        case .unknown: return "GitHub 访问令牌"
+        }
+    }
+}
+
+/// 细粒度 PAT 仓库级只读权限探测结果，用于在真正接管或启动前提前暴露 HTTP 403 权限缺口。
+public struct FineGrainedPermissionProbeResult: Equatable, Sendable {
+    public let repositoryFullName: String
+    public let canReadActionsVariables: Bool
+    public let canListSelfHostedRunners: Bool
+    public let missingPermissions: [String]
+    public let warnings: [String]
+
+    public var hasPermissionGaps: Bool {
+        !missingPermissions.isEmpty
+    }
+
+    public init(
+        repositoryFullName: String,
+        canReadActionsVariables: Bool,
+        canListSelfHostedRunners: Bool,
+        missingPermissions: [String] = [],
+        warnings: [String] = []
+    ) {
+        self.repositoryFullName = repositoryFullName
+        self.canReadActionsVariables = canReadActionsVariables
+        self.canListSelfHostedRunners = canListSelfHostedRunners
+        self.missingPermissions = missingPermissions
+        self.warnings = warnings
+    }
+}
+
 public struct TokenValidationResult: Equatable, Sendable {
     public let user: GitHubUser
     /// 经典 PAT 或 OAuth Token 返回的权限集合；细粒度 PAT 无 `X-OAuth-Scopes` 响应头时为 `nil`。
     public let scopes: Set<String>?
     public let missingRequiredScopes: [String]
+    /// 识别出的令牌类型（OAuth / 经典 PAT / 细粒度 PAT）。
+    public let tokenKind: GitHubTokenKind
+    /// 针对细粒度 PAT 的可选只读权限探测结果。
+    public let permissionProbe: FineGrainedPermissionProbeResult?
 
     public var hasRequiredScopes: Bool {
         missingRequiredScopes.isEmpty
@@ -464,11 +539,15 @@ public struct TokenValidationResult: Equatable, Sendable {
     public init(
         user: GitHubUser,
         scopes: Set<String>? = nil,
-        missingRequiredScopes: [String] = []
+        missingRequiredScopes: [String] = [],
+        tokenKind: GitHubTokenKind = .unknown,
+        permissionProbe: FineGrainedPermissionProbeResult? = nil
     ) {
         self.user = user
         self.scopes = scopes
         self.missingRequiredScopes = missingRequiredScopes
+        self.tokenKind = tokenKind
+        self.permissionProbe = permissionProbe
     }
 }
 

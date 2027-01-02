@@ -86,21 +86,21 @@ public final class InMemoryTokenStore: TokenStore, @unchecked Sendable {
     }
 
     public func saveToken(_ token: String) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        self.token = token
+        lock.withLock {
+            self.token = token
+        }
     }
 
     public func loadToken() throws -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return token
+        lock.withLock {
+            token
+        }
     }
 
     public func deleteToken() throws {
-        lock.lock()
-        defer { lock.unlock() }
-        token = nil
+        lock.withLock {
+            token = nil
+        }
     }
 }
 
@@ -124,9 +124,7 @@ public final class KeychainTokenStore: TokenStore, Sendable {
 
     public func saveToken(_ token: String) throws {
         #if canImport(Security)
-        guard let data = token.data(using: .utf8) else {
-            throw TokenStoreError.encodingFailed
-        }
+        let data = Data(token.utf8)
 
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

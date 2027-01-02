@@ -75,35 +75,10 @@ public struct AppIntegrationPreferences: Codable, Equatable, Sendable {
     }
 }
 
-/// 运行器标签合法性校验器，避免按键即时写入导致非法标签破坏 GitHub Actions 路由。
-public enum RunnerLabelValidator {
-    public static let minLength = 1
-    public static let maxLength = 64
-
-    public static func validate(_ rawValue: String) -> String? {
-        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return "运行器标签不能为空。"
-        }
-        if rawValue != trimmed {
-            return "运行器标签首尾不能包含空格。"
-        }
-        if trimmed.count > maxLength {
-            return "运行器标签长度不能超过 \(maxLength) 个字符。"
-        }
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
-        if trimmed.unicodeScalars.contains(where: { !allowed.contains($0) }) {
-            return "仅允许使用英文字母、数字、连字符（-）、下划线（_）与点号（.）。"
-        }
-        return nil
-    }
-}
-
 /// 错误恢复操作动作，用于引导用户在错误横幅中一键恢复。
 public enum ErrorRecoveryAction: Equatable, Sendable {
     case reauthenticate
     case retry
-    case openSettings
     case openStorage
     case openLogs
     case openGitHubTokenPage
@@ -112,7 +87,6 @@ public enum ErrorRecoveryAction: Equatable, Sendable {
         switch self {
         case .reauthenticate: return "重新登录"
         case .retry: return "重试"
-        case .openSettings: return "打开设置"
         case .openStorage: return "前往存储与沙箱"
         case .openLogs: return "查看日志"
         case .openGitHubTokenPage: return "生成新令牌"

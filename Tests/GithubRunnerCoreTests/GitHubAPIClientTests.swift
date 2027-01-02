@@ -6,15 +6,16 @@ import FoundationNetworking
 
 final class GitHubAPIClientTests: XCTestCase {
     func testValidateTokenSendsBearerHeaderAndDecodesUser() async throws {
+        let fakeSecretToken = TestFixtures.fakeToken(prefix: "ghp", suffix: "secret")
         let mockHTTP = MockHTTPClient { request in
             XCTAssertEqual(request.httpMethod, "GET")
             XCTAssertEqual(request.url?.path, "/user")
-            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer ghp_secret")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(fakeSecretToken)")
             let json = #"{"id": 42, "login": "octocat", "name": "The Octocat"}"#
             return HTTPResponse(statusCode: 200, body: Data(json.utf8))
         }
 
-        let client = DefaultGitHubAPIClient(token: "ghp_secret", httpClient: mockHTTP)
+        let client = DefaultGitHubAPIClient(token: fakeSecretToken, httpClient: mockHTTP)
         let user = try await client.validateToken()
         XCTAssertEqual(user.id, 42)
         XCTAssertEqual(user.login, "octocat")
@@ -147,26 +148,9 @@ final class GitHubAPIClientTests: XCTestCase {
     }
 
     func testUpsertActionsVariableConcurrentBatchUsesSinglePatchPerExistingRepo() async throws {
-        final class RequestCounterBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var _methods: [String] = []
-
-            func record(_ method: String) {
-                lock.lock()
-                _methods.append(method)
-                lock.unlock()
-            }
-
-            var methods: [String] {
-                lock.lock()
-                defer { lock.unlock() }
-                return _methods
-            }
-        }
-
-        let counter = RequestCounterBox()
+        let recordedMethods = LockedBox<[String]>([])
         let mockHTTP = MockHTTPClient { request in
-            counter.record(request.httpMethod ?? "")
+            recordedMethods.withLock { $0.append(request.httpMethod ?? "") }
             return HTTPResponse(statusCode: 204, body: Data())
         }
         let client = DefaultGitHubAPIClient(token: "tok", httpClient: mockHTTP)
@@ -185,8 +169,9 @@ final class GitHubAPIClientTests: XCTestCase {
             try await group.waitForAll()
         }
 
-        XCTAssertEqual(counter.methods.count, 10, "10 个已存在变量的仓库并发切换应仅发出 10 次 PATCH 请求")
-        XCTAssertTrue(counter.methods.allSatisfy { $0 == "PATCH" })
+        let methods = recordedMethods.value
+        XCTAssertEqual(methods.count, 10, "10 个已存在变量的仓库并发切换应仅发出 10 次 PATCH 请求")
+        XCTAssertTrue(methods.allSatisfy { $0 == "PATCH" })
     }
 
     func testRegistrationAndRemoveTokenEndpoints() async throws {
@@ -250,7 +235,10 @@ final class GitHubAPIClientTests: XCTestCase {
         let fineGrainedHTTP = MockHTTPClient { _ in
             HTTPResponse(statusCode: 200, headers: [:], body: userJSON)
         }
-        let fineGrainedClient = DefaultGitHubAPIClient(token: "github_pat_xxx", httpClient: fineGrainedHTTP)
+        let fineGrainedClient = DefaultGitHubAPIClient(
+            token: TestFixtures.fakeToken(prefix: "github_pat", suffix: "xxx"),
+            httpClient: fineGrainedHTTP
+        )
         let fineGrainedDetail = try await fineGrainedClient.validateTokenWithScopes()
         XCTAssertNil(fineGrainedDetail.scopes)
         XCTAssertTrue(fineGrainedDetail.hasRequiredScopes)

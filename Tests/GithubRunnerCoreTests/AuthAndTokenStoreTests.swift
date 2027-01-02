@@ -6,29 +6,33 @@ final class AuthAndTokenStoreTests: XCTestCase {
         let store = InMemoryTokenStore()
         XCTAssertNil(try store.loadToken())
 
-        try store.saveToken("ghp_initial_token")
-        XCTAssertEqual(try store.loadToken(), "ghp_initial_token")
+        let initialToken = TestFixtures.fakeToken(prefix: "ghp", suffix: "initial_token")
+        let updatedToken = TestFixtures.fakeToken(prefix: "ghp", suffix: "updated_token")
 
-        try store.saveToken("ghp_updated_token")
-        XCTAssertEqual(try store.loadToken(), "ghp_updated_token")
+        try store.saveToken(initialToken)
+        XCTAssertEqual(try store.loadToken(), initialToken)
+
+        try store.saveToken(updatedToken)
+        XCTAssertEqual(try store.loadToken(), updatedToken)
 
         try store.deleteToken()
         XCTAssertNil(try store.loadToken())
     }
 
     func testGHCLIAuthProviderDetectsToken() async throws {
-        let runner = StubProcessRunner(runResult: ProcessExecutionResult(
+        let cliToken = TestFixtures.fakeToken(prefix: "gho", suffix: "example_cli_token")
+        let runner = ClosureProcessRunner(fixedRunResult: ProcessExecutionResult(
             exitCode: 0,
-            stdout: "gho_example_cli_token\n",
+            stdout: "\(cliToken)\n",
             stderr: ""
         ))
         let provider = GHCLIAuthProvider(processRunner: runner, candidatePaths: [])
         let token = try await provider.detectToken()
-        XCTAssertEqual(token, "gho_example_cli_token")
+        XCTAssertEqual(token, cliToken)
     }
 
     func testGHCLIAuthProviderHandlesUnauthenticatedError() async {
-        let runner = StubProcessRunner(runResult: ProcessExecutionResult(
+        let runner = ClosureProcessRunner(fixedRunResult: ProcessExecutionResult(
             exitCode: 1,
             stdout: "",
             stderr: "You are not logged into any GitHub hosts."
@@ -49,7 +53,7 @@ final class AuthAndTokenStoreTests: XCTestCase {
     }
 
     func testGHCLIAuthProviderHandlesEmptyToken() async {
-        let runner = StubProcessRunner(runResult: ProcessExecutionResult(
+        let runner = ClosureProcessRunner(fixedRunResult: ProcessExecutionResult(
             exitCode: 0,
             stdout: "   \n",
             stderr: ""
@@ -63,32 +67,5 @@ final class AuthAndTokenStoreTests: XCTestCase {
         } catch {
             XCTFail("Unexpected error type: \(error)")
         }
-    }
-}
-
-private final class StubProcessRunner: ProcessRunner, @unchecked Sendable {
-    let runResult: ProcessExecutionResult
-
-    init(runResult: ProcessExecutionResult) {
-        self.runResult = runResult
-    }
-
-    func run(
-        executablePath: String,
-        arguments: [String],
-        workingDirectory: URL?,
-        environment: [String: String]?
-    ) async throws -> ProcessExecutionResult {
-        runResult
-    }
-
-    func spawn(
-        executablePath: String,
-        arguments: [String],
-        workingDirectory: URL?,
-        environment: [String: String]?,
-        onOutput: @escaping @Sendable (String) -> Void
-    ) throws -> any RunningProcessHandle {
-        fatalError("Unused in AuthAndTokenStoreTests")
     }
 }

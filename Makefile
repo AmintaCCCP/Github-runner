@@ -30,17 +30,18 @@ lint:
 	@python3 -c "import ast, pathlib; ast.parse(pathlib.Path('scripts/generate-icon.py').read_text(encoding='utf-8'))"
 	@echo "==> 校验 YAML 工作流与配置语法..."
 	@if command -v ruby >/dev/null 2>&1; then \
-		ruby -EUTF-8 -ryaml -e 'Dir.glob(".github/workflows/*.yml").concat([".swiftlint.yml", ".pre-commit-config.yaml"].select { |f| File.exist?(f) }).each { |f| YAML.load_file(f); puts "OK: #{f}" }'; \
+		ruby -EUTF-8 -ryaml -e '(Dir.glob(".github/workflows/*.yml") + Dir.glob(".github/actions/*/action.yml") + [".swiftlint.yml", ".pre-commit-config.yaml"].select { |f| File.exist?(f) }).each { |f| YAML.load_file(f); puts "OK: #{f}" }'; \
 	elif python3 -c "import yaml" >/dev/null 2>&1; then \
-		python3 -c 'import glob, os, yaml; [yaml.safe_load(open(f)) for f in glob.glob(".github/workflows/*.yml") + [p for p in [".swiftlint.yml", ".pre-commit-config.yaml"] if os.path.exists(p)]]'; \
+		python3 -c 'import glob, os, yaml; [yaml.safe_load(open(f)) for f in glob.glob(".github/workflows/*.yml") + glob.glob(".github/actions/*/action.yml") + [p for p in [".swiftlint.yml", ".pre-commit-config.yaml"] if os.path.exists(p)]]'; \
 	else \
 		echo "提示：未检测到 ruby 或 PyYAML，跳过 YAML 解析检查。"; \
 	fi
 	@if command -v swiftlint >/dev/null 2>&1; then \
-		echo "==> 运行 SwiftLint..."; \
-		swiftlint lint --config .swiftlint.yml; \
+		echo "==> 运行 SwiftLint（严格模式）..."; \
+		swiftlint lint --strict --config .swiftlint.yml; \
 	else \
-		echo "提示：未安装 swiftlint，跳过 Swift 静态检查（可通过 brew install swiftlint 安装）。"; \
+		echo "错误：未安装 swiftlint，无法执行严格静态检查（请执行 brew install swiftlint 安装）。" >&2; \
+		exit 1; \
 	fi
 
 format:

@@ -68,7 +68,7 @@ struct SurfaceCard<Content: View>: View {
 
 struct StatusPill: View {
     let title: String
-    var systemImage: String? = nil
+    var systemImage: String?
     var showDot: Bool = false
     let tint: Color
     var monospaced: Bool = false
@@ -104,7 +104,7 @@ struct StatusPill: View {
 
 struct SectionHeader<Accessory: View>: View {
     let title: String
-    var subtitle: String? = nil
+    var subtitle: String?
     @ViewBuilder let accessory: () -> Accessory
 
     init(_ title: String, subtitle: String? = nil, @ViewBuilder accessory: @escaping () -> Accessory) {
@@ -362,10 +362,10 @@ struct FinderAutomationActionButtons: View {
 struct MetricTile: View {
     let title: String
     let value: String
-    var subtitle: String? = nil
+    var subtitle: String?
     let systemImage: String
     let tint: Color
-    var onTap: (() -> Void)? = nil
+    var onTap: (() -> Void)?
 
     var body: some View {
         Group {

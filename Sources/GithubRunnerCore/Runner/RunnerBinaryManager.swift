@@ -1,4 +1,5 @@
 import Foundation
+import RegexBuilder
 
 public enum RunnerBinaryError: Error, LocalizedError, Equatable, Sendable {
     case matchingAssetNotFound(HostArchitecture)
@@ -73,7 +74,7 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
         retainedVersions: Int = AppSettings.defaultRetainedBinaryVersions,
         maxDownloadRetries: Int = 3,
         downloadTimeoutInterval: TimeInterval = 300,
-        sleepNanoseconds: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
+        sleepNanoseconds: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(for: .nanoseconds($0)) },
         jitterFactor: @escaping @Sendable () -> Double = { Double.random(in: 0.75...1.25) }
     ) {
         self.apiClient = apiClient
@@ -527,24 +528,48 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
         }
 
         if let suffix = inferredSuffix {
-            let escapedSuffix = NSRegularExpression.escapedPattern(for: suffix)
-            let markerPattern = #"<!--\s*BEGIN\s+SHA\s+"# + escapedSuffix + #"\s*-->\s*([a-fA-F0-9]{64})\s*<!--\s*END\s+SHA\s+"# + escapedSuffix + #"\s*-->"#
-            if let regex = try? NSRegularExpression(pattern: markerPattern, options: [.caseInsensitive]),
-               let match = regex.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)),
-               let hashRange = Range(match.range(at: 1), in: body) {
-                return String(body[hashRange]).lowercased()
+            let markerRegex = Regex {
+                "<!--"
+                ZeroOrMore(.whitespace)
+                "BEGIN"
+                OneOrMore(.whitespace)
+                "SHA"
+                OneOrMore(.whitespace)
+                suffix
+                ZeroOrMore(.whitespace)
+                "-->"
+                ZeroOrMore(.whitespace)
+                Capture {
+                    Repeat(count: 64) {
+                        CharacterClass(.hexDigit)
+                    }
+                }
+                ZeroOrMore(.whitespace)
+                "<!--"
+                ZeroOrMore(.whitespace)
+                "END"
+                OneOrMore(.whitespace)
+                "SHA"
+                OneOrMore(.whitespace)
+                suffix
+                ZeroOrMore(.whitespace)
+                "-->"
+            }.ignoresCase()
+            if let match = body.firstMatch(of: markerRegex) {
+                return String(match.output.1).lowercased()
             }
         }
 
         // 回退匹配包含 asset.name 且附带 64 位十六进制哈希的行
         for line in body.components(separatedBy: .newlines) where line.contains(asset.name) {
-            let pattern = #"\b([a-fA-F0-9]{64})\b"#
-            if let range = line.range(of: pattern, options: .regularExpression) {
-                return String(line[range]).lowercased()
+            if let match = line.firstMatch(of: Self.sha256HexRegex) {
+                return String(match.output).lowercased()
             }
         }
         return nil
     }
+
+    private static let sha256HexRegex = #/\b[a-fA-F0-9]{64}\b/#
 
     // MARK: - 安全校验与缓存管理
 
