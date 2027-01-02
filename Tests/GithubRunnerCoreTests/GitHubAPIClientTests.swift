@@ -291,11 +291,11 @@ final class GitHubAPIClientTests: XCTestCase {
                 if capturedIfNoneMatch == "\"etag-v1\"" {
                     return HTTPResponse(statusCode: 304, headers: ["ETag": "\"etag-v1\""], body: Data())
                 }
-                let runsJSON = #"{"workflow_runs":[{"id":9001,"name":"CI","status":"queued"}]}"#
+                let runsJSON = #"{"total_count":1,"workflow_runs":[{"id":9001,"name":"CI","status":"queued"}]}"#
                 return HTTPResponse(statusCode: 200, headers: ["ETag": "\"etag-v1\""], body: Data(runsJSON.utf8))
             }
             if method == "GET" && path == "/repos/acme/demo/actions/runs/9001/jobs" {
-                let jobsJSON = #"{"jobs":[{"id":555,"run_id":9001,"name":"macos-build","status":"queued","labels":["self-hosted","macOS","local-mac-runner"]}]}"#
+                let jobsJSON = #"{"total_count":1,"jobs":[{"id":555,"run_id":9001,"name":"macos-build","status":"queued","labels":["self-hosted","macOS","local-mac-runner"]}]}"#
                 return HTTPResponse(statusCode: 200, body: Data(jobsJSON.utf8))
             }
             return HTTPResponse(statusCode: 404, body: Data())
@@ -307,9 +307,9 @@ final class GitHubAPIClientTests: XCTestCase {
 
         let firstPoll = try await client.listQueuedWorkflowJobs(owner: "acme", repo: "demo", ifNoneMatch: nil)
         XCTAssertFalse(firstPoll.notModified)
-        XCTAssertEqual(firstPoll.eTag, "\"etag-v1\"")
+        XCTAssertEqual(firstPoll.etag, "\"etag-v1\"")
         XCTAssertEqual(firstPoll.jobs.count, 1)
-        XCTAssertEqual(firstPoll.jobs.first?.jobID, 555)
+        XCTAssertEqual(firstPoll.jobs.first?.id, 555)
         XCTAssertEqual(firstPoll.jobs.first?.labels, ["self-hosted", "macOS", "local-mac-runner"])
 
         let secondPoll = try await client.listQueuedWorkflowJobs(owner: "acme", repo: "demo", ifNoneMatch: "\"etag-v1\"")

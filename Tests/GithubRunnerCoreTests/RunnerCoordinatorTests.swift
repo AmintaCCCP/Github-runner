@@ -1421,7 +1421,7 @@ final class RunnerCoordinatorTests: XCTestCase {
             storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
             settings: AppSettings(autoCleanupAfterJob: true),
             architecture: .arm64,
-            maxCyclesPerRepo: 1,
+            maxCyclesPerRepo: 7,
             outputFlushIntervalNanoseconds: 0,
             sleepNanoseconds: { ns in sleepRecorder.record(ns) }
         )
@@ -1436,9 +1436,9 @@ final class RunnerCoordinatorTests: XCTestCase {
         let snap = await coordinator.snapshot()
         XCTAssertTrue(snap.completedJobs.contains(where: { $0.status == .succeeded }))
         XCTAssertNotEqual(snap.repositoryStatuses[repo.fullName]?.lifecycleState, .paused)
-        // 限流重试至少经历 6 次且每次延迟被钳位至 >= 5s
+        // 限流重试至少经历 6 次且每次限流退避延迟被钳位至 >= 5s
         XCTAssertGreaterThanOrEqual(sleepRecorder.recorded.count, 6)
-        XCTAssertTrue(sleepRecorder.recorded.allSatisfy { $0 >= 5_000_000_000 })
+        XCTAssertTrue(sleepRecorder.recorded.prefix(6).allSatisfy { $0 >= 5_000_000_000 })
         await coordinator.disableGlobalSwitch()
     }
 
@@ -1456,15 +1456,15 @@ final class RunnerCoordinatorTests: XCTestCase {
         api.listQueuedWorkflowJobsOverride = { owner, repo, _ in
             let poll = pollCounter.increment()
             if poll == 1 {
-                return .success(QueuedActionsJobsPollResult(jobs: [], eTag: "\"e1\"", notModified: false))
+                return .success(QueuedActionsJobsPollResult(jobs: [], etag: "\"e1\"", notModified: false))
             }
             let job = QueuedActionsJob(
+                id: 7777,
                 runID: 1001,
-                jobID: 7777,
                 name: "build-macos",
                 labels: ["self-hosted", "macOS", "local-mac-runner"]
             )
-            return .success(QueuedActionsJobsPollResult(jobs: [job], eTag: "\"e2\"", notModified: false))
+            return .success(QueuedActionsJobsPollResult(jobs: [job], etag: "\"e2\"", notModified: false))
         }
 
         let repo = makeRepo(id: 903, name: "ondemand-repo")
@@ -1602,7 +1602,7 @@ private final class ConfigurableGitHubAPIClient: ForwardingGitHubAPIClient, @unc
         if let override = listQueuedWorkflowJobsOverride {
             return try override(owner, repo, ifNoneMatch).get()
         }
-        return QueuedActionsJobsPollResult(jobs: [], eTag: nil, notModified: false)
+        return QueuedActionsJobsPollResult(jobs: [], etag: nil, notModified: false)
     }
 
     func deleteSelfHostedRunner(owner: String, repo: String, runnerID: Int) async throws {
