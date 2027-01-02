@@ -45,6 +45,7 @@ struct GithubRunnerApp: App {
     init() {
         let state = AppState()
         _appState = StateObject(wrappedValue: state)
+        appDelegate.appState = state
         // 启动阶段即触发会话恢复，避免仅以菜单栏模式启动时无法恢复登录态
         Task { @MainActor in
             await state.restoreSessionOnLaunch()
@@ -52,14 +53,11 @@ struct GithubRunnerApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("GithubRunner", id: "main") {
+        Window("GithubRunner", id: "main") {
             ContentView()
                 .environmentObject(appState)
                 .environmentObject(appState.logStore)
                 .frame(minWidth: 860, minHeight: 580)
-                .onAppear {
-                    appDelegate.appState = appState
-                }
         }
         .defaultSize(width: 1040, height: 700)
         .windowResizability(.contentMinSize)
@@ -67,20 +65,16 @@ struct GithubRunnerApp: App {
         MenuBarExtra {
             MenuBarView()
                 .environmentObject(appState)
-                .onAppear {
-                    appDelegate.appState = appState
-                }
         } label: {
             Label("GithubRunner", systemImage: menuBarSymbolName)
+                .accessibilityLabel("GithubRunner 本地运行器")
+                .accessibilityValue(menuBarAccessibilityValue)
         }
         .menuBarExtraStyle(.window)
 
         Settings {
             SettingsView()
                 .environmentObject(appState)
-                .onAppear {
-                    appDelegate.appState = appState
-                }
         }
     }
 
@@ -93,5 +87,22 @@ struct GithubRunnerApp: App {
             return "bolt.horizontal.circle.fill"
         }
         return "bolt.horizontal.circle"
+    }
+
+    private var menuBarAccessibilityValue: String {
+        let snapshot = appState.coordinatorSnapshot
+        let runningCount = snapshot.activeSessions.filter { $0.state == .runningJob }.count
+        let queuedCount = snapshot.repositoryStatuses.values.filter { $0.lifecycleState == .queued }.count
+        return AccessibilityCopyFormatter.menuBarStatusValue(
+            isAuthenticated: appState.isAuthenticated,
+            isGlobalSwitchEnabled: snapshot.isGlobalSwitchEnabled,
+            isDraining: snapshot.isDraining,
+            isNetworkOffline: snapshot.isNetworkOffline,
+            activeSessionCount: snapshot.activeSessions.count,
+            runningJobCount: runningCount,
+            queuedRepositoryCount: queuedCount,
+            hasGlobalAlert: snapshot.globalAlertMessage != nil,
+            downloadProgress: snapshot.downloadProgress
+        )
     }
 }

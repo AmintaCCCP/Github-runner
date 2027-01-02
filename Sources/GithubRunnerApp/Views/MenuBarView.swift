@@ -6,6 +6,7 @@ struct MenuBarView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
+    @ScaledMetric(relativeTo: .caption) private var sessionRowHeight: CGFloat = 22
 
     var body: some View {
         let snapshot = appState.coordinatorSnapshot
@@ -47,7 +48,37 @@ struct MenuBarView: View {
                 }
             }
 
-            if let error = appState.globalSwitchError {
+            if let alertMessage = snapshot.globalAlertMessage {
+                InlineBanner(
+                    message: alertMessage,
+                    systemImage: "exclamationmark.octagon.fill",
+                    tint: .red,
+                    actionTitle: "打开窗口",
+                    onAction: {
+                        NSApp.activate()
+                        openWindow(id: "main")
+                    },
+                    compact: true
+                )
+            } else if snapshot.isNetworkOffline {
+                InlineBanner(
+                    message: "网络已断开，本地运行器暂停轮询，恢复后自动重连。",
+                    systemImage: "wifi.slash",
+                    tint: .orange,
+                    compact: true
+                )
+            } else if snapshot.isDraining {
+                InlineBanner(
+                    message: "正在优雅排空运行中的作业…",
+                    systemImage: "hourglass",
+                    tint: .blue,
+                    actionTitle: "强制停止",
+                    onAction: {
+                        Task { await appState.forceStopImmediately() }
+                    },
+                    compact: true
+                )
+            } else if let error = appState.globalSwitchError {
                 let hasNoManaged = appState.managedRepositories.isEmpty
                 InlineBanner(
                     message: error,
@@ -67,6 +98,7 @@ struct MenuBarView: View {
                     onDismiss: {
                         appState.globalSwitchError = nil
                         appState.globalSwitchErrorDetails = []
+                        appState.globalSwitchErrorAction = nil
                     },
                     compact: true
                 )
@@ -75,6 +107,11 @@ struct MenuBarView: View {
                     message: pausedReason,
                     systemImage: "battery.25percent",
                     tint: .orange,
+                    actionTitle: appState.managedRepositories.isEmpty ? nil : "立即恢复",
+                    actionDisabled: snapshot.isTransitioning,
+                    onAction: {
+                        Task { await appState.setGlobalSwitch(true) }
+                    },
                     compact: true
                 )
             }
@@ -100,7 +137,7 @@ struct MenuBarView: View {
             Divider()
 
             if !sessions.isEmpty {
-                let listHeight = min(CGFloat(sessions.count) * 26, 120)
+                let listHeight = min(CGFloat(sessions.count) * (sessionRowHeight + 4), 128)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("活跃运行器")
@@ -115,23 +152,27 @@ struct MenuBarView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 4) {
                             ForEach(sessions) { session in
+                                let statusLabel = session.currentJobName ?? SemanticCopy.sessionStateTitle(session.state)
                                 HStack(spacing: 8) {
                                     Circle()
                                         .fill(session.state.statusTint)
                                         .frame(width: 7, height: 7)
+                                        .accessibilityHidden(true)
                                     Text(session.repositoryFullName)
                                         .font(.caption.weight(.medium))
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                     Spacer(minLength: 6)
-                                    Text(session.currentJobName ?? SemanticCopy.sessionStateTitle(session.state))
+                                    Text(statusLabel)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                         .frame(maxWidth: 118, alignment: .trailing)
                                 }
-                                .frame(height: 22)
+                                .frame(minHeight: sessionRowHeight)
+                                .accessibilityElement(children: .combine)
+                                .accessibilityLabel("\(session.repositoryFullName)，状态：\(statusLabel)")
                             }
                         }
                     }

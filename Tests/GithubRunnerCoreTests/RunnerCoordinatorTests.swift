@@ -1348,6 +1348,189 @@ final class RunnerCoordinatorTests: XCTestCase {
         )
     }
 
+    func testGlobalAuthFailureResetsSwitchSessionsAndRunManifest() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerAuthResetTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+        let storageManager = StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB })
+
+        let api = ConfigurableGitHubAPIClient()
+        api.registrationTokenOverride = { _, _ in
+            .failure(GitHubAPIError.unauthorized)
+        }
+
+        let repo = makeRepo(id: 901, name: "auth-reset-repo")
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: storageManager,
+            settings: AppSettings(),
+            architecture: .arm64,
+            maxCyclesPerRepo: 2,
+            outputFlushIntervalNanoseconds: 0,
+            sleepNanoseconds: { _ in }
+        )
+
+        try await coordinator.enableGlobalSwitch(managedRepositories: [repo])
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            let snap = await coordinator.snapshot()
+            if snap.globalAlertMessage != nil && !snap.isGlobalSwitchEnabled { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let snap = await coordinator.snapshot()
+        XCTAssertFalse(snap.isGlobalSwitchEnabled, "401 熔断后必须复位全局开关")
+        XCTAssertFalse(snap.isDraining)
+        XCTAssertEqual(snap.activeConcurrencyCount, 0)
+        XCTAssertTrue(snap.activeSessions.isEmpty)
+        XCTAssertNotNil(snap.globalAlertMessage)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storageManager.runManifestFileURL.path))
+    }
+
+    func testRateLimitedBackoffClampsDelayAndDoesNotTripCircuitBreaker() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerRateLimitTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+        let sleepRecorder = SleepRecorder()
+        let attemptCounter = AttemptCounter()
+
+        let api = ConfigurableGitHubAPIClient()
+        api.registrationTokenOverride = { _, _ in
+            let attempt = attemptCounter.increment()
+            if attempt <= 6 {
+                return .failure(GitHubAPIError.rateLimited(statusCode: 429, message: "Rate limit", retryAfterSeconds: 2, resetAt: nil))
+            }
+            return .success(RunnerTokenResponse(token: "RECOVERED_TOKEN"))
+        }
+
+        let repo = makeRepo(id: 902, name: "rate-limit-repo")
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(autoCleanupAfterJob: true),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0,
+            sleepNanoseconds: { ns in sleepRecorder.record(ns) }
+        )
+
+        try await coordinator.enableGlobalSwitch(managedRepositories: [repo])
+        let deadline = Date().addingTimeInterval(4.0)
+        while Date() < deadline {
+            if await coordinator.snapshot().completedJobs.contains(where: { $0.status == .succeeded }) { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let snap = await coordinator.snapshot()
+        XCTAssertTrue(snap.completedJobs.contains(where: { $0.status == .succeeded }))
+        XCTAssertNotEqual(snap.repositoryStatuses[repo.fullName]?.lifecycleState, .paused)
+        // 限流重试至少经历 6 次且每次延迟被钳位至 >= 5s
+        XCTAssertGreaterThanOrEqual(sleepRecorder.recorded.count, 6)
+        XCTAssertTrue(sleepRecorder.recorded.allSatisfy { $0 >= 5_000_000_000 })
+        await coordinator.disableGlobalSwitch()
+    }
+
+    func testOnDemandPollingStaysIdleUntilQueuedJobAppearsAndDeduplicatesJobID() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerOnDemandTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fakeBinaryDir = try makeFakeBinaryDir(under: paths)
+
+        let pollCounter = AttemptCounter()
+        let api = ConfigurableGitHubAPIClient()
+        api.listQueuedWorkflowJobsOverride = { owner, repo, _ in
+            let poll = pollCounter.increment()
+            if poll == 1 {
+                return .success(QueuedActionsJobsPollResult(jobs: [], eTag: "\"e1\"", notModified: false))
+            }
+            let job = QueuedActionsJob(
+                runID: 1001,
+                jobID: 7777,
+                name: "build-macos",
+                labels: ["self-hosted", "macOS", "local-mac-runner"]
+            )
+            return .success(QueuedActionsJobsPollResult(jobs: [job], eTag: "\"e2\"", notModified: false))
+        }
+
+        let repo = makeRepo(id: 903, name: "ondemand-repo")
+        let coordinator = RunnerCoordinator(
+            apiClient: api,
+            binaryManager: StubBinaryManager(binary: InstalledRunnerBinary(version: "2.321.0", architecture: .arm64, directoryURL: fakeBinaryDir)),
+            processRunner: MockLifecycleProcessRunner(),
+            storageManager: StorageManager(paths: paths, volumeAvailableBytesProvider: { 50 * StorageManager.bytesPerGiB }),
+            settings: AppSettings(autoCleanupAfterJob: true),
+            architecture: .arm64,
+            maxCyclesPerRepo: 1,
+            outputFlushIntervalNanoseconds: 0,
+            sleepNanoseconds: { _ in
+                try? await Task.sleep(nanoseconds: 15_000_000)
+            },
+            onDemandPollingEnabled: true
+        )
+
+        try await coordinator.enableGlobalSwitch(managedRepositories: [repo])
+        let deadline = Date().addingTimeInterval(4.0)
+        while Date() < deadline {
+            if await coordinator.snapshot().completedJobs.contains(where: { $0.status == .succeeded }) { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let snap = await coordinator.snapshot()
+        XCTAssertTrue(snap.completedJobs.contains(where: { $0.status == .succeeded }))
+        // 同一个 jobID=7777 只会被派发一次
+        XCTAssertEqual(api.registrationTokenCalls, 1)
+        await coordinator.disableGlobalSwitch()
+    }
+
+    func testAccessibilityCopyFormatterProducesExpectedChineseSummaries() {
+        let idle = AccessibilityCopyFormatter.menuBarStatusValue(
+            isAuthenticated: true,
+            isGlobalSwitchEnabled: false,
+            isDraining: false,
+            isNetworkOffline: false,
+            activeSessionCount: 0,
+            runningJobCount: 0
+        )
+        XCTAssertTrue(idle.contains("已关闭"))
+
+        let running = AccessibilityCopyFormatter.menuBarStatusValue(
+            isAuthenticated: true,
+            isGlobalSwitchEnabled: true,
+            isDraining: false,
+            isNetworkOffline: false,
+            activeSessionCount: 3,
+            runningJobCount: 2
+        )
+        XCTAssertTrue(running.contains("2"))
+
+        let breakdown = StorageBreakdown(
+            runnerBinariesBytes: 100 * 1_048_576,
+            activeSandboxesBytes: 50 * 1_048_576,
+            reclaimableSandboxesBytes: 200 * 1_048_576,
+            logsBytes: 10 * 1_048_576,
+            sandboxes: [],
+            volumeAvailableBytes: 20 * StorageManager.bytesPerGiB
+        )
+        let summary = AccessibilityCopyFormatter.storageDistributionSummary(breakdown: breakdown)
+        XCTAssertTrue(summary.contains("总占用"))
+        XCTAssertTrue(summary.contains("可回收沙箱"))
+    }
+
     private func makeFakeBinaryDir(under paths: AppStoragePaths) throws -> URL {
         let fm = FileManager.default
         let dir = paths.binariesURL.appendingPathComponent("actions-runner-2.321.0-arm64", isDirectory: true)
@@ -1380,6 +1563,7 @@ private final class ConfigurableGitHubAPIClient: ForwardingGitHubAPIClient, @unc
 
     var upsertVariableOverride: (@Sendable (String, String, String, String) throws -> Void)?
     var registrationTokenOverride: (@Sendable (String, String) -> Result<RunnerTokenResponse, Error>)?
+    var listQueuedWorkflowJobsOverride: (@Sendable (String, String, String?) -> Result<QueuedActionsJobsPollResult, Error>)?
 
     var deletedRunnerIDs: [Int] { lock.withLock { _deletedRunnerIDs } }
     var registrationTokenCalls: Int { lock.withLock { _registrationTokenCalls } }
@@ -1412,6 +1596,13 @@ private final class ConfigurableGitHubAPIClient: ForwardingGitHubAPIClient, @unc
 
     func listSelfHostedRunners(owner: String, repo: String) async throws -> [SelfHostedRunner] {
         lock.withLock { _runners }
+    }
+
+    func listQueuedWorkflowJobs(owner: String, repo: String, ifNoneMatch: String?) async throws -> QueuedActionsJobsPollResult {
+        if let override = listQueuedWorkflowJobsOverride {
+            return try override(owner, repo, ifNoneMatch).get()
+        }
+        return QueuedActionsJobsPollResult(jobs: [], eTag: nil, notModified: false)
     }
 
     func deleteSelfHostedRunner(owner: String, repo: String, runnerID: Int) async throws {

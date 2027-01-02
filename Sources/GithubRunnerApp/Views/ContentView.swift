@@ -54,7 +54,7 @@ struct ContentView: View {
                 Task { await appState.signOut() }
             }
         } message: {
-            Text(signOutWarningMessage)
+            Text(SemanticCopy.signOutWarningMessage(snapshot: appState.coordinatorSnapshot))
         }
     }
 
@@ -84,6 +84,8 @@ struct ContentView: View {
                 .fill(.green)
                 .frame(width: 7, height: 7)
                 .opacity(appState.coordinatorSnapshot.isGlobalSwitchEnabled ? 1 : 0)
+                .accessibilityLabel("本地运行器运行中")
+                .accessibilityHidden(!appState.coordinatorSnapshot.isGlobalSwitchEnabled)
         case .repositories:
             let managedCount = appState.managedRepositories.count
             if managedCount > 0 {
@@ -115,7 +117,7 @@ struct ContentView: View {
             Divider()
             HStack(spacing: 8) {
                 Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 24))
+                    .font(.title2)
                     .foregroundStyle(.secondary)
                     .frame(width: 26, height: 26)
                     .accessibilityHidden(true)
@@ -131,6 +133,7 @@ struct ContentView: View {
                         Circle()
                             .fill(isLocalActive ? Color.green : Color.secondary.opacity(0.55))
                             .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
                         Text(isLocalActive ? "本地运行已开启" : "云端回退模式")
                             .font(.caption2)
                             .foregroundStyle(isLocalActive ? Color.green : Color.secondary)
@@ -146,7 +149,7 @@ struct ContentView: View {
                     openSettings()
                 } label: {
                     Image(systemName: "gearshape")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.callout.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
@@ -157,7 +160,7 @@ struct ContentView: View {
                     showSignOutConfirmation = true
                 } label: {
                     Image(systemName: "rectangle.portrait.and.arrow.right")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.callout.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
@@ -168,17 +171,5 @@ struct ContentView: View {
             .padding(.vertical, 10)
             .background(.bar)
         }
-    }
-
-    private var signOutWarningMessage: String {
-        let snapshot = appState.coordinatorSnapshot
-        let activeCount = snapshot.activeSessions.count
-        if snapshot.isGlobalSwitchEnabled && activeCount > 0 {
-            return "当前本地运行器已开启，并有 \(activeCount) 个活跃会话。退出登录将立即停止所有本地运行器、将托管仓库切回 GitHub 云端运行器，并从钥匙串移除访问令牌。"
-        }
-        if snapshot.isGlobalSwitchEnabled {
-            return "当前本地运行器已开启。退出登录将关闭本地接管、切回 GitHub 云端运行器，并从钥匙串移除访问令牌。"
-        }
-        return "退出登录将从 macOS 钥匙串移除已保存的 GitHub 访问令牌并清空当前会话数据。"
     }
 }

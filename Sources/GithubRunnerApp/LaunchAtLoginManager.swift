@@ -69,10 +69,10 @@ public enum LaunchAtLoginManager {
         }
     }
 
-    public static func setEnabled(_ enabled: Bool) -> (status: LaunchAtLoginStatus, errorMessage: String?) {
+    public static func setEnabled(_ enabled: Bool) -> (status: LaunchAtLoginStatus, error: PresentableError?) {
         guard isPackagedAppBundle else {
             let reason = "当前未以 .app 应用包运行，请打包为 GithubRunner.app 后再启用登录时启动。"
-            return (.unavailable(reason), reason)
+            return (.unavailable(reason), PresentableError(message: reason))
         }
         do {
             if enabled {
@@ -86,7 +86,8 @@ public enum LaunchAtLoginManager {
             let message = enabled
                 ? "无法开启登录时启动。若应用位于临时目录或使用本地临时签名，请先将其移至“应用程序”文件夹，或在系统设置中手动添加。"
                 : "关闭登录时启动失败，可前往“系统设置 → 通用 → 登录项”手动管理。"
-            return (status, "\(message)（\(error.localizedDescription)）")
+            let raw = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (status, PresentableError(message: message, technicalDetails: raw.isEmpty ? [] : [raw]))
         }
     }
 

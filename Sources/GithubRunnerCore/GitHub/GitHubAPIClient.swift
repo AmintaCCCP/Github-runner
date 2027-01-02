@@ -8,24 +8,35 @@ public enum GitHubAPIError: Error, LocalizedError, Equatable, Sendable {
     case unauthorized
     case missingRequiredScopes([String])
     case notFound(String)
+    case rateLimited(statusCode: Int, message: String, retryAfterSeconds: TimeInterval?, resetAt: Date?)
     case httpError(statusCode: Int, message: String)
     case decodingError(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidURL(let path):
-            return "Invalid GitHub API URL: \(path)"
+            return "无效的 GitHub API 地址：\(path)"
         case .unauthorized:
-            return "GitHub authentication failed. Verify your PAT has `repo` and `workflow` scopes."
+            return "GitHub 身份认证失败，请检查个人访问令牌是否有效，并确认已授予 repo 与 workflow 权限。"
         case .missingRequiredScopes(let scopes):
-            let missingList = scopes.joined(separator: ", ")
-            return "GitHub 令牌缺少必需权限（\(missingList)）。请重新生成包含 `repo` 与 `workflow` 权限的 Personal Access Token。"
+            let missingList = scopes.joined(separator: "、")
+            return "GitHub 令牌缺少必需权限（\(missingList)）。请重新生成包含 repo 与 workflow 权限的个人访问令牌。"
         case .notFound(let resource):
-            return "GitHub resource not found: \(resource)"
+            return "未找到对应的 GitHub 资源：\(resource)"
+        case .rateLimited(_, let message, let retryAfterSeconds, let resetAt):
+            if let retryAfterSeconds {
+                let seconds = max(1, Int(retryAfterSeconds.rounded()))
+                return "GitHub API 触发速率限制，请在约 \(seconds) 秒后重试（\(message)）。"
+            }
+            if let resetAt {
+                let seconds = max(1, Int(resetAt.timeIntervalSinceNow.rounded()))
+                return "GitHub API 触发速率限制，预计约 \(seconds) 秒后恢复（\(message)）。"
+            }
+            return "GitHub API 触发速率限制，请稍后重试（\(message)）。"
         case .httpError(let statusCode, let message):
-            return "GitHub API error (\(statusCode)): \(message)"
+            return "GitHub API 请求失败（状态码 \(statusCode)）：\(message)"
         case .decodingError(let details):
-            return "Failed to decode GitHub API response: \(details)"
+            return "解析 GitHub API 响应失败：\(details)"
         }
     }
 }
@@ -43,6 +54,7 @@ public protocol GitHubAPIClient: Sendable {
     func upsertActionsVariable(owner: String, repo: String, name: String, value: String) async throws
     func getBranchSHA(owner: String, repo: String, branch: String) async throws -> String
     func createBranch(owner: String, repo: String, branchName: String, fromSHA: String) async throws
+    func deleteBranch(owner: String, repo: String, branchName: String) async throws
     func updateFile(
         owner: String,
         repo: String,
@@ -64,6 +76,7 @@ public protocol GitHubAPIClient: Sendable {
     func createRemoveToken(owner: String, repo: String) async throws -> RunnerTokenResponse
     func listSelfHostedRunners(owner: String, repo: String) async throws -> [SelfHostedRunner]
     func deleteSelfHostedRunner(owner: String, repo: String, runnerID: Int) async throws
+    func listQueuedWorkflowJobs(owner: String, repo: String, ifNoneMatch: String?) async throws -> QueuedActionsJobsPollResult
     func latestActionsRunnerRelease() async throws -> GitHubRelease
 }
 
@@ -94,6 +107,18 @@ public extension GitHubAPIClient {
 
     func getFileContent(owner: String, repo: String, path: String) async throws -> GitHubContentItem {
         try await getFileContent(owner: owner, repo: repo, path: path, ref: nil)
+    }
+
+    func deleteBranch(owner: String, repo: String, branchName: String) async throws {
+        // 默认空实现，兼容未显式实现回滚删除的测试桩
+    }
+
+    func listQueuedWorkflowJobs(
+        owner: String,
+        repo: String,
+        ifNoneMatch: String? = nil
+    ) async throws -> QueuedActionsJobsPollResult {
+        .unsupported
     }
 }
 
@@ -280,6 +305,13 @@ public final class DefaultGitHubAPIClient: GitHubAPIClient, Sendable {
         )
     }
 
+    public func deleteBranch(owner: String, repo: String, branchName: String) async throws {
+        _ = try await sendRaw(
+            method: "DELETE",
+            path: "/repos/\(owner)/\(repo)/git/refs/heads/\(branchName)"
+        )
+    }
+
     public func updateFile(
         owner: String,
         repo: String,
@@ -353,6 +385,84 @@ public final class DefaultGitHubAPIClient: GitHubAPIClient, Sendable {
         )
     }
 
+    public func listQueuedWorkflowJobs(
+        owner: String,
+        repo: String,
+        ifNoneMatch: String? = nil
+    ) async throws -> QueuedActionsJobsPollResult {
+        var extraHeaders: [String: String] = [:]
+        if let ifNoneMatch, !ifNoneMatch.isEmpty {
+            extraHeaders["If-None-Match"] = ifNoneMatch
+        }
+
+        let runsResponse = try await sendRaw(
+            method: "GET",
+            path: "/repos/\(owner)/\(repo)/actions/runs",
+            queryItems: [
+                URLQueryItem(name: "status", value: "queued"),
+                URLQueryItem(name: "per_page", value: "10")
+            ],
+            extraHeaders: extraHeaders,
+            allowNotModified: true
+        )
+
+        let nextETag = runsResponse.headerValue(for: "ETag") ?? ifNoneMatch
+        if runsResponse.statusCode == 304 {
+            return QueuedActionsJobsPollResult(
+                jobs: [],
+                etag: nextETag,
+                notModified: true,
+                isSupported: true
+            )
+        }
+
+        let decodedRuns: WorkflowRunsResponse
+        do {
+            decodedRuns = try decoder.decode(WorkflowRunsResponse.self, from: runsResponse.body)
+        } catch {
+            throw GitHubAPIError.decodingError("\(error)")
+        }
+
+        guard !decodedRuns.workflowRuns.isEmpty else {
+            return QueuedActionsJobsPollResult(
+                jobs: [],
+                etag: nextETag,
+                notModified: false,
+                isSupported: true
+            )
+        }
+
+        var queuedJobs: [QueuedActionsJob] = []
+        for run in decodedRuns.workflowRuns.prefix(5) {
+            let jobsResponse: WorkflowJobsResponse = try await requestJSON(
+                method: "GET",
+                path: "/repos/\(owner)/\(repo)/actions/runs/\(run.id)/jobs",
+                queryItems: [
+                    URLQueryItem(name: "filter", value: "latest"),
+                    URLQueryItem(name: "per_page", value: "30")
+                ]
+            )
+            for job in jobsResponse.jobs where job.status.lowercased() == "queued" {
+                queuedJobs.append(
+                    QueuedActionsJob(
+                        id: job.id,
+                        runID: job.runID,
+                        name: job.name,
+                        labels: job.labels,
+                        htmlURL: job.htmlURL ?? run.htmlURL
+                    )
+                )
+            }
+        }
+
+        return QueuedActionsJobsPollResult(
+            jobs: queuedJobs,
+            etag: nextETag,
+            notModified: false,
+            isSupported: true
+        )
+    }
+
     public func latestActionsRunnerRelease() async throws -> GitHubRelease {
         try await requestJSON(
             method: "GET",
@@ -381,7 +491,9 @@ public final class DefaultGitHubAPIClient: GitHubAPIClient, Sendable {
         method: String,
         path: String,
         queryItems: [URLQueryItem] = [],
-        body: Data? = nil
+        body: Data? = nil,
+        extraHeaders: [String: String] = [:],
+        allowNotModified: Bool = false
     ) async throws -> HTTPResponse {
         let url = try buildURL(path: path, queryItems: queryItems)
         var request = URLRequest(url: url)
@@ -390,12 +502,19 @@ public final class DefaultGitHubAPIClient: GitHubAPIClient, Sendable {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue("GithubRunnerMacApp/1.0", forHTTPHeaderField: "User-Agent")
+        for (key, value) in extraHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
         if let body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
 
         let response = try await httpClient.send(request)
+        if allowNotModified && response.statusCode == 304 {
+            return response
+        }
+
         switch response.statusCode {
         case 200..<300:
             return response
@@ -403,12 +522,85 @@ public final class DefaultGitHubAPIClient: GitHubAPIClient, Sendable {
             throw GitHubAPIError.unauthorized
         case 404:
             throw GitHubAPIError.notFound(path)
+        case 429:
+            let message = extractGitHubErrorMessage(from: response.body)
+                ?? String(data: response.body, encoding: .utf8)
+                ?? "HTTP 429"
+            let rateInfo = Self.parseRateLimitHeaders(from: response)
+            throw GitHubAPIError.rateLimited(
+                statusCode: 429,
+                message: message,
+                retryAfterSeconds: rateInfo.retryAfterSeconds,
+                resetAt: rateInfo.resetAt
+            )
+        case 403:
+            let message = extractGitHubErrorMessage(from: response.body)
+                ?? String(data: response.body, encoding: .utf8)
+                ?? "HTTP 403"
+            let rateInfo = Self.parseRateLimitHeaders(from: response)
+            if Self.isRateLimitResponse(message: message, rateInfo: rateInfo) {
+                throw GitHubAPIError.rateLimited(
+                    statusCode: 403,
+                    message: message,
+                    retryAfterSeconds: rateInfo.retryAfterSeconds,
+                    resetAt: rateInfo.resetAt
+                )
+            }
+            throw GitHubAPIError.httpError(statusCode: 403, message: message)
         default:
             let message = extractGitHubErrorMessage(from: response.body)
                 ?? String(data: response.body, encoding: .utf8)
                 ?? "HTTP \(response.statusCode)"
             throw GitHubAPIError.httpError(statusCode: response.statusCode, message: message)
         }
+    }
+
+    static func parseRateLimitHeaders(
+        from response: HTTPResponse,
+        now: Date = Date()
+    ) -> (retryAfterSeconds: TimeInterval?, remaining: Int?, resetAt: Date?) {
+        let retryAfterSeconds: TimeInterval? = {
+            guard let raw = response.headerValue(for: "Retry-After")?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return nil
+            }
+            if let seconds = TimeInterval(raw), seconds >= 0 {
+                return seconds
+            }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            if let date = formatter.date(from: raw) {
+                return max(0, date.timeIntervalSince(now))
+            }
+            return nil
+        }()
+
+        let remaining: Int? = response.headerValue(for: "X-RateLimit-Remaining")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap(Int.init)
+
+        let resetAt: Date? = response.headerValue(for: "X-RateLimit-Reset")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap(TimeInterval.init)
+            .map { Date(timeIntervalSince1970: $0) }
+
+        return (retryAfterSeconds, remaining, resetAt)
+    }
+
+    private static func isRateLimitResponse(
+        message: String,
+        rateInfo: (retryAfterSeconds: TimeInterval?, remaining: Int?, resetAt: Date?)
+    ) -> Bool {
+        if rateInfo.retryAfterSeconds != nil || rateInfo.remaining == 0 {
+            return true
+        }
+        let lower = message.lowercased()
+        return lower.contains("rate limit")
+            || lower.contains("secondary rate")
+            || lower.contains("abuse detection")
     }
 
     private func requestJSON<T: Decodable>(

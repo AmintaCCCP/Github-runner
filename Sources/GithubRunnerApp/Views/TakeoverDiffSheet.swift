@@ -15,65 +15,75 @@ struct TakeoverDiffSheet: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 14) {
-                Text("此一次性 Pull Request 将为工作流接入“本地优先、云端自动回退”路由机制。合并后，在应用内开关本地运行器无需再修改任何 YAML 文件。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("此一次性 Pull Request 将为工作流接入“本地优先、云端自动回退”路由机制。合并后，在应用内开关本地运行器无需再修改任何 YAML 文件。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                VStack(alignment: .leading, spacing: 8) {
-                    SectionHeader("变更差异预览") {
-                        if !preview.patchResult.patchedJobNames.isEmpty {
-                            StatusPill(
-                                title: "将修改 \(preview.patchResult.patchedJobNames.count) 个作业",
-                                systemImage: "wand.and.stars",
-                                tint: .blue
-                            )
-                        }
+                    if !preview.patchResult.changed {
+                        InlineBanner(
+                            message: "该工作流已完成接管或未检测到需要修改的 macOS 作业，无需重复创建 Pull Request。",
+                            systemImage: "info.circle.fill",
+                            tint: .blue
+                        )
                     }
 
-                    SurfaceCard(padding: 0, fill: AppSurface.consoleBackground) {
-                        ScrollView([.horizontal, .vertical]) {
-                            VStack(alignment: .leading, spacing: 0) {
-                                ForEach(Array(preview.patchResult.diff.components(separatedBy: .newlines).enumerated()), id: \.offset) { _, line in
-                                    Text(line.isEmpty ? " " : line)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 2)
-                                        .background(diffLineBackground(line))
-                                        .foregroundStyle(diffLineForeground(line))
-                                        .textSelection(.enabled)
-                                }
+                    VStack(alignment: .leading, spacing: 8) {
+                        SectionHeader("变更差异预览") {
+                            if !preview.patchResult.patchedJobNames.isEmpty {
+                                StatusPill(
+                                    title: "将修改 \(preview.patchResult.patchedJobNames.count) 个作业",
+                                    systemImage: "wand.and.stars",
+                                    tint: .blue
+                                )
                             }
-                            .padding(.vertical, 8)
                         }
-                        .frame(minHeight: 300, maxHeight: 420)
+
+                        SurfaceCard(padding: 0, fill: AppSurface.consoleBackground) {
+                            ScrollView([.horizontal, .vertical]) {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    ForEach(Array(preview.patchResult.diff.components(separatedBy: .newlines).enumerated()), id: \.offset) { _, line in
+                                        Text(line.isEmpty ? " " : line)
+                                            .font(.system(.caption, design: .monospaced))
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 2)
+                                            .background(diffLineBackground(line))
+                                            .foregroundStyle(diffLineForeground(line))
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                                .padding(.vertical, 8)
+                            }
+                            .frame(minHeight: 280, maxHeight: 400)
+                        }
+                    }
+
+                    if let error = appState.takeoverError {
+                        InlineBanner(
+                            message: error,
+                            systemImage: "exclamationmark.triangle.fill",
+                            tint: .red,
+                            details: appState.takeoverErrorDetails,
+                            onDismiss: {
+                                appState.takeoverError = nil
+                                appState.takeoverErrorDetails = []
+                            }
+                        )
+                    }
+
+                    if let pr = appState.lastCreatedPR {
+                        InlineBanner(
+                            message: "已成功创建 Pull Request #\(pr.number)。请在 GitHub 上合并该 PR 以激活本地优先路由。",
+                            systemImage: "checkmark.circle.fill",
+                            tint: .green
+                        )
                     }
                 }
-
-                if let error = appState.takeoverError {
-                    InlineBanner(
-                        message: error,
-                        systemImage: "exclamationmark.triangle.fill",
-                        tint: .red,
-                        details: appState.takeoverErrorDetails,
-                        onDismiss: {
-                            appState.takeoverError = nil
-                            appState.takeoverErrorDetails = []
-                        }
-                    )
-                }
-
-                if let pr = appState.lastCreatedPR {
-                    InlineBanner(
-                        message: "已成功创建 Pull Request #\(pr.number)。请在 GitHub 上合并该 PR 以激活本地优先路由。",
-                        systemImage: "checkmark.circle.fill",
-                        tint: .green
-                    )
-                }
+                .padding(20)
             }
-            .padding(20)
 
             Divider()
 
@@ -84,6 +94,7 @@ struct TakeoverDiffSheet: View {
         }
         .frame(minWidth: 740, minHeight: 560)
         .background(AppSurface.windowBackground)
+        .interactiveDismissDisabled(appState.isCreatingPR)
     }
 
     private var sheetHeader: some View {
@@ -133,6 +144,7 @@ struct TakeoverDiffSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
+                    .disabled(appState.isCreatingPR)
                 Button {
                     Task { await appState.confirmTakeoverPR() }
                 } label: {

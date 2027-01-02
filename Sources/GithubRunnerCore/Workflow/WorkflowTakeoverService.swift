@@ -7,9 +7,9 @@ public enum WorkflowTakeoverError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .noChangesNeeded:
-            return "This workflow is already configured for local-first routing or has no macOS jobs."
+            return "该工作流已完成本地优先路由配置，或不包含 macOS 作业。"
         case .invalidRepositoryName(let name):
-            return "Invalid repository name: \(name)"
+            return "无效的仓库名称：\(name)"
         }
     }
 }
@@ -92,7 +92,7 @@ public struct WorkflowTakeoverService: Sendable {
         let workflows: [DiscoveredWorkflow] = parsedEntries.map { entry in
             let expectedBranch = takeoverBranchName(for: entry.name)
             let pendingPR = openPRs.first { pr in
-                pr.head.ref == expectedBranch || pr.head.ref.hasPrefix(expectedBranch)
+                Self.matchesTakeoverBranch(pr.head.ref, expectedBranch: expectedBranch)
             }
 
             let status: WorkflowStatus
@@ -235,20 +235,42 @@ public struct WorkflowTakeoverService: Sendable {
         runnerLabel: String = AppSettings.defaultRunnerLabel,
         precomputedPatch: WorkflowPatchResult? = nil
     ) async throws -> PullRequestSummary {
-        // 复用已生成的补丁结果或在提交路径跳过无用的统一差异计算
-        let patchResult = precomputedPatch ?? patcher.patch(
-            yaml: workflow.content,
-            workflowPath: workflow.path,
-            runnerLabel: runnerLabel,
-            includeDiff: false
-        )
+        let owner = repository.owner.login
+        let repo = repository.name
+        let baseBranch = repository.defaultBranch
+
+        // 创建分支前重新拉取默认分支上的最新工作流内容与 SHA，避免基于陈旧缓存提交导致 409/422 冲突
+        var latestContent = workflow.content
+        var latestSHA = workflow.sha
+        if let freshItem = try? await apiClient.getFileContent(
+            owner: owner,
+            repo: repo,
+            path: workflow.path,
+            ref: baseBranch
+        ) {
+            if let decoded = freshItem.decodedUTF8Content, !decoded.isEmpty {
+                latestContent = decoded
+            }
+            if !freshItem.sha.isEmpty {
+                latestSHA = freshItem.sha
+            }
+        }
+
+        let patchResult: WorkflowPatchResult
+        if let precomputedPatch, latestContent == workflow.content {
+            patchResult = precomputedPatch
+        } else {
+            patchResult = patcher.patch(
+                yaml: latestContent,
+                workflowPath: workflow.path,
+                runnerLabel: runnerLabel,
+                includeDiff: false
+            )
+        }
         guard patchResult.changed else {
             throw WorkflowTakeoverError.noChangesNeeded
         }
 
-        let owner = repository.owner.login
-        let repo = repository.name
-        let baseBranch = repository.defaultBranch
         let baseSHA = try await apiClient.getBranchSHA(owner: owner, repo: repo, branch: baseBranch)
 
         let baseBranchName = takeoverBranchName(for: workflow.name)
@@ -259,38 +281,59 @@ public struct WorkflowTakeoverService: Sendable {
             fromSHA: baseSHA
         )
 
-        try await apiClient.updateFile(
-            owner: owner,
-            repo: repo,
-            path: workflow.path,
-            content: patchResult.patchedContent,
-            sha: workflow.sha,
-            branch: branchName,
-            message: "ci: enable local-first macOS runner routing for \(workflow.name)"
-        )
+        do {
+            try await apiClient.updateFile(
+                owner: owner,
+                repo: repo,
+                path: workflow.path,
+                content: patchResult.patchedContent,
+                sha: latestSHA,
+                branch: branchName,
+                message: "ci: 为 \(workflow.name) 启用本地优先 macOS 运行器路由"
+            )
 
-        let jobsList = patchResult.patchedJobNames.map { "- `\($0)`" }.joined(separator: "\n")
-        let body = """
-        ## Enable Local-First macOS Runner Routing
+            let jobsList = patchResult.patchedJobNames.map { "- `\($0)`" }.joined(separator: "\n")
+            let body = """
+            ## 启用本地优先 macOS 运行器路由
 
-        This one-time PR updates `\(workflow.path)` to support zero-touch switching between your local Mac runner and GitHub-hosted macOS cloud runners.
+            此一次性 Pull Request 将更新 `\(workflow.path)`，以支持在本地 Mac 运行器与 GitHub 托管的 macOS 云端运行器之间实现零接触自动切换。
 
-        ### How It Works
-        - Adds a lightweight `\(WorkflowAnalyzer.resolverJobName)` preflight job that checks the repository Actions variable `vars.\(AppSettings.actionsVariableName) == 'true'` (and optionally verifies an online local runner if `secrets.LOCAL_RUNNER_CHECK_TOKEN` is configured), while automatically blocking external fork PRs from using self-hosted local runners.
-        - Routes the following macOS jobs to `["self-hosted", "macOS", "\(runnerLabel)"]` when local mode is enabled, and automatically falls back to their original GitHub-hosted macOS runner labels when disabled or offline:
-        \(jobsList)
+            ### 工作原理
+            - 新增轻量级 `\(WorkflowAnalyzer.resolverJobName)` 预检作业，自动检查仓库 Actions 变量 `vars.\(AppSettings.actionsVariableName) == 'true'`，并自动阻止外部 Fork 的 Pull Request 使用本地自托管运行器。
+            - 可选进阶配置：如需在云端额外检测本地运行器是否实时在线，可按需在仓库 Secrets 中配置 `secrets.LOCAL_RUNNER_CHECK_TOKEN`（不配置亦可正常按总开关切换）。
+            - 开启本地运行器时，以下 macOS 作业将自动路由至 `["self-hosted", "macOS", "\(runnerLabel)"]`；关闭或离线时自动回退至原始 GitHub 托管 macOS 运行器标签：
+            \(jobsList)
 
-        After merging this PR, you never need to edit workflow YAML again—just toggle the Global Switch in the **GithubRunner** macOS app.
-        """
+            合并此 PR 后，您无需再次修改工作流 YAML 文件，只需在 **GithubRunner** 桌面应用中切换总开关即可。
+            """
 
-        return try await apiClient.createPullRequest(
-            owner: owner,
-            repo: repo,
-            title: "ci: enable local-first macOS runner for \(workflow.name)",
-            body: body,
-            head: branchName,
-            base: baseBranch
-        )
+            return try await apiClient.createPullRequest(
+                owner: owner,
+                repo: repo,
+                title: "ci: 为 \(workflow.name) 启用本地优先 macOS 运行器",
+                body: body,
+                head: branchName,
+                base: baseBranch
+            )
+        } catch {
+            // 更新文件或创建 PR 失败时，尽力回滚刚创建的临时分支，同时绝不掩盖原始错误
+            try? await apiClient.deleteBranch(owner: owner, repo: repo, branchName: branchName)
+            throw error
+        }
+    }
+
+    /// 精确匹配接管分支名：仅允许完全相等、`-<14位UTC时间戳>` 或 `-<14位UTC时间戳>-<6位十六进制>`，
+    /// 避免 `ci.yml` 的分支前缀误匹配 `ci-release.yml`。
+    public static func matchesTakeoverBranch(_ candidateRef: String, expectedBranch: String) -> Bool {
+        if candidateRef == expectedBranch {
+            return true
+        }
+        let prefix = expectedBranch + "-"
+        guard candidateRef.hasPrefix(prefix) else {
+            return false
+        }
+        let suffix = String(candidateRef.dropFirst(prefix.count))
+        return suffix.range(of: #"^[0-9]{14}(-[0-9a-f]{6})?$"#, options: .regularExpression) != nil
     }
 
     public func takeoverBranchName(for workflowFilename: String) -> String {
@@ -494,12 +537,20 @@ public struct WorkflowTakeoverService: Sendable {
                     isRateLimited: false,
                     isUnauthorized: true
                 )
+            case .rateLimited(let statusCode, _, _, _):
+                return RepositoryInspectionFailure(
+                    repository: repository,
+                    errorDescription: apiError.localizedDescription,
+                    statusCode: statusCode,
+                    isRateLimited: true,
+                    isUnauthorized: false
+                )
             case .httpError(let statusCode, _):
                 return RepositoryInspectionFailure(
                     repository: repository,
                     errorDescription: apiError.localizedDescription,
                     statusCode: statusCode,
-                    isRateLimited: statusCode == 403 || statusCode == 429,
+                    isRateLimited: false,
                     isUnauthorized: statusCode == 401
                 )
             default:

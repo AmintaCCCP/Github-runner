@@ -9,13 +9,43 @@ public enum SHA256Hasher {
         let digest = SHA256.hash(data: data)
         return digest.map { String(format: "%02x", $0) }.joined()
         #else
-        return pureSwiftSHA256Hex(data)
+        var context = PureSwiftSHA256Context()
+        context.update(data)
+        return context.finalizeHex()
         #endif
     }
 
-    // Pure Swift FIPS 180-4 SHA-256 fallback for Linux test environments
-    private static func pureSwiftSHA256Hex(_ data: Data) -> String {
-        let k: [UInt32] = [
+    /// 以固定分块大小增量计算本地文件的 SHA-256 十六进制摘要，避免大文件整包载入内存。
+    public static func hexDigest(ofFileAt fileURL: URL, chunkSize: Int = 65_536) throws -> String {
+        let safeChunkSize = max(4096, chunkSize)
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+
+        #if canImport(CryptoKit)
+        var hasher = SHA256()
+        while true {
+            guard let chunk = try handle.read(upToCount: safeChunkSize), !chunk.isEmpty else {
+                break
+            }
+            hasher.update(data: chunk)
+        }
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
+        #else
+        var context = PureSwiftSHA256Context()
+        while true {
+            guard let chunk = try handle.read(upToCount: safeChunkSize), !chunk.isEmpty else {
+                break
+            }
+            context.update(chunk)
+        }
+        return context.finalizeHex()
+        #endif
+    }
+
+    // Linux 环境下无 CryptoKit 时的纯 Swift FIPS 180-4 增量 SHA-256 实现
+    private struct PureSwiftSHA256Context {
+        private static let k: [UInt32] = [
             0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
             0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
             0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
@@ -26,29 +56,51 @@ public enum SHA256Hasher {
             0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
         ]
 
-        var h: [UInt32] = [
+        private var h: [UInt32] = [
             0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
             0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
         ]
+        private var buffer: [UInt8] = []
+        private var totalByteLength: UInt64 = 0
 
-        var bytes = [UInt8](data)
-        let bitLength = UInt64(bytes.count) * 8
-        bytes.append(0x80)
-        while (bytes.count % 64) != 56 {
-            bytes.append(0x00)
-        }
-        for shift in stride(from: 56, through: 0, by: -8) {
-            bytes.append(UInt8((bitLength >> shift) & 0xff))
+        mutating func update(_ data: Data) {
+            guard !data.isEmpty else { return }
+            totalByteLength &+= UInt64(data.count)
+            buffer.append(contentsOf: data)
+            var offset = 0
+            while buffer.count - offset >= 64 {
+                compressBlock(buffer, offset: offset)
+                offset += 64
+            }
+            if offset > 0 {
+                buffer.removeFirst(offset)
+            }
         }
 
-        func rotr(_ x: UInt32, _ n: UInt32) -> UInt32 {
-            (x >> n) | (x << (32 - n))
+        mutating func finalizeHex() -> String {
+            let bitLength = totalByteLength &* 8
+            buffer.append(0x80)
+            while (buffer.count % 64) != 56 {
+                buffer.append(0x00)
+            }
+            for shift in stride(from: 56, through: 0, by: -8) {
+                buffer.append(UInt8((bitLength >> shift) & 0xff))
+            }
+            for chunkStart in stride(from: 0, to: buffer.count, by: 64) {
+                compressBlock(buffer, offset: chunkStart)
+            }
+            buffer.removeAll()
+            return h.map { String(format: "%08x", $0) }.joined()
         }
 
-        for chunkStart in stride(from: 0, to: bytes.count, by: 64) {
+        private mutating func compressBlock(_ bytes: [UInt8], offset: Int) {
+            func rotr(_ x: UInt32, _ n: UInt32) -> UInt32 {
+                (x >> n) | (x << (32 - n))
+            }
+
             var w = [UInt32](repeating: 0, count: 64)
             for i in 0..<16 {
-                let base = chunkStart + i * 4
+                let base = offset + i * 4
                 w[i] = (UInt32(bytes[base]) << 24)
                     | (UInt32(bytes[base + 1]) << 16)
                     | (UInt32(bytes[base + 2]) << 8)
@@ -66,7 +118,7 @@ public enum SHA256Hasher {
             for i in 0..<64 {
                 let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
                 let ch = (e & f) ^ ((~e) & g)
-                let temp1 = hh &+ s1 &+ ch &+ k[i] &+ w[i]
+                let temp1 = hh &+ s1 &+ ch &+ Self.k[i] &+ w[i]
                 let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
                 let maj = (a & b) ^ (a & c) ^ (b & c)
                 let temp2 = s0 &+ maj
@@ -78,7 +130,5 @@ public enum SHA256Hasher {
             h[0] = h[0] &+ a; h[1] = h[1] &+ b; h[2] = h[2] &+ c; h[3] = h[3] &+ d
             h[4] = h[4] &+ e; h[5] = h[5] &+ f; h[6] = h[6] &+ g; h[7] = h[7] &+ hh
         }
-
-        return h.map { String(format: "%08x", $0) }.joined()
     }
 }
