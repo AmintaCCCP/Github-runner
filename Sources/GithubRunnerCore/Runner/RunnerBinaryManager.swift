@@ -243,7 +243,7 @@ public final class RunnerBinaryManager: RunnerBinaryManaging, Sendable {
                 )
             )
 
-            let actualSHA = try SHA256Hasher.hexDigest(ofFileAt: tempArchive)
+            let actualSHA = try await SHA256Hasher.hexDigestAsync(ofFileAt: tempArchive)
             guard actualSHA.lowercased() == expectedSHA.lowercased() else {
                 throw RunnerBinaryError.checksumMismatch(expected: expectedSHA, actual: actualSHA)
             }

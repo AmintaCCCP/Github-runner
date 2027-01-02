@@ -5,6 +5,19 @@ import Darwin
 import Glibc
 #endif
 
+/// 增量日志更新载荷，用于将协调器新增日志以 O(k) 成本推送给 UI，避免全量数组拷贝与相等比较。
+public struct RunnerLogDelta: Equatable, Sendable {
+    public let revision: UInt64
+    public let appendedEntries: [RunnerLogEntry]
+    public let wasCleared: Bool
+
+    public init(revision: UInt64, appendedEntries: [RunnerLogEntry] = [], wasCleared: Bool = false) {
+        self.revision = revision
+        self.appendedEntries = appendedEntries
+        self.wasCleared = wasCleared
+    }
+}
+
 public struct RunnerCoordinatorSnapshot: Equatable, Sendable {
     public let isGlobalSwitchEnabled: Bool
     public let isTransitioning: Bool
@@ -20,6 +33,7 @@ public struct RunnerCoordinatorSnapshot: Equatable, Sendable {
     public let activeConcurrencyCount: Int
     public let maxConcurrencyLimit: Int
     public let downloadProgress: RunnerBinaryDownloadProgress?
+    public let logRevision: UInt64
 
     public var activeRunIDs: Set<String> {
         Set(activeSessions.filter {
@@ -41,7 +55,8 @@ public struct RunnerCoordinatorSnapshot: Equatable, Sendable {
         globalAlertMessage: String? = nil,
         activeConcurrencyCount: Int = 0,
         maxConcurrencyLimit: Int = AppSettings.defaultMaxConcurrentRunners,
-        downloadProgress: RunnerBinaryDownloadProgress? = nil
+        downloadProgress: RunnerBinaryDownloadProgress? = nil,
+        logRevision: UInt64 = 0
     ) {
         self.isGlobalSwitchEnabled = isGlobalSwitchEnabled
         self.isTransitioning = isTransitioning
@@ -57,6 +72,154 @@ public struct RunnerCoordinatorSnapshot: Equatable, Sendable {
         self.activeConcurrencyCount = activeConcurrencyCount
         self.maxConcurrencyLimit = maxConcurrencyLimit
         self.downloadProgress = downloadProgress
+        self.logRevision = logRevision
+    }
+}
+
+/// 固定容量 O(1) 环形日志缓冲区，避免数组满载后 `removeFirst` 造成的 O(N) 内存搬移。
+private struct LogRingBuffer: Sendable {
+    let capacity: Int
+    private var storage: [RunnerLogEntry] = []
+    private var head: Int = 0
+
+    init(capacity: Int) {
+        self.capacity = max(1, capacity)
+    }
+
+    var count: Int { storage.count }
+    var isEmpty: Bool { storage.isEmpty }
+
+    mutating func append(_ entry: RunnerLogEntry) {
+        if storage.count < capacity {
+            storage.append(entry)
+        } else {
+            storage[head] = entry
+            head = (head + 1) % capacity
+        }
+    }
+
+    mutating func append(contentsOf entries: [RunnerLogEntry]) {
+        guard !entries.isEmpty else { return }
+        if entries.count >= capacity {
+            storage = Array(entries.suffix(capacity))
+            head = 0
+            return
+        }
+        for entry in entries {
+            append(entry)
+        }
+    }
+
+    mutating func removeAll() {
+        storage.removeAll(keepingCapacity: false)
+        head = 0
+    }
+
+    func toArray() -> [RunnerLogEntry] {
+        guard !storage.isEmpty else { return [] }
+        if head == 0 {
+            return storage
+        }
+        var result: [RunnerLogEntry] = []
+        result.reserveCapacity(storage.count)
+        result.append(contentsOf: storage[head...])
+        result.append(contentsOf: storage[..<head])
+        return result
+    }
+}
+
+/// 单个运行器会话的有界 FIFO 输出通道，确保输出严格保序并按批次送入协调器，消除每行派生 Task 的调度风暴。
+private final class SessionOutputChannel: @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxBufferedLines: Int
+    private var buffer: [String] = []
+    private var head: Int = 0
+    private var isClosed: Bool = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    init(maxBufferedLines: Int = 65_536) {
+        self.maxBufferedLines = max(128, maxBufferedLines)
+    }
+
+    func enqueue(_ line: String) {
+        lock.lock()
+        guard !isClosed else {
+            lock.unlock()
+            return
+        }
+        if buffer.count - head >= maxBufferedLines {
+            head += 1
+        }
+        buffer.append(line)
+        if head >= 1024 && head * 2 >= buffer.count {
+            buffer.removeFirst(head)
+            head = 0
+        }
+        let continuation = waiter
+        waiter = nil
+        lock.unlock()
+        continuation?.resume()
+    }
+
+    func close() {
+        lock.lock()
+        isClosed = true
+        let continuation = waiter
+        waiter = nil
+        lock.unlock()
+        continuation?.resume()
+    }
+
+    /// 同步出队一批日志行，避免在异步上下文中直接调用 NSLock.lock()/unlock()。
+    private func dequeueBatchSync(maxCount: Int) -> (batch: [String], isClosed: Bool) {
+        lock.withLock {
+            let available = buffer.count - head
+            if available > 0 {
+                let take = min(available, maxCount)
+                let batch = Array(buffer[head..<(head + take)])
+                head += take
+                if head == buffer.count {
+                    buffer.removeAll(keepingCapacity: true)
+                    head = 0
+                } else if head >= 1024 && head * 2 >= buffer.count {
+                    buffer.removeFirst(head)
+                    head = 0
+                }
+                return (batch, false)
+            }
+            return ([], isClosed)
+        }
+    }
+
+    /// 同步注册等待续体；若通道已有可读数据或已关闭则返回 true，由调用方在锁外立即恢复续体。
+    private func registerWaiterOrReadySync(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+        lock.withLock {
+            let availableNow = buffer.count - head
+            if availableNow > 0 || isClosed {
+                return true
+            }
+            waiter = continuation
+            return false
+        }
+    }
+
+    func nextBatch(maxCount: Int = 128) async -> [String] {
+        let batchLimit = max(1, maxCount)
+        while true {
+            let result = dequeueBatchSync(maxCount: batchLimit)
+            if !result.batch.isEmpty {
+                return result.batch
+            }
+            if result.isClosed {
+                return []
+            }
+
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if registerWaiterOrReadySync(continuation) {
+                    continuation.resume()
+                }
+            }
+        }
     }
 }
 
@@ -118,8 +281,12 @@ public actor RunnerCoordinator {
     private var repositoryStatuses: [String: RepositoryHealthStatus] = [:]
     private var completedJobs: [CompletedJobRecord] = []
     private var activeConcurrencyCount: Int = 0
-    private var logs: [RunnerLogEntry] = []
+    private var logBuffer: LogRingBuffer
+    private var logRevision: UInt64 = 0
+    private var pendingLogDeltaEntries: [RunnerLogEntry] = []
+    private var hasPendingLogClear: Bool = false
     private var onStateChange: (@Sendable (RunnerCoordinatorSnapshot) -> Void)?
+    private var onLogUpdate: (@Sendable (RunnerLogDelta) -> Void)?
     private var pendingSnapshotFlushTask: Task<Void, Never>?
     private var hasPendingSnapshot = false
     private var runManifestPersistenceTask: Task<Void, Never>?
@@ -165,6 +332,7 @@ public actor RunnerCoordinator {
         self.architecture = architecture
         self.sandboxExecPath = sandboxExecPath
         self.maxLogEntries = max(1, maxLogEntries)
+        self.logBuffer = LogRingBuffer(capacity: max(1, maxLogEntries))
         self.maxCyclesPerRepo = maxCyclesPerRepo
         self.outputFlushIntervalNanoseconds = outputFlushIntervalNanoseconds
         self.maxAPIConcurrency = max(1, maxAPIConcurrency)
@@ -204,6 +372,20 @@ public actor RunnerCoordinator {
         emitSnapshot()
     }
 
+    /// 注册增量日志更新回调；注册后协调器仅推送增量 `RunnerLogDelta`，快照不再携带全量日志数组。
+    public func setLogUpdateHandler(_ handler: (@Sendable (RunnerLogDelta) -> Void)?) {
+        self.onLogUpdate = handler
+        pendingLogDeltaEntries.removeAll(keepingCapacity: false)
+        hasPendingLogClear = false
+        if let handler {
+            handler(RunnerLogDelta(
+                revision: logRevision,
+                appendedEntries: logBuffer.toArray(),
+                wasCleared: true
+            ))
+        }
+    }
+
     public func updateSettings(_ newSettings: AppSettings) {
         self.settings = newSettings
         let newLimit = newSettings.maxConcurrentRunners
@@ -224,13 +406,17 @@ public actor RunnerCoordinator {
     }
 
     public func snapshot() -> RunnerCoordinatorSnapshot {
+        makeSnapshot(includeLogs: true)
+    }
+
+    private func makeSnapshot(includeLogs: Bool) -> RunnerCoordinatorSnapshot {
         RunnerCoordinatorSnapshot(
             isGlobalSwitchEnabled: isGlobalSwitchEnabled,
             isTransitioning: isTransitioning,
             installedBinary: installedBinary,
             managedRepositories: managedRepositories,
             activeSessions: activeSessions.values.sorted { $0.startedAt > $1.startedAt },
-            logs: logs,
+            logs: includeLogs ? logBuffer.toArray() : [],
             repositoryStatuses: repositoryStatuses,
             completedJobs: completedJobs,
             isNetworkOffline: isNetworkOffline,
@@ -238,7 +424,8 @@ public actor RunnerCoordinator {
             globalAlertMessage: globalAlertMessage,
             activeConcurrencyCount: activeConcurrencyCount,
             maxConcurrencyLimit: settings.maxConcurrentRunners,
-            downloadProgress: downloadProgress
+            downloadProgress: downloadProgress,
+            logRevision: logRevision
         )
     }
 
@@ -864,24 +1051,28 @@ public actor RunnerCoordinator {
     }
 
     public func clearLogs() {
-        logs.removeAll()
+        logBuffer.removeAll()
+        logRevision &+= 1
+        pendingLogDeltaEntries.removeAll(keepingCapacity: false)
+        hasPendingLogClear = true
         emitSnapshot()
     }
 
     /// 导出指定运行 ID 的完整落盘日志，或导出当前内存日志文本。
     public func exportLogs(forRunID runID: String? = nil) async throws -> String {
         await sessionLogWriter.flush()
+        let currentLogs = logBuffer.toArray()
         if let runID {
             let fileURL = try storageManager.logFileURL(for: runID)
             if FileManager.default.fileExists(atPath: fileURL.path) {
                 return try String(contentsOf: fileURL, encoding: .utf8)
             }
-            return logs
+            return currentLogs
                 .filter { $0.runID == runID }
                 .map { "[\($0.level.rawValue.uppercased())] [\($0.source)] \($0.message)" }
                 .joined(separator: "\n")
         }
-        return logs
+        return currentLogs
             .map { "[\($0.level.rawValue.uppercased())] [\($0.source)] \($0.message)" }
             .joined(separator: "\n")
     }
@@ -1525,19 +1716,39 @@ public actor RunnerCoordinator {
                 ? (sandboxExecPath, ["-f", layout.seatbeltProfileURL.path, runScript])
                 : (runScript, [])
 
-            let handle = try processRunner.spawn(
-                executablePath: execPath,
-                arguments: execArgs,
-                workingDirectory: layout.runnerWorkingURL,
-                environment: runEnv
-            ) { [weak self] line in
-                Task { await self?.handleRunnerOutput(runID: runID, repoFullName: repo.fullName, line: line) }
+            let outputChannel = SessionOutputChannel()
+            let repoFullName = repo.fullName
+            let outputConsumerTask = Task { [weak self] in
+                while true {
+                    let batch = await outputChannel.nextBatch(maxCount: 128)
+                    if batch.isEmpty { break }
+                    await self?.handleRunnerOutputBatch(runID: runID, repoFullName: repoFullName, lines: batch)
+                }
+            }
+            defer { outputChannel.close() }
+
+            let handle: any RunningProcessHandle
+            do {
+                handle = try processRunner.spawn(
+                    executablePath: execPath,
+                    arguments: execArgs,
+                    workingDirectory: layout.runnerWorkingURL,
+                    environment: runEnv
+                ) { line in
+                    outputChannel.enqueue(line)
+                }
+            } catch {
+                outputChannel.close()
+                await outputConsumerTask.value
+                throw error
             }
 
             activeHandles[runID] = handle
             persistRunManifest()
             let exitCode = await handle.waitUntilExit()
             activeHandles.removeValue(forKey: runID)
+            outputChannel.close()
+            await outputConsumerTask.value
 
             appendLog(.info, source: repo.fullName, message: "Ephemeral runner \(runnerName) exited with code \(exitCode).", runID: runID)
 
@@ -1552,6 +1763,7 @@ public actor RunnerCoordinator {
                 try? await storageManager.removeSandboxAsync(runID: runID)
                 appendLog(.info, source: repo.fullName, message: "Cleaned up ephemeral sandbox \(runID).", runID: runID)
             }
+            sessionLogWriter.finishSession(runID: runID)
 
             let wasStoppedExternally = !isGlobalSwitchEnabled && !finalSessionState.isDraining
             let jobStatus: CompletedJobStatus = exitCode == 0 ? .succeeded : (wasStoppedExternally ? .cancelled : .failed)
@@ -1580,6 +1792,7 @@ public actor RunnerCoordinator {
             }
             return .transientFailure("Ephemeral runner exited with code \(exitCode)")
         } catch is CancellationError {
+            sessionLogWriter.finishSession(runID: runID)
             if createdSandboxLayout != nil, settings.autoCleanupAfterJob {
                 try? await storageManager.removeSandboxAsync(runID: runID)
             }
@@ -1591,6 +1804,7 @@ public actor RunnerCoordinator {
         } catch {
             let sanitizedError = SessionLogWriter.redact(error.localizedDescription, secrets: sensitiveSecrets)
             appendLog(.error, source: repo.fullName, message: "Runner cycle \(runID) error: \(sanitizedError)", runID: runID)
+            sessionLogWriter.finishSession(runID: runID)
 
             let failedSession = activeSessions[runID] ?? ActiveRunnerSession(
                 id: runID,
@@ -1792,20 +2006,41 @@ public actor RunnerCoordinator {
         emitSnapshot()
     }
 
-    private func handleRunnerOutput(runID: String, repoFullName: String, line: String) {
-        appendLogEntry(.runner, source: repoFullName, message: line, runID: runID)
+    private func handleRunnerOutputBatch(runID: String, repoFullName: String, lines: [String]) {
+        guard !lines.isEmpty else { return }
+        let now = Date()
+        var entries: [RunnerLogEntry] = []
+        entries.reserveCapacity(lines.count)
+
+        var detectedJobName: String?
+        for line in lines {
+            let entry = RunnerLogEntry(timestamp: now, level: .runner, source: repoFullName, message: line, runID: runID)
+            entries.append(entry)
+            if line.contains("Running job:"), let range = line.range(of: "Running job:") {
+                detectedJobName = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        logBuffer.append(contentsOf: entries)
+        logRevision &+= 1
+        if onLogUpdate != nil {
+            pendingLogDeltaEntries.append(contentsOf: entries)
+            if pendingLogDeltaEntries.count > maxLogEntries {
+                pendingLogDeltaEntries.removeFirst(pendingLogDeltaEntries.count - maxLogEntries)
+            }
+        }
+        sessionLogWriter.appendBatch(runID: runID, entries: entries)
+
         guard var session = activeSessions[runID] else {
             scheduleCoalescedSnapshot()
             return
         }
         let previousState = session.state
         let previousJobName = session.currentJobName
-        session.lastMessage = line
-        if line.contains("Running job:") {
+        session.lastMessage = lines.last
+        if let detectedJobName {
             session.state = .runningJob
-            if let range = line.range(of: "Running job:") {
-                session.currentJobName = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-            }
+            session.currentJobName = detectedJobName
         }
         activeSessions[runID] = session
 
@@ -2093,9 +2328,13 @@ public actor RunnerCoordinator {
 
     private func appendLogEntry(_ level: LogLevel, source: String, message: String, runID: String? = nil) {
         let entry = RunnerLogEntry(level: level, source: source, message: message, runID: runID)
-        logs.append(entry)
-        if logs.count > maxLogEntries {
-            logs.removeFirst(logs.count - maxLogEntries)
+        logBuffer.append(entry)
+        logRevision &+= 1
+        if onLogUpdate != nil {
+            pendingLogDeltaEntries.append(entry)
+            if pendingLogDeltaEntries.count > maxLogEntries {
+                pendingLogDeltaEntries.removeFirst(pendingLogDeltaEntries.count - maxLogEntries)
+            }
         }
         if let runID {
             sessionLogWriter.append(
@@ -2113,11 +2352,25 @@ public actor RunnerCoordinator {
         scheduleCoalescedSnapshot()
     }
 
+    private func flushPendingLogDeltaIfNeeded() {
+        guard let onLogUpdate else { return }
+        guard hasPendingLogClear || !pendingLogDeltaEntries.isEmpty else { return }
+        let delta = RunnerLogDelta(
+            revision: logRevision,
+            appendedEntries: pendingLogDeltaEntries,
+            wasCleared: hasPendingLogClear
+        )
+        pendingLogDeltaEntries.removeAll(keepingCapacity: true)
+        hasPendingLogClear = false
+        onLogUpdate(delta)
+    }
+
     private func emitSnapshot() {
         pendingSnapshotFlushTask?.cancel()
         pendingSnapshotFlushTask = nil
         hasPendingSnapshot = false
-        onStateChange?(snapshot())
+        flushPendingLogDeltaIfNeeded()
+        onStateChange?(makeSnapshot(includeLogs: onLogUpdate == nil))
     }
 
     private func scheduleCoalescedSnapshot() {
@@ -2139,6 +2392,7 @@ public actor RunnerCoordinator {
         pendingSnapshotFlushTask = nil
         guard hasPendingSnapshot else { return }
         hasPendingSnapshot = false
-        onStateChange?(snapshot())
+        flushPendingLogDeltaIfNeeded()
+        onStateChange?(makeSnapshot(includeLogs: onLogUpdate == nil))
     }
 }

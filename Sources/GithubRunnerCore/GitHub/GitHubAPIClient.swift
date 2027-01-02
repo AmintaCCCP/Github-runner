@@ -265,18 +265,19 @@ public final class DefaultGitHubAPIClient: GitHubAPIClient, Sendable {
 
     public func upsertActionsVariable(owner: String, repo: String, name: String, value: String) async throws {
         let payload = ["name": name, "value": value]
-        let existing = try await getActionsVariable(owner: owner, repo: repo, name: name)
-        if existing != nil {
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        do {
+            // 优先直接 PATCH 更新已存在变量，稳态下省去一次 GET 探测往返；仅 404 时回退至 POST 创建
             _ = try await sendRaw(
                 method: "PATCH",
                 path: "/repos/\(owner)/\(repo)/actions/variables/\(name)",
-                body: try JSONSerialization.data(withJSONObject: payload)
+                body: body
             )
-        } else {
+        } catch GitHubAPIError.notFound {
             _ = try await sendRaw(
                 method: "POST",
                 path: "/repos/\(owner)/\(repo)/actions/variables",
-                body: try JSONSerialization.data(withJSONObject: payload)
+                body: body
             )
         }
     }

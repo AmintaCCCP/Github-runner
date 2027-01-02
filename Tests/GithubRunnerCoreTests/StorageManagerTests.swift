@@ -385,4 +385,141 @@ final class StorageManagerTests: XCTestCase {
         let sanitized = try XCTUnwrap(manager.loadRunManifest())
         XCTAssertEqual(sanitized.activeEntries.map(\.runID), ["run-valid-1"])
     }
+
+    func testDirectorySizeAndBreakdownSupportCooperativeCancellation() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerStorageCancelTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let sandbox = paths.sandboxesURL.appendingPathComponent("run-cancel-1", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        try Data(repeating: 0x55, count: 4096).write(to: sandbox.appendingPathComponent("a.bin"))
+
+        let manager = StorageManager(paths: paths)
+        XCTAssertEqual(manager.directorySize(at: sandbox, shouldCancel: { true }), 0)
+
+        let cancelledBreakdown = manager.computeStorageBreakdown(activeRunIDs: [], shouldCancel: { true })
+        XCTAssertEqual(cancelledBreakdown.totalBytes, 0)
+        XCTAssertTrue(cancelledBreakdown.sandboxes.isEmpty)
+    }
+
+    func testReclaimByPolicyDoesNotDoubleSubtractPrunedBinaries() throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerStorageDoubleSubTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fm = FileManager.default
+        let now = Date()
+
+        // 构造 3 个版本二进制目录，按保留 2 个版本会淘汰 2.319.0
+        for version in ["2.319.0", "2.320.0", "2.321.0"] {
+            let dir = paths.binariesURL.appendingPathComponent("actions-runner-\(version)-arm64", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(repeating: 0x01, count: 16_384).write(to: dir.appendingPathComponent("runner.bin"))
+        }
+
+        func makeSandbox(_ id: String, bytes: Int, daysAgo: Double) throws -> URL {
+            let url = paths.sandboxesURL.appendingPathComponent(id, isDirectory: true)
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data(repeating: 0x02, count: bytes).write(to: url.appendingPathComponent("blob.bin"))
+            try fm.setAttributes(
+                [.modificationDate: now.addingTimeInterval(-daysAgo * 86_400)],
+                ofItemAtPath: url.path
+            )
+            return url
+        }
+
+        let olderSandbox = try makeSandbox("run-older", bytes: 8192, daysAgo: 2)
+        let newerSandbox = try makeSandbox("run-newer", bytes: 8192, daysAgo: 1)
+        let activeSandbox = try makeSandbox("run-active", bytes: 4096, daysAgo: 3)
+
+        let manager = StorageManager(paths: paths)
+        let bin2320Size = manager.directorySize(at: paths.binariesURL.appendingPathComponent("actions-runner-2.320.0-arm64"))
+        let bin2321Size = manager.directorySize(at: paths.binariesURL.appendingPathComponent("actions-runner-2.321.0-arm64"))
+        let newerSize = manager.directorySize(at: newerSandbox)
+        let activeSize = manager.directorySize(at: activeSandbox)
+
+        // 预算刚好容纳 2 个保留二进制 + active + newer，淘汰旧二进制后仍需按 LRU 淘汰 older
+        let budget = bin2320Size + bin2321Size + activeSize + newerSize
+        let result = manager.reclaimByPolicy(
+            activeRunIDs: ["run-active"],
+            maxBudgetBytes: budget,
+            retentionDays: 7,
+            currentBinaryDirectoryName: "actions-runner-2.321.0-arm64",
+            retainedBinaryVersions: 2,
+            now: now
+        )
+
+        XCTAssertEqual(result.removedBinaryVersions, ["actions-runner-2.319.0-arm64"])
+        XCTAssertEqual(result.removedSandboxIDs, ["run-older"])
+        XCTAssertFalse(fm.fileExists(atPath: olderSandbox.path))
+        XCTAssertTrue(fm.fileExists(atPath: newerSandbox.path))
+        XCTAssertTrue(fm.fileExists(atPath: activeSandbox.path))
+    }
+
+    func testFormatBytesBoundaryConsistencyAndThreadSafety() async {
+        let referenceFormatter = ByteCountFormatter()
+        referenceFormatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
+        referenceFormatter.countStyle = .file
+        let samples: [Int64] = [0, 1, 512, 1024, 1_048_576, 1_073_741_824]
+        for value in samples {
+            let expected = referenceFormatter.string(fromByteCount: value)
+            XCTAssertEqual(StorageManager.formatBytes(value), expected)
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            for worker in 0..<16 {
+                group.addTask {
+                    for iter in 0..<100 {
+                        let bytes = Int64((worker * 100 + iter) * 1024)
+                        let formatted = StorageManager.formatBytes(bytes)
+                        XCTAssertFalse(formatted.isEmpty)
+                    }
+                }
+            }
+        }
+    }
+
+    func testSessionLogWriterBatchFinishSessionAndSecurityGuards() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GithubRunnerLogWriterTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let paths = AppStoragePaths(baseURL: tempBase)
+        try paths.ensureDirectoriesExist()
+        let fm = FileManager.default
+        let writer = SessionLogWriter(logsDirectoryURL: paths.logsURL)
+        let now = Date()
+
+        let batch = (1...5).map { idx in
+            RunnerLogEntry(timestamp: now, level: .runner, source: "acme/demo", message: "batch-line-\(idx)", runID: "run-batch-1")
+        }
+        writer.appendBatch(runID: "run-batch-1", entries: batch)
+        writer.finishSession(runID: "run-batch-1")
+        await writer.flush()
+
+        let logURL = try writer.logFileURL(for: "run-batch-1")
+        let content = try String(contentsOf: logURL, encoding: .utf8)
+        for idx in 1...5 {
+            XCTAssertTrue(content.contains("batch-line-\(idx)"))
+        }
+
+        // 非法 runID 与符号链接日志文件不得越界写入
+        let outsideFile = tempBase.appendingPathComponent("outside.log")
+        try Data("orig\n".utf8).write(to: outsideFile)
+        let symlinkLog = paths.logsURL.appendingPathComponent("run-symlink-log.log")
+        try fm.createSymbolicLink(at: symlinkLog, withDestinationURL: outsideFile)
+
+        writer.appendBatch(runID: "../escaped", entries: batch)
+        writer.appendBatch(runID: "run-symlink-log", entries: batch)
+        await writer.flush()
+
+        let outsideAfter = try String(contentsOf: outsideFile, encoding: .utf8)
+        XCTAssertEqual(outsideAfter, "orig\n")
+        XCTAssertFalse(fm.fileExists(atPath: tempBase.appendingPathComponent("escaped.log").path))
+    }
 }
